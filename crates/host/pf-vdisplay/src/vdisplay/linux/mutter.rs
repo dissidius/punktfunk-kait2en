@@ -832,7 +832,10 @@ async fn restore_group_layout(
             )
             .await
             .context("restore exclusive virtual group")?;
-        tracing::info!(?members, "mutter: restored exclusive virtual group after topology change");
+        tracing::info!(
+            ?members,
+            "mutter: restored exclusive virtual group after topology change"
+        );
         settle_topology(Some(dc), None).await;
     }
     cycle_headless_power(dc, stop).await
