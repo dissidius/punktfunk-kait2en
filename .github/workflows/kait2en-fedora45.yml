@@ -1,0 +1,73 @@
+name: KaiT2en Fedora 45 validation
+on:
+  push:
+    branches:
+      - kait2en
+      - 'fix/mutter-*'
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'ci/**'
+      - 'packaging/**'
+      - 'scripts/**'
+      - 'web/**'
+      - 'sdk/**'
+      - '.github/workflows/kait2en-fedora45.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: kait2en-fedora45-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  fedora:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build Fedora 45 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          context="$(mktemp -d)"
+          cp -a ci/. "$context/"
+          # Upstream CI's package mirror is private to its LAN.
+          printf '#!/bin/sh\nexit 0\n' > "$context/pkg-mirror.sh"
+          toolchain="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          test -n "$toolchain"
+          docker build --build-arg FEDORA_VERSION=45 \
+            --build-arg RUST_TOOLCHAIN="$toolchain" \
+            -f "$context/fedora-rpm.Dockerfile" -t kait2en-pf-rpm "$context"
+          rm -rf "$context"
+      - name: Check Mutter code and run display tests
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src kait2en-pf-rpm \
+            bash -ec 'git config --global --add safe.directory /src
+            rustfmt --edition 2021 --check crates/host/pf-vdisplay/src/vdisplay/linux/mutter.rs
+            cargo test --locked -p pf-vdisplay --lib'
+      - name: Build experimental RPM set
+        run: |
+          docker run --rm -e GITHUB_RUN_NUMBER -v "$GITHUB_WORKSPACE:/src" -w /src kait2en-pf-rpm \
+            bash -ec 'git config --global --add safe.directory /src
+            version="$(grep -m1 \"^version = \" Cargo.toml | cut -d \"\\\"\" -f2)"
+            test -n "$version"
+            export PF_VERSION="$version" PF_RELEASE="1.kait2en.${GITHUB_RUN_NUMBER:-0}.g$(git rev-parse --short HEAD)"
+            export PF_WITH_WEB=1 PF_WITH_SCRIPTING=1
+            bash packaging/rpm/build-rpm.sh
+            cd dist
+            sha256sum *.rpm > SHA256SUMS
+            rpm -qp --qf "%{NAME} %{VERSION}-%{RELEASE} %{ARCH}\n" *.rpm > PACKAGES.txt' 
+      - name: Upload experimental RPMs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: punktfunk-kait2en-fedora45-${{ github.sha }}
+          path: |
+            dist/*.rpm
+            dist/SHA256SUMS
+            dist/PACKAGES.txt
+          if-no-files-found: error
+          retention-days: 14

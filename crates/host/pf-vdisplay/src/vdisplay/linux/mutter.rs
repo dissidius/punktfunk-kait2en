@@ -652,7 +652,10 @@ fn set_power_save(mode: i32) -> Result<()> {
 
 // The workaround is opt-in: PowerSaveMode affects the entire Mutter desktop.
 async fn cycle_headless_power(dc: &zbus::Proxy<'_>, stop: &AtomicBool) -> Result<()> {
-    if !matches!(std::env::var("PUNKTFUNK_MUTTER_HEADLESS_POWER_CYCLE").as_deref(), Ok("1")) {
+    if !matches!(
+        std::env::var("PUNKTFUNK_MUTTER_HEADLESS_POWER_CYCLE").as_deref(),
+        Ok("1")
+    ) {
         return Ok(());
     }
 
@@ -687,9 +690,10 @@ async fn cycle_headless_power(dc: &zbus::Proxy<'_>, stop: &AtomicBool) -> Result
 // Only a single built-in physical connector may be present, with virtuals alone active.
 fn exclusive_internal_connector(state: &CurrentState) -> Option<&str> {
     if state.2.is_empty()
-        || state.2.iter().any(|l| {
-            l.5.is_empty() || l.5.iter().any(|spec| !is_virtual_connector(&spec.0))
-        })
+        || state
+            .2
+            .iter()
+            .any(|l| l.5.is_empty() || l.5.iter().any(|spec| !is_virtual_connector(&spec.0)))
     {
         return None;
     }
@@ -2300,7 +2304,10 @@ mod tests {
     fn headless_power_cycle_requires_an_exclusive_internal_panel() {
         let mut state = (
             1u32,
-            vec![mon("Meta-0", &[(1920, 1080)]), mon("eDP-1", &[(3072, 1920)])],
+            vec![
+                mon("Meta-0", &[(1920, 1080)]),
+                mon("eDP-1", &[(3072, 1920)]),
+            ],
             vec![logical(0, &["Meta-0"])],
             HashMap::new(),
         );
