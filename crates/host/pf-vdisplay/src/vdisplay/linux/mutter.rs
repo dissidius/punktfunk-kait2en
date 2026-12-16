@@ -548,6 +548,13 @@ fn session_thread(
         // auto-revert of a sibling's temporary config) must finish before
         // the lock drops. Cheap when already quiet: one read + 150 ms.
         settle_topology(tracked.as_ref().map(|(dc, _, _)| dc), None).await;
+        if want_config && exclusive && !dark {
+            if let Some((dc, _, _)) = &tracked {
+                if let Err(e) = cycle_headless_power(dc, &stop).await {
+                    tracing::warn!(error = %format!("{e:#}"), "mutter: headless power cycle failed");
+                }
+            }
+        }
         drop(topology_guard);
 
         // Keep `session` (and its zbus connection) alive. Every ~5 s
@@ -641,6 +648,89 @@ fn set_power_save(mode: i32) -> Result<()> {
             .await
             .context("set PowerSaveMode")
     })
+}
+
+// The workaround is opt-in: PowerSaveMode affects the entire Mutter desktop.
+async fn cycle_headless_power(dc: &zbus::Proxy<'_>, stop: &AtomicBool) -> Result<()> {
+    if !matches!(std::env::var("PUNKTFUNK_MUTTER_HEADLESS_POWER_CYCLE").as_deref(), Ok("1")) {
+        return Ok(());
+    }
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let state = get_state(dc).await?;
+    let Some(connector) = exclusive_internal_connector(&state) else {
+        return Ok(());
+    };
+    if !internal_panel_still_on(std::path::Path::new("/sys/class/drm"), connector)
+        || dc.get_property::<i32>("PowerSaveMode").await? != POWER_SAVE_ON
+        || stop.load(Ordering::Relaxed)
+    {
+        return Ok(());
+    }
+
+    tracing::info!(connector, "mutter: cycling power for exclusive virtual layout");
+    let off = dc.set_property("PowerSaveMode", POWER_SAVE_OFF).await;
+    if off.is_ok() {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    // Restore the global power state even if the off request fails or Stop arrives.
+    dc.set_property("PowerSaveMode", POWER_SAVE_ON)
+        .await
+        .context("restore PowerSaveMode")?;
+    off.context("set PowerSaveMode off")?;
+    Ok(())
+}
+
+// Only a single built-in physical connector may be present, with virtuals alone active.
+fn exclusive_internal_connector(state: &CurrentState) -> Option<&str> {
+    if state.2.is_empty()
+        || state.2.iter().any(|l| {
+            l.5.is_empty() || l.5.iter().any(|spec| !is_virtual_connector(&spec.0))
+        })
+    {
+        return None;
+    }
+    let mut physicals = state.1.iter().filter(|m| !is_virtual_connector(&m.0 .0));
+    let connector = physicals.next()?.0 .0.as_str();
+    (connector.starts_with("eDP-") && physicals.next().is_none()).then_some(connector)
+}
+
+// Match the panel by connector and driver, not by the volatile DRM card number.
+fn internal_panel_still_on(root: &std::path::Path, connector: &str) -> bool {
+    use std::fs;
+    let inspect = || -> Option<bool> {
+        let mut panel_on = None;
+        for entry in fs::read_dir(root).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let Some((card, output)) = name.to_str()?.split_once('-') else {
+                continue;
+            };
+            if !card.starts_with("card") || !entry.path().join("status").is_file() {
+                continue;
+            }
+            if fs::read_to_string(entry.path().join("status")).ok()?.trim() != "connected" {
+                continue;
+            }
+            let driver = fs::canonicalize(root.join(card).join("device/driver")).ok()?;
+            let driver = driver.file_name()?.to_str()?;
+            if driver == "t2bdrm" {
+                continue;
+            }
+            if driver != "i915" || output != connector || panel_on.is_some() {
+                return Some(false);
+            }
+            panel_on = Some(
+                fs::read_to_string(entry.path().join("enabled")).ok()?.trim() == "enabled"
+                    && fs::read_to_string(entry.path().join("dpms")).ok()?.trim() == "On",
+            );
+        }
+        panel_on
+    };
+    inspect().unwrap_or(false)
 }
 
 const BUS_IDLE: &str = "org.gnome.Mutter.IdleMonitor";
@@ -2204,6 +2294,25 @@ mod tests {
         assert!(!cfg[1].4 && cfg[1].0 == 1246 && cfg[1].5[0].0 == "Meta-0");
         assert_eq!(cfg[1].5[0].1, "5120x1440");
         assert!(cfg.iter().all(|l| l.5.iter().all(|m| m.0 != "eDP-1")));
+    }
+
+    #[test]
+    fn headless_power_cycle_requires_an_exclusive_internal_panel() {
+        let mut state = (
+            1u32,
+            vec![mon("Meta-0", &[(1920, 1080)]), mon("eDP-1", &[(3072, 1920)])],
+            vec![logical(0, &["Meta-0"])],
+            HashMap::new(),
+        );
+        assert_eq!(super::exclusive_internal_connector(&state), Some("eDP-1"));
+        state.2.push(logical(1920, &["eDP-1"]));
+        assert_eq!(super::exclusive_internal_connector(&state), None);
+        state.2.pop();
+        state.1.push(mon("DP-1", &[(1920, 1080)]));
+        assert_eq!(super::exclusive_internal_connector(&state), None);
+        state.1.pop();
+        state.2.clear();
+        assert_eq!(super::exclusive_internal_connector(&state), None);
     }
 
     /// A further screen keeps every monitor the layout before it showed (one that was off stays

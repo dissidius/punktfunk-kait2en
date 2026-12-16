@@ -145,6 +145,16 @@ host** or an answer for this device only:
 
 **Follow the host in everything** removes the device's overrides.
 
+### Experimental KaiT2en headless power cycle
+
+On an undocked Intel Apple T2 Mac running GNOME, the built-in panel can retain its last image
+after an exclusive virtual layout has removed it from the desktop. The fork's experimental
+`PUNKTFUNK_MUTTER_HEADLESS_POWER_CYCLE=1` host environment variable requests a temporary
+Mutter power-off/on cycle after the initial exclusive configuration. It only runs when a
+single Intel internal panel is connected, the active layout is virtual-only, and the panel
+still reports enabled and on. The Touch Bar's `t2bdrm` connector is ignored. Disable the
+existing shell hook when testing this option. This does not fix multi-client teardown.
+
 ## Two devices at once
 
 The first device to stream decides what your monitors do. A device that connects while another
