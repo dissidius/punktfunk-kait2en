@@ -159,9 +159,13 @@ The manual power cycle was verified with eDP and two DisplayPort heads; this nat
 implementation still requires hardware validation. The experimental exclusive layout now belongs to the virtual-display group: a surviving
 session reapplies a temporary virtual-only configuration after the departing session has
 closed and the compositor has settled. The last session releases the group; the normal
-Mutter restoration remains responsible for the physical desktop. A topology change may
-briefly wake the physical outputs, and a repair may reflow the remaining virtual heads.
-Multi-client hardware validation is pending.
+Mutter restoration remains responsible for the physical desktop. On a supported, already-dark physical layout, the host attempts to blank the desktop
+before a non-final client departs, and restores global power after a surviving session
+has repaired the layout. A transient user-systemd recovery timer restores global power
+if the host fails during the transition. If the guard cannot be armed, the existing
+post-departure repair is used. Global power can be affected by local input or compositor
+changes, so this remains experimental, not a privacy guarantee. A repair may reflow
+remaining virtual heads. Automatic pre-blank hardware validation is pending.
 
 ## Two devices at once
 

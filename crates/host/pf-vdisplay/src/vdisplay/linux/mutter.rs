@@ -69,6 +69,7 @@ static TOPOLOGY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct HeadlessGroup {
     members: Vec<String>,
     repair: bool,
+    power: Option<TransitionPower>,
 }
 
 impl HeadlessGroup {
@@ -76,6 +77,13 @@ impl HeadlessGroup {
         if !self.members.iter().any(|c| c == connector) {
             self.members.push(connector.to_owned());
         }
+    }
+
+    fn can_preblank(&self, connector: &str) -> bool {
+        self.power.is_none()
+            && !self.repair
+            && self.members.len() > 1
+            && self.members.iter().any(|c| c == connector)
     }
 
     fn leave(&mut self, connector: &str) {
@@ -90,6 +98,7 @@ impl HeadlessGroup {
 static HEADLESS_GROUP: std::sync::Mutex<HeadlessGroup> = std::sync::Mutex::new(HeadlessGroup {
     members: Vec::new(),
     repair: false,
+    power: None,
 });
 
 fn headless_group() -> std::sync::MutexGuard<'static, HeadlessGroup> {
@@ -599,7 +608,7 @@ fn session_thread(
                     {
                         headless_group().join(vconn);
                         if inherited_headless {
-                            if let Err(e) = restore_group_layout(dc, &expected, &stop).await {
+                            if let Err(e) = repair_headless_group(dc, &expected, &stop).await {
                                 tracing::warn!(error = %format!("{e:#}"), "mutter: headless group join repair failed");
                             }
                         } else if let Err(e) = cycle_headless_power(dc, &stop).await {
@@ -644,7 +653,7 @@ fn session_thread(
                             }
                         };
                         if let Some(members) = members {
-                            if let Err(e) = restore_group_layout(dc, &members, &stop).await {
+                            if let Err(e) = repair_headless_group(dc, &members, &stop).await {
                                 tracing::warn!(error = %format!("{e:#}"), "mutter: headless group leave repair failed");
                             }
                         }
@@ -667,6 +676,24 @@ fn session_thread(
         // reverts once the output and our DisplayConfig proxy close.
         // Hold TOPOLOGY_LOCK until settle: the next create often follows.
         let _topology_guard = TOPOLOGY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Blank before Stop, not during the compositor's rebuild. Keep the lease
+        // until a survivor has restored the exclusive layout (or the group is empty).
+        if let Some((dc, _, vconn)) = &tracked {
+            let members = {
+                let group = headless_group();
+                group.can_preblank(vconn).then(|| group.members.clone())
+            };
+            if let Some(members) = members {
+                match TransitionPower::begin(dc, &members).await {
+                    Ok(Some(power)) => headless_group().power = Some(power),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "mutter: pre-blank unavailable; using existing headless repair"
+                    ),
+                }
+            }
+        }
         let _ = session.rd_session.call_method("Stop", &()).await;
         let vconn = tracked.as_ref().map(|(_, _, v)| v.clone());
         let mut current = streamed();
@@ -680,7 +707,29 @@ fn session_thread(
         drop(session);
         settle_topology(None, vconn.as_deref()).await;
         if let Some(vconn) = &vconn {
-            headless_group().leave(vconn);
+            let last_power = {
+                let mut group = headless_group();
+                group.leave(vconn);
+                if group.members.is_empty() {
+                    group.power.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(power) = last_power {
+                // A rapid second disconnect can leave no thread to repair the group.
+                match display_config().await {
+                    Ok(dc) => {
+                        if let Err(e) = power.finish(&dc).await {
+                            tracing::warn!(error = %format!("{e:#}"), "mutter: last-client power restore failed");
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "mutter: last-client power restore deferred to watchdog"
+                    ),
+                }
+            }
         }
         if let Some((seq, names)) = asleep {
             // Off this thread: the sleep and its wake watch build runtimes of their own.
@@ -794,6 +843,106 @@ fn group_owns_virtuals(state: &CurrentState, members: &[String]) -> bool {
     !members.is_empty() && live == members.iter().map(String::as_str).collect()
 }
 
+// The user-systemd watchdog is independent of the host process and restores global
+// power if the host dies or loses its D-Bus connection during the transition.
+// No shell hooks or persistent units: only one transient timer per guarded departure.
+struct TransitionPower {
+    unit: String,
+}
+
+impl TransitionPower {
+    async fn begin(dc: &zbus::Proxy<'_>, members: &[String]) -> Result<Option<Self>> {
+        let state = get_state(dc).await?;
+        let Some(connectors) = exclusive_physical_connectors(&state) else {
+            return Ok(None);
+        };
+        if !group_owns_virtuals(&state, members)
+            || physical_output_power(std::path::Path::new("/sys/class/drm"), &connectors)
+                != Some(false)
+            || dc.get_property::<i32>("PowerSaveMode").await? != POWER_SAVE_ON
+        {
+            return Ok(None);
+        }
+
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unit = format!(
+            "punktfunk-headless-recovery-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let status = std::process::Command::new("/usr/bin/timeout")
+            .args([
+                "4s",
+                "/usr/bin/systemd-run",
+                "--user",
+                "--collect",
+                "--on-active=22s",
+                "--unit",
+                &unit,
+                "/usr/bin/busctl",
+                "--user",
+                "--timeout=5s",
+                "set-property",
+                BUS_DC,
+                "/org/gnome/Mutter/DisplayConfig",
+                BUS_DC,
+                "PowerSaveMode",
+                "i",
+                "0",
+            ])
+            .output()
+            .context("arm headless transition recovery timer")?;
+        if !status.status.success() {
+            bail!(
+                "headless recovery timer failed: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        let power = Self { unit };
+        if let Err(e) = dc.set_property("PowerSaveMode", POWER_SAVE_OFF).await {
+            let _ = power.finish(dc).await;
+            return Err(e).context("pre-blank headless transition");
+        }
+        tracing::info!(
+            ?members,
+            "mutter: pre-blanked exclusive group before departure"
+        );
+        Ok(Some(power))
+    }
+
+    async fn finish(self, dc: &zbus::Proxy<'_>) -> Result<()> {
+        // Leave the independent recovery timer armed on any failed restore.
+        dc.set_property("PowerSaveMode", POWER_SAVE_ON)
+            .await
+            .context("restore headless transition power")?;
+        let timer = format!("{}.timer", self.unit);
+        let cancelled = std::process::Command::new("/usr/bin/timeout")
+            .args(["4s", "/usr/bin/systemctl", "--user", "stop", &timer])
+            .output();
+        if !cancelled.is_ok_and(|o| o.status.success()) {
+            tracing::warn!("mutter: headless recovery timer could not be cancelled");
+        }
+        tracing::info!("mutter: restored global power after exclusive group transition");
+        Ok(())
+    }
+}
+
+// A survivor owns the configuration proxy. Always release our temporary global
+// blank, even if the layout repair failed or this survivor is stopping.
+async fn repair_headless_group(
+    dc: &zbus::Proxy<'_>,
+    members: &[String],
+    stop: &AtomicBool,
+) -> Result<()> {
+    let result = restore_group_layout(dc, members, stop).await;
+    let power = headless_group().power.take();
+    if let Some(power) = power {
+        power.finish(dc).await?;
+    }
+    result?;
+    cycle_headless_power(dc, stop).await
+}
+
 // Apply only after a settled join or leave, using a surviving session's own proxy.
 async fn restore_group_layout(
     dc: &zbus::Proxy<'_>,
@@ -838,7 +987,7 @@ async fn restore_group_layout(
         );
         settle_topology(Some(dc), None).await;
     }
-    cycle_headless_power(dc, stop).await
+    Ok(())
 }
 
 // Only a virtual-only desktop with at least one known physical output may be cycled.
@@ -858,6 +1007,11 @@ fn exclusive_physical_connectors(state: &CurrentState) -> Option<Vec<&str>> {
 // Match all physical heads against Mutter's snapshot; refuse an unknown connected
 // connector, duplicate names, or an untested driver. The T2 Touch Bar is not a desktop head.
 fn physical_outputs_still_on(root: &std::path::Path, connectors: &[&str]) -> bool {
+    physical_output_power(root, connectors) == Some(true)
+}
+
+// None means the physical state could not be verified, not that the heads are off.
+fn physical_output_power(root: &std::path::Path, connectors: &[&str]) -> Option<bool> {
     use std::fs;
     let inspect = || -> Option<bool> {
         let mut seen = Vec::new();
@@ -883,16 +1037,22 @@ fn physical_outputs_still_on(root: &std::path::Path, connectors: &[&str]) -> boo
                 || !connectors.contains(&output)
                 || seen.iter().any(|s: &String| s == output)
             {
-                return Some(false);
+                return None;
             }
             seen.push(output.to_owned());
             let enabled = fs::read_to_string(entry.path().join("enabled")).ok()?;
             let dpms = fs::read_to_string(entry.path().join("dpms")).ok()?;
-            any_on |= enabled.trim() == "enabled" || dpms.trim() == "On";
+            match (enabled.trim(), dpms.trim()) {
+                ("disabled", "Off") => {}
+                ("enabled" | "disabled", "On" | "Standby" | "Suspend" | "Off") => {
+                    any_on = true;
+                }
+                _ => return None,
+            }
         }
-        Some(seen.len() == connectors.len() && any_on)
+        (seen.len() == connectors.len()).then_some(any_on)
     };
-    inspect().unwrap_or(false)
+    inspect()
 }
 
 const BUS_IDLE: &str = "org.gnome.Mutter.IdleMonitor";
@@ -2472,6 +2632,21 @@ mod tests {
             assert!(group.members.is_empty());
             assert!(!group.repair);
         }
+    }
+
+    #[test]
+    fn preblank_only_guards_a_departure_with_survivors() {
+        let mut group = super::HeadlessGroup::default();
+        group.join("Meta-0");
+        assert!(!group.can_preblank("Meta-0"));
+        group.join("Meta-1");
+        assert!(group.can_preblank("Meta-0"));
+        assert!(group.can_preblank("Meta-1"));
+        assert!(!group.can_preblank("Meta-2"));
+        group.repair = true;
+        assert!(!group.can_preblank("Meta-0"));
+        group.leave("Meta-0");
+        assert!(!group.can_preblank("Meta-1"));
     }
 
     #[test]
