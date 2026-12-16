@@ -25,19 +25,24 @@ jobs:
   fedora:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    env:
-      BUILDER_CACHE_KEY: fedora45-x86_64-v1-${{ hashFiles('ci/fedora-rpm.Dockerfile', 'ci/bun.env', 'ci/install-bun.sh', 'ci/rustup.env', 'ci/install-rustup.sh', 'ci/cargo-config-mold.toml', 'rust-toolchain.toml') }}
-      DEPS_CACHE_KEY: fedora45-x86_64-v1-${{ hashFiles('ci/fedora-rpm.Dockerfile', 'ci/bun.env', 'ci/install-bun.sh', 'ci/rustup.env', 'ci/install-rustup.sh', 'ci/cargo-config-mold.toml', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'web/bun.lock', 'sdk/bun.lock') }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Compute cache keys after checkout
+        id: cache-keys
+        env:
+          BUILDER_CACHE_KEY: fedora45-x86_64-v1-${{ hashFiles('ci/fedora-rpm.Dockerfile', 'ci/bun.env', 'ci/install-bun.sh', 'ci/rustup.env', 'ci/install-rustup.sh', 'ci/cargo-config-mold.toml', 'rust-toolchain.toml') }}
+          DEPS_CACHE_KEY: fedora45-x86_64-v1-${{ hashFiles('ci/fedora-rpm.Dockerfile', 'ci/bun.env', 'ci/install-bun.sh', 'ci/rustup.env', 'ci/install-rustup.sh', 'ci/cargo-config-mold.toml', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'web/bun.lock', 'sdk/bun.lock') }}
+        run: |
+          echo "builder=$BUILDER_CACHE_KEY" >> "$GITHUB_OUTPUT"
+          echo "deps=$DEPS_CACHE_KEY" >> "$GITHUB_OUTPUT"
       - name: Restore Fedora builder image
         id: builder-cache
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ runner.temp }}/pf-builder.tar.zst
-          key: pf-builder-${{ env.BUILDER_CACHE_KEY }}
+          key: pf-builder-${{ steps.cache-keys.outputs.builder }}
       - name: Load cached Fedora toolchain
         if: steps.builder-cache.outputs.cache-hit == 'true'
         run: zstd -dc "$RUNNER_TEMP/pf-builder.tar.zst" | docker load
@@ -62,7 +67,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ runner.temp }}/pf-builder.tar.zst
-          key: pf-builder-${{ env.BUILDER_CACHE_KEY }}
+          key: pf-builder-${{ steps.cache-keys.outputs.builder }}
       - name: Remove temporary image archive
         run: rm -f "$RUNNER_TEMP/pf-builder.tar.zst"
       - name: Restore Cargo, Bun and compiler caches
@@ -70,10 +75,10 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ runner.temp }}/pf-cache
-          key: pf-deps-${{ env.DEPS_CACHE_KEY }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: pf-deps-${{ steps.cache-keys.outputs.deps }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            pf-deps-${{ env.DEPS_CACHE_KEY }}-
-            pf-deps-${{ env.BUILDER_CACHE_KEY }}-
+            pf-deps-${{ steps.cache-keys.outputs.deps }}-
+            pf-deps-${{ steps.cache-keys.outputs.builder }}-
       - name: Prepare cache directories
         run: mkdir -p "$RUNNER_TEMP/pf-cache/"{cargo-registry,cargo-git,bun,sccache}
       - name: Check Mutter code and run display tests
@@ -111,7 +116,7 @@ jobs:
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ runner.temp }}/pf-cache
-          key: pf-deps-${{ env.DEPS_CACHE_KEY }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: pf-deps-${{ steps.cache-keys.outputs.deps }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload experimental RPMs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
