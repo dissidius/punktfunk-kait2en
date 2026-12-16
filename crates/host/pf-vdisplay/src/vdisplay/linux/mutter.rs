@@ -664,10 +664,12 @@ async fn cycle_headless_power(dc: &zbus::Proxy<'_>, stop: &AtomicBool) -> Result
         return Ok(());
     }
     let state = get_state(dc).await?;
-    let Some(connector) = exclusive_internal_connector(&state) else {
+    let Some(connectors) = exclusive_physical_connectors(&state) else {
+        tracing::debug!("mutter: headless power cycle skipped (layout not virtual-only)");
         return Ok(());
     };
-    if !internal_panel_still_on(std::path::Path::new("/sys/class/drm"), connector)
+    let root = std::path::Path::new("/sys/class/drm");
+    if !physical_outputs_still_on(root, &connectors)
         || dc.get_property::<i32>("PowerSaveMode").await? != POWER_SAVE_ON
         || stop.load(Ordering::Relaxed)
     {
@@ -675,7 +677,7 @@ async fn cycle_headless_power(dc: &zbus::Proxy<'_>, stop: &AtomicBool) -> Result
     }
 
     tracing::info!(
-        connector,
+        ?connectors,
         "mutter: cycling power for exclusive virtual layout"
     );
     let off = dc.set_property("PowerSaveMode", POWER_SAVE_OFF).await;
@@ -687,11 +689,15 @@ async fn cycle_headless_power(dc: &zbus::Proxy<'_>, stop: &AtomicBool) -> Result
         .await
         .context("restore PowerSaveMode")?;
     off.context("set PowerSaveMode off")?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if physical_outputs_still_on(root, &connectors) {
+        tracing::warn!("mutter: physical outputs still on after headless power cycle");
+    }
     Ok(())
 }
 
-// Only a single built-in physical connector may be present, with virtuals alone active.
-fn exclusive_internal_connector(state: &CurrentState) -> Option<&str> {
+// Only a virtual-only desktop with at least one known physical output may be cycled.
+fn exclusive_physical_connectors(state: &CurrentState) -> Option<Vec<&str>> {
     if state.2.is_empty()
         || state
             .2
@@ -700,16 +706,22 @@ fn exclusive_internal_connector(state: &CurrentState) -> Option<&str> {
     {
         return None;
     }
-    let mut physicals = state.1.iter().filter(|m| !is_virtual_connector(&m.0 .0));
-    let connector = physicals.next()?.0 .0.as_str();
-    (connector.starts_with("eDP-") && physicals.next().is_none()).then_some(connector)
+    let physicals: Vec<_> = state
+        .1
+        .iter()
+        .filter(|m| !is_virtual_connector(&m.0 .0))
+        .map(|m| m.0 .0.as_str())
+        .collect();
+    (!physicals.is_empty()).then_some(physicals)
 }
 
-// Match the panel by connector and driver, not by the volatile DRM card number.
-fn internal_panel_still_on(root: &std::path::Path, connector: &str) -> bool {
+// Match all physical heads against Mutter's snapshot; refuse an unknown connected
+// connector, duplicate names, or an untested driver. The T2 Touch Bar is not a desktop head.
+fn physical_outputs_still_on(root: &std::path::Path, connectors: &[&str]) -> bool {
     use std::fs;
     let inspect = || -> Option<bool> {
-        let mut panel_on = None;
+        let mut seen = Vec::new();
+        let mut any_on = false;
         for entry in fs::read_dir(root).ok()? {
             let entry = entry.ok()?;
             let name = entry.file_name();
@@ -727,18 +739,18 @@ fn internal_panel_still_on(root: &std::path::Path, connector: &str) -> bool {
             if driver == "t2bdrm" {
                 continue;
             }
-            if driver != "i915" || output != connector || panel_on.is_some() {
+            if !matches!(driver, "i915" | "amdgpu")
+                || !connectors.contains(&output)
+                || seen.iter().any(|s: &String| s == output)
+            {
                 return Some(false);
             }
-            panel_on = Some(
-                fs::read_to_string(entry.path().join("enabled"))
-                    .ok()?
-                    .trim()
-                    == "enabled"
-                    && fs::read_to_string(entry.path().join("dpms")).ok()?.trim() == "On",
-            );
+            seen.push(output.to_owned());
+            let enabled = fs::read_to_string(entry.path().join("enabled")).ok()?;
+            let dpms = fs::read_to_string(entry.path().join("dpms")).ok()?;
+            any_on |= enabled.trim() == "enabled" || dpms.trim() == "On";
         }
-        panel_on
+        Some(seen.len() == connectors.len() && any_on)
     };
     inspect().unwrap_or(false)
 }
@@ -2307,7 +2319,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_power_cycle_requires_an_exclusive_internal_panel() {
+    fn headless_power_cycle_requires_a_virtual_only_layout() {
         let mut state = (
             1u32,
             vec![
@@ -2317,15 +2329,20 @@ mod tests {
             vec![logical(0, &["Meta-0"])],
             HashMap::new(),
         );
-        assert_eq!(super::exclusive_internal_connector(&state), Some("eDP-1"));
-        state.2.push(logical(1920, &["eDP-1"]));
-        assert_eq!(super::exclusive_internal_connector(&state), None);
-        state.2.pop();
-        state.1.push(mon("DP-1", &[(1920, 1080)]));
-        assert_eq!(super::exclusive_internal_connector(&state), None);
-        state.1.pop();
+        assert_eq!(
+            super::exclusive_physical_connectors(&state),
+            Some(vec!["eDP-1"])
+        );
+        state.1.push(mon("DP-8", &[(1920, 1080)]));
+        state.1.push(mon("DP-9", &[(1920, 1080)]));
+        assert_eq!(
+            super::exclusive_physical_connectors(&state),
+            Some(vec!["eDP-1", "DP-8", "DP-9"])
+        );
+        state.2.push(logical(1920, &["DP-8"]));
+        assert_eq!(super::exclusive_physical_connectors(&state), None);
         state.2.clear();
-        assert_eq!(super::exclusive_internal_connector(&state), None);
+        assert_eq!(super::exclusive_physical_connectors(&state), None);
     }
 
     /// A further screen keeps every monitor the layout before it showed (one that was off stays

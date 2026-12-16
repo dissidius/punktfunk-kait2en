@@ -147,13 +147,16 @@ host** or an answer for this device only:
 
 ### Experimental KaiT2en headless power cycle
 
-On an undocked Intel Apple T2 Mac running GNOME, the built-in panel can retain its last image
-after an exclusive virtual layout has removed it from the desktop. The fork's experimental
+On an Intel Apple T2 Mac running GNOME, physical outputs can retain their last image
+after an exclusive virtual layout removes them from the desktop. The fork's experimental
 `PUNKTFUNK_MUTTER_HEADLESS_POWER_CYCLE=1` host environment variable requests a temporary
-Mutter power-off/on cycle after the initial exclusive configuration. It only runs when a
-single Intel internal panel is connected, the active layout is virtual-only, and the panel
-still reports enabled and on. The Touch Bar's `t2bdrm` connector is ignored. Disable the
-existing shell hook when testing this option. This does not fix multi-client teardown.
+Mutter power-off/on cycle after the initial exclusive configuration. Both undocked and
+docked Intel/AMD layouts are eligible: all logical monitors must be virtual, all connected
+desktop DRM outputs must match Mutter's snapshot and use i915 or amdgpu, and at least one
+must still be on. The Touch Bar's t2bdrm connector is ignored. Unknown connectors or drivers
+prevent the cycle. Disable the existing shell hook when testing this option.
+The manual power cycle was verified with eDP and two DisplayPort heads; this native
+implementation still requires hardware validation. It does not fix multi-client teardown.
 
 ## Two devices at once
 
