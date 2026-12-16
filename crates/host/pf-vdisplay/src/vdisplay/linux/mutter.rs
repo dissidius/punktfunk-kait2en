@@ -63,6 +63,46 @@ const CURSOR_EMBEDDED: u32 = 1;
 /// `RecordVirtual` take the lock while the doomed session still stands.
 static TOPOLOGY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+// The opt-in exclusive layout belongs to the group, not its first session.
+// Membership changes and repairs are serialized by TOPOLOGY_LOCK.
+#[derive(Default)]
+struct HeadlessGroup {
+    members: Vec<String>,
+    repair: bool,
+}
+
+impl HeadlessGroup {
+    fn join(&mut self, connector: &str) {
+        if !self.members.iter().any(|c| c == connector) {
+            self.members.push(connector.to_owned());
+        }
+    }
+
+    fn leave(&mut self, connector: &str) {
+        let before = self.members.len();
+        self.members.retain(|c| c != connector);
+        if self.members.len() != before {
+            self.repair = !self.members.is_empty();
+        }
+    }
+}
+
+static HEADLESS_GROUP: std::sync::Mutex<HeadlessGroup> = std::sync::Mutex::new(HeadlessGroup {
+    members: Vec::new(),
+    repair: false,
+});
+
+fn headless_group() -> std::sync::MutexGuard<'static, HeadlessGroup> {
+    HEADLESS_GROUP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn headless_opt_in() -> bool {
+    matches!(
+        std::env::var("PUNKTFUNK_MUTTER_HEADLESS_POWER_CYCLE").as_deref(),
+        Ok("1")
+    )
+}
+
 /// The connector of the first session's virtual monitor, once identified. `None` while a new
 /// first session brings its monitor up. A tablet pin ([`map_tablet`]) maps onto it.
 static STREAMED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -421,7 +461,8 @@ fn session_thread(
         // Only the first display of the group applies the topology. Mutter lays a new set of
         // monitors out from scratch, lighting monitors the topology turned off, so a later
         // display re-applies the layout from before its RecordVirtual, itself at the row's end.
-        let want_config = first_in_group && topo_policy;
+        let inherited_headless = headless_opt_in() && !headless_group().members.is_empty();
+        let want_config = first_in_group && topo_policy && !inherited_headless;
         let exclusive = matches!(topo, Topology::Exclusive);
         // Pre-virtual snapshot: the new connector is "present now, absent
         // then". Taken even when we will not touch topology (scale
@@ -514,7 +555,7 @@ fn session_thread(
                                 "mutter: virtual output not made primary — streaming continues, but the desktop may render on the physical monitor"
                             ),
                         }
-                    } else if topo_policy {
+                    } else if topo_policy || inherited_headless {
                         let build = |vmode: &str, size, scale| {
                             beside_config(&pre, &state, &vconn, vmode, size, scale)
                         };
@@ -548,10 +589,23 @@ fn session_thread(
         // auto-revert of a sibling's temporary config) must finish before
         // the lock drops. Cheap when already quiet: one read + 150 ms.
         settle_topology(tracked.as_ref().map(|(dc, _, _)| dc), None).await;
-        if want_config && exclusive && !dark {
-            if let Some((dc, _, _)) = &tracked {
-                if let Err(e) = cycle_headless_power(dc, &stop).await {
-                    tracing::warn!(error = %format!("{e:#}"), "mutter: headless power cycle failed");
+        if let Some((dc, _, vconn)) = &tracked {
+            if headless_opt_in() && !dark && (inherited_headless || (want_config && exclusive)) {
+                if let Ok(state) = get_state(dc).await {
+                    let mut expected = headless_group().members.clone();
+                    expected.push(vconn.clone());
+                    if group_owns_virtuals(&state, &expected)
+                        && (inherited_headless || virtual_only(&state))
+                    {
+                        headless_group().join(vconn);
+                        if inherited_headless {
+                            if let Err(e) = restore_group_layout(dc, &expected, &stop).await {
+                                tracing::warn!(error = %format!("{e:#}"), "mutter: headless group join repair failed");
+                            }
+                        } else if let Err(e) = cycle_headless_power(dc, &stop).await {
+                            tracing::warn!(error = %format!("{e:#}"), "mutter: headless power cycle failed");
+                        }
+                    }
                 }
             }
         }
@@ -572,6 +626,31 @@ fn session_thread(
         while !stop.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(200)).await;
             ticks = ticks.wrapping_add(1);
+            // The leaver has completed Stop, closed its connection and settled the topology.
+            // A survivor owns the proxy that applies the replacement temporary config.
+            if let Some((dc, _, vconn)) = &tracked {
+                if headless_group().repair {
+                    if let Ok(_guard) = TOPOLOGY_LOCK.try_lock() {
+                        let members = {
+                            let mut group = headless_group();
+                            if !stop.load(Ordering::Relaxed)
+                                && group.repair
+                                && group.members.contains(vconn)
+                            {
+                                group.repair = false;
+                                Some(group.members.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(members) = members {
+                            if let Err(e) = restore_group_layout(dc, &members, &stop).await {
+                                tracing::warn!(error = %format!("{e:#}"), "mutter: headless group leave repair failed");
+                            }
+                        }
+                    }
+                }
+            }
             if ticks % 25 == 0 {
                 if let Some((dc, _, vconn)) = &tracked {
                     persist_scale_change(dc, vconn, &screen, mode, &mut known).await;
@@ -600,6 +679,9 @@ fn session_thread(
         drop(tracked);
         drop(session);
         settle_topology(None, vconn.as_deref()).await;
+        if let Some(vconn) = &vconn {
+            headless_group().leave(vconn);
+        }
         if let Some((seq, names)) = asleep {
             // Off this thread: the sleep and its wake watch build runtimes of their own.
             crate::topology_journal::sleep_later(crate::Compositor::Mutter.id(), names);
@@ -652,10 +734,7 @@ fn set_power_save(mode: i32) -> Result<()> {
 
 // The workaround is opt-in: PowerSaveMode affects the entire Mutter desktop.
 async fn cycle_headless_power(dc: &zbus::Proxy<'_>, stop: &AtomicBool) -> Result<()> {
-    if !matches!(
-        std::env::var("PUNKTFUNK_MUTTER_HEADLESS_POWER_CYCLE").as_deref(),
-        Ok("1")
-    ) {
+    if !headless_opt_in() {
         return Ok(());
     }
 
@@ -696,14 +775,72 @@ async fn cycle_headless_power(dc: &zbus::Proxy<'_>, stop: &AtomicBool) -> Result
     Ok(())
 }
 
-// Only a virtual-only desktop with at least one known physical output may be cycled.
-fn exclusive_physical_connectors(state: &CurrentState) -> Option<Vec<&str>> {
-    if state.2.is_empty()
-        || state
+fn virtual_only(state: &CurrentState) -> bool {
+    !state.2.is_empty()
+        && state
             .2
             .iter()
-            .any(|l| l.5.is_empty() || l.5.iter().any(|spec| !is_virtual_connector(&spec.0)))
-    {
+            .all(|l| !l.5.is_empty() && l.5.iter().all(|spec| is_virtual_connector(&spec.0)))
+}
+
+// Never omit a live virtual output, or take over a virtual output from another application.
+fn group_owns_virtuals(state: &CurrentState, members: &[String]) -> bool {
+    let live: HashSet<&str> = state
+        .1
+        .iter()
+        .filter(|m| is_virtual_connector(&m.0 .0))
+        .map(|m| m.0 .0.as_str())
+        .collect();
+    !members.is_empty() && live == members.iter().map(String::as_str).collect()
+}
+
+// Apply only after a settled join or leave, using a surviving session's own proxy.
+async fn restore_group_layout(
+    dc: &zbus::Proxy<'_>,
+    members: &[String],
+    stop: &AtomicBool,
+) -> Result<()> {
+    let state = get_state(dc).await?;
+    if stop.load(Ordering::Relaxed) || !group_owns_virtuals(&state, members) {
+        return Ok(());
+    }
+    if !virtual_only(&state) {
+        let primary = state
+            .2
+            .iter()
+            .filter(|l| l.4)
+            .flat_map(|l| l.5.iter())
+            .find(|spec| members.contains(&spec.0))
+            .map(|spec| spec.0.as_str())
+            .unwrap_or(&members[0]);
+        let (mode, width, _) =
+            current_mode(&state, primary).context("headless survivor has no mode")?;
+        let scale = logical_scale(&state, primary).unwrap_or(1.0);
+        let config = build_exclusive_config(&state, primary, &mode, width, scale);
+        if config.iter().map(|l| l.5.len()).sum::<usize>() != members.len() {
+            bail!("headless group has an unconfigured virtual monitor");
+        }
+        let _: () = dc
+            .call(
+                "ApplyMonitorsConfig",
+                &(
+                    state.0,
+                    APPLY_TEMPORARY,
+                    config,
+                    HashMap::<String, Value<'static>>::new(),
+                ),
+            )
+            .await
+            .context("restore exclusive virtual group")?;
+        tracing::info!(?members, "mutter: restored exclusive virtual group after topology change");
+        settle_topology(Some(dc), None).await;
+    }
+    cycle_headless_power(dc, stop).await
+}
+
+// Only a virtual-only desktop with at least one known physical output may be cycled.
+fn exclusive_physical_connectors(state: &CurrentState) -> Option<Vec<&str>> {
+    if !virtual_only(state) {
         return None;
     }
     let physicals: Vec<_> = state
@@ -2316,6 +2453,42 @@ mod tests {
         assert!(!cfg[1].4 && cfg[1].0 == 1246 && cfg[1].5[0].0 == "Meta-0");
         assert_eq!(cfg[1].5[0].1, "5120x1440");
         assert!(cfg.iter().all(|l| l.5.iter().all(|m| m.0 != "eDP-1")));
+    }
+
+    #[test]
+    fn headless_group_survives_either_disconnect_order() {
+        for first in ["Meta-0", "Meta-1"] {
+            let mut group = super::HeadlessGroup::default();
+            group.join("Meta-0");
+            group.join("Meta-1");
+            group.leave(first);
+            assert_eq!(group.members.len(), 1);
+            assert!(group.repair);
+            let last = group.members[0].clone();
+            group.leave(&last);
+            assert!(group.members.is_empty());
+            assert!(!group.repair);
+        }
+    }
+
+    #[test]
+    fn headless_group_requires_every_virtual_output_to_be_owned() {
+        let state = (
+            1u32,
+            vec![
+                mon("Meta-0", &[(1920, 1080)]),
+                mon("Meta-1", &[(1920, 1080)]),
+                mon("DP-8", &[(1920, 1080)]),
+            ],
+            vec![logical(0, &["Meta-0"]), logical(1920, &["Meta-1"])],
+            HashMap::new(),
+        );
+        assert!(super::group_owns_virtuals(
+            &state,
+            &["Meta-0".into(), "Meta-1".into()]
+        ));
+        assert!(!super::group_owns_virtuals(&state, &["Meta-0".into()]));
+        assert!(!super::group_owns_virtuals(&state, &[]));
     }
 
     #[test]

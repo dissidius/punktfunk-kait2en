@@ -156,7 +156,12 @@ desktop DRM outputs must match Mutter's snapshot and use i915 or amdgpu, and at 
 must still be on. The Touch Bar's t2bdrm connector is ignored. Unknown connectors or drivers
 prevent the cycle. Disable the existing shell hook when testing this option.
 The manual power cycle was verified with eDP and two DisplayPort heads; this native
-implementation still requires hardware validation. It does not fix multi-client teardown.
+implementation still requires hardware validation. The experimental exclusive layout now belongs to the virtual-display group: a surviving
+session reapplies a temporary virtual-only configuration after the departing session has
+closed and the compositor has settled. The last session releases the group; the normal
+Mutter restoration remains responsible for the physical desktop. A topology change may
+briefly wake the physical outputs, and a repair may reflow the remaining virtual heads.
+Multi-client hardware validation is pending.
 
 ## Two devices at once
 
