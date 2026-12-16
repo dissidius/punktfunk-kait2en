@@ -548,6 +548,13 @@ fn session_thread(
         // auto-revert of a sibling's temporary config) must finish before
         // the lock drops. Cheap when already quiet: one read + 150 ms.
         settle_topology(tracked.as_ref().map(|(dc, _, _)| dc), None).await;
+        if want_config && exclusive && !dark {
+            if let Some((dc, _, _)) = &tracked {
+                if let Err(e) = cycle_headless_power(dc, &stop).await {
+                    tracing::warn!(error = %format!("{e:#}"), "mutter: headless power cycle failed");
+                }
+            }
+        }
         drop(topology_guard);
 
         // Keep `session` (and its zbus connection) alive. Every ~5 s
@@ -641,6 +648,111 @@ fn set_power_save(mode: i32) -> Result<()> {
             .await
             .context("set PowerSaveMode")
     })
+}
+
+// The workaround is opt-in: PowerSaveMode affects the entire Mutter desktop.
+async fn cycle_headless_power(dc: &zbus::Proxy<'_>, stop: &AtomicBool) -> Result<()> {
+    if !matches!(
+        std::env::var("PUNKTFUNK_MUTTER_HEADLESS_POWER_CYCLE").as_deref(),
+        Ok("1")
+    ) {
+        return Ok(());
+    }
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let state = get_state(dc).await?;
+    let Some(connectors) = exclusive_physical_connectors(&state) else {
+        tracing::debug!("mutter: headless power cycle skipped (layout not virtual-only)");
+        return Ok(());
+    };
+    let root = std::path::Path::new("/sys/class/drm");
+    if !physical_outputs_still_on(root, &connectors)
+        || dc.get_property::<i32>("PowerSaveMode").await? != POWER_SAVE_ON
+        || stop.load(Ordering::Relaxed)
+    {
+        return Ok(());
+    }
+
+    tracing::info!(
+        ?connectors,
+        "mutter: cycling power for exclusive virtual layout"
+    );
+    let off = dc.set_property("PowerSaveMode", POWER_SAVE_OFF).await;
+    if off.is_ok() {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    // Restore the global power state even if the off request fails or Stop arrives.
+    dc.set_property("PowerSaveMode", POWER_SAVE_ON)
+        .await
+        .context("restore PowerSaveMode")?;
+    off.context("set PowerSaveMode off")?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if physical_outputs_still_on(root, &connectors) {
+        tracing::warn!("mutter: physical outputs still on after headless power cycle");
+    }
+    Ok(())
+}
+
+// Only a virtual-only desktop with at least one known physical output may be cycled.
+fn exclusive_physical_connectors(state: &CurrentState) -> Option<Vec<&str>> {
+    if state.2.is_empty()
+        || state
+            .2
+            .iter()
+            .any(|l| l.5.is_empty() || l.5.iter().any(|spec| !is_virtual_connector(&spec.0)))
+    {
+        return None;
+    }
+    let physicals: Vec<_> = state
+        .1
+        .iter()
+        .filter(|m| !is_virtual_connector(&m.0 .0))
+        .map(|m| m.0 .0.as_str())
+        .collect();
+    (!physicals.is_empty()).then_some(physicals)
+}
+
+// Match all physical heads against Mutter's snapshot; refuse an unknown connected
+// connector, duplicate names, or an untested driver. The T2 Touch Bar is not a desktop head.
+fn physical_outputs_still_on(root: &std::path::Path, connectors: &[&str]) -> bool {
+    use std::fs;
+    let inspect = || -> Option<bool> {
+        let mut seen = Vec::new();
+        let mut any_on = false;
+        for entry in fs::read_dir(root).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let Some((card, output)) = name.to_str()?.split_once('-') else {
+                continue;
+            };
+            if !card.starts_with("card") || !entry.path().join("status").is_file() {
+                continue;
+            }
+            if fs::read_to_string(entry.path().join("status")).ok()?.trim() != "connected" {
+                continue;
+            }
+            let driver = fs::canonicalize(root.join(card).join("device/driver")).ok()?;
+            let driver = driver.file_name()?.to_str()?;
+            if driver == "t2bdrm" {
+                continue;
+            }
+            if !matches!(driver, "i915" | "amdgpu")
+                || !connectors.contains(&output)
+                || seen.iter().any(|s: &String| s == output)
+            {
+                return Some(false);
+            }
+            seen.push(output.to_owned());
+            let enabled = fs::read_to_string(entry.path().join("enabled")).ok()?;
+            let dpms = fs::read_to_string(entry.path().join("dpms")).ok()?;
+            any_on |= enabled.trim() == "enabled" || dpms.trim() == "On";
+        }
+        Some(seen.len() == connectors.len() && any_on)
+    };
+    inspect().unwrap_or(false)
 }
 
 const BUS_IDLE: &str = "org.gnome.Mutter.IdleMonitor";
@@ -2204,6 +2316,33 @@ mod tests {
         assert!(!cfg[1].4 && cfg[1].0 == 1246 && cfg[1].5[0].0 == "Meta-0");
         assert_eq!(cfg[1].5[0].1, "5120x1440");
         assert!(cfg.iter().all(|l| l.5.iter().all(|m| m.0 != "eDP-1")));
+    }
+
+    #[test]
+    fn headless_power_cycle_requires_a_virtual_only_layout() {
+        let mut state = (
+            1u32,
+            vec![
+                mon("Meta-0", &[(1920, 1080)]),
+                mon("eDP-1", &[(3072, 1920)]),
+            ],
+            vec![logical(0, &["Meta-0"])],
+            HashMap::new(),
+        );
+        assert_eq!(
+            super::exclusive_physical_connectors(&state),
+            Some(vec!["eDP-1"])
+        );
+        state.1.push(mon("DP-8", &[(1920, 1080)]));
+        state.1.push(mon("DP-9", &[(1920, 1080)]));
+        assert_eq!(
+            super::exclusive_physical_connectors(&state),
+            Some(vec!["eDP-1", "DP-8", "DP-9"])
+        );
+        state.2.push(logical(1920, &["DP-8"]));
+        assert_eq!(super::exclusive_physical_connectors(&state), None);
+        state.2.clear();
+        assert_eq!(super::exclusive_physical_connectors(&state), None);
     }
 
     /// A further screen keeps every monitor the layout before it showed (one that was off stays

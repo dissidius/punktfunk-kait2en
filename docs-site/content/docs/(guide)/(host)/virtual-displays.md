@@ -145,6 +145,19 @@ host** or an answer for this device only:
 
 **Follow the host in everything** removes the device's overrides.
 
+### Experimental KaiT2en headless power cycle
+
+On an Intel Apple T2 Mac running GNOME, physical outputs can retain their last image
+after an exclusive virtual layout removes them from the desktop. The fork's experimental
+`PUNKTFUNK_MUTTER_HEADLESS_POWER_CYCLE=1` host environment variable requests a temporary
+Mutter power-off/on cycle after the initial exclusive configuration. Both undocked and
+docked Intel/AMD layouts are eligible: all logical monitors must be virtual, all connected
+desktop DRM outputs must match Mutter's snapshot and use i915 or amdgpu, and at least one
+must still be on. The Touch Bar's t2bdrm connector is ignored. Unknown connectors or drivers
+prevent the cycle. Disable the existing shell hook when testing this option.
+The manual power cycle was verified with eDP and two DisplayPort heads; this native
+implementation still requires hardware validation. It does not fix multi-client teardown.
+
 ## Two devices at once
 
 The first device to stream decides what your monitors do. A device that connects while another
