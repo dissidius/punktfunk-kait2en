@@ -674,7 +674,10 @@ async fn cycle_headless_power(dc: &zbus::Proxy<'_>, stop: &AtomicBool) -> Result
         return Ok(());
     }
 
-    tracing::info!(connector, "mutter: cycling power for exclusive virtual layout");
+    tracing::info!(
+        connector,
+        "mutter: cycling power for exclusive virtual layout"
+    );
     let off = dc.set_property("PowerSaveMode", POWER_SAVE_OFF).await;
     if off.is_ok() {
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -728,7 +731,10 @@ fn internal_panel_still_on(root: &std::path::Path, connector: &str) -> bool {
                 return Some(false);
             }
             panel_on = Some(
-                fs::read_to_string(entry.path().join("enabled")).ok()?.trim() == "enabled"
+                fs::read_to_string(entry.path().join("enabled"))
+                    .ok()?
+                    .trim()
+                    == "enabled"
                     && fs::read_to_string(entry.path().join("dpms")).ok()?.trim() == "On",
             );
         }
