@@ -1483,11 +1483,8 @@ fn shell_pins_modes(version: &str) -> bool {
     major.is_some_and(|major| major >= MODES_SINCE)
 }
 
-/// Four-step handshake (module docs). `preferred_scale` is the client's
-/// remembered desktop scale, passed as the virtual mode's
-/// `preferred-scale` so Mutter creates the monitor already scaled
-/// (Mutter ≥ 48; older ignores unknown keys). Covers `extend`, where we
-/// never ApplyMonitorsConfig ourselves.
+/// RecordVirtual needs a usable scale before Mutter exposes the mode list.
+/// In extend mode this can be the only chance to set the scale.
 async fn connect(
     mode: Mode,
     hw_cursor: bool,
@@ -1518,7 +1515,15 @@ async fn connect(
                 Value::from(f64::from(mode.millihz()) / 1000.0),
             );
         }
-        if let Some(scale) = preferred_scale {
+        if let Some(want) = preferred_scale {
+            let scale = virtual_scale(want, mode.width, mode.height, &[]);
+            if (scale - want).abs() > 1e-3 {
+                tracing::info!(
+                    want,
+                    scale,
+                    "mutter: adjusted the virtual mode's preferred scale"
+                );
+            }
             vmode.insert("preferred-scale", Value::from(scale));
         }
         vmode.insert("is-preferred", Value::from(true));
@@ -1779,10 +1784,8 @@ async fn make_virtual_primary(
     apply_virtual(dc, mode, state, vconn, remembered_scale, what, build).await
 }
 
-/// Apply `build`'s config, given the new virtual monitor `vconn`'s mode id, its size and its
-/// scale. The scale is `remembered_scale` snapped to whole pixels, else the one Mutter derived
-/// from RecordVirtual's preferred scale; older Mutter stays at 1.0. A remembered scale Mutter
-/// refuses is retried at the derived one.
+/// Choose the scale against the selected mode, which can differ from the request.
+/// Keep a usable fallback for a compositor that rejects the first configuration.
 async fn apply_virtual(
     dc: &zbus::Proxy<'_>,
     mode: Mode,
@@ -1795,15 +1798,32 @@ async fn apply_virtual(
     let Some((vmode, w, h)) = virtual_mode(state, vconn, mode) else {
         bail!("virtual monitor {vconn} has no usable mode yet");
     };
-    let derived = logical_scale(state, vconn)
-        .filter(|s| s.is_finite() && *s > 0.0)
-        .unwrap_or(1.0);
-    let mut scale = match remembered_scale {
-        Some(want) if (want - derived).abs() > 1e-3 => {
-            snap_integral_scale(want, mode.width, mode.height)
-        }
-        _ => derived,
-    };
+    if w <= 0 || h <= 0 {
+        bail!("virtual monitor {vconn} has invalid dimensions {w}x{h}");
+    }
+    let supported = state
+        .1
+        .iter()
+        .find(|m| m.0 .0 == vconn)
+        .and_then(|m| m.1.iter().find(|md| md.0 == vmode))
+        .map(|md| md.5.as_slice())
+        .unwrap_or_default();
+    let choose = |want| virtual_scale(want, w as u32, h as u32, supported);
+    let shown = logical_scale(state, vconn).unwrap_or(1.0);
+    let want = remembered_scale.unwrap_or(shown);
+    let mut scale = choose(want);
+    let mut derived = choose(shown);
+    if (scale - derived).abs() <= 1e-3 {
+        derived = choose(1.0);
+    }
+    tracing::info!(
+        vconn,
+        w,
+        h,
+        want,
+        scale,
+        "mutter: selected virtual display scale"
+    );
     loop {
         let config = build(&vmode, (w, h), scale);
         let res: zbus::Result<()> = dc
@@ -1824,7 +1844,7 @@ async fn apply_virtual(
                     scale,
                     derived,
                     error = %format!("{e:#}"),
-                    "mutter: ApplyMonitorsConfig at the remembered scale failed — retrying at the derived scale"
+                    "mutter: ApplyMonitorsConfig failed — retrying with a fallback scale"
                 );
                 scale = derived;
             }
@@ -1990,17 +2010,49 @@ fn on_own_runtime<T: Send>(work: impl std::future::Future<Output = Result<T>> + 
     })
 }
 
-/// Snap `want` to a scale that gives the mode an integral logical size.
-/// Mutter rejects fractional scales where `width/scale` or `height/scale`
-/// is not an integer, and virtual monitors report no `supported-scales`.
-/// Searches nearby logical widths that keep the aspect; falls back to
-/// `want` (caller retries at derived). Pure, unit-tested.
-pub(crate) fn snap_integral_scale(want: f64, width: u32, height: u32) -> f64 {
-    if !want.is_finite() || want <= 0.0 {
+/// Prefer the selected mode's advertised scales. Without a list, keep a
+/// valid exact scale or step down by quarters until both axes divide evenly.
+fn virtual_scale(want: f64, width: u32, height: u32, supported: &[f64]) -> f64 {
+    if width == 0 || height == 0 || !want.is_finite() || want <= 0.0 {
         return 1.0;
     }
-    let (w, h) = (width as i64, height as i64);
-    let target = (w as f64 / want).round() as i64;
+    let integral = |scale: f64| {
+        [width, height].into_iter().all(|px| {
+            let logical = f64::from(px) / scale;
+            logical >= 1.0 && (logical - logical.round()).abs() < 1e-3
+        })
+    };
+    if let Some(scale) = supported
+        .iter()
+        .copied()
+        .filter(|s| s.is_finite() && *s > 0.0 && integral(*s))
+        .min_by(|a, b| {
+            (a - want)
+                .abs()
+                .total_cmp(&(b - want).abs())
+                .then(a.total_cmp(b))
+        })
+    {
+        return scale;
+    }
+    let exact = snap_integral_scale(want, width, height);
+    if (exact - want).abs() < 1e-6 && integral(exact) {
+        return exact;
+    }
+    (4..=16)
+        .rev()
+        .map(|q| f64::from(q) / 4.0)
+        .find(|&s| s <= want && integral(s))
+        .unwrap_or(1.0)
+}
+
+/// Recover an exact ratio from a rounded desktop scale.
+pub(crate) fn snap_integral_scale(want: f64, width: u32, height: u32) -> f64 {
+    if width == 0 || height == 0 || !want.is_finite() || want < 0.5 {
+        return 1.0;
+    }
+    let (w, h) = (i128::from(width), i128::from(height));
+    let target = (w as f64 / want).round() as i128;
     (target - 8..=target + 8)
         .filter(|lw| *lw >= 1 && (h * lw) % w == 0)
         .map(|lw| w as f64 / lw as f64)
@@ -2499,6 +2551,29 @@ mod tests {
             pick_keep_mode(pre, &state),
             Some(("s-100".to_string(), 3440, 1440))
         );
+    }
+
+    #[test]
+    fn virtual_scale_checks_both_axes_before_recording() {
+        use super::virtual_scale;
+        assert_eq!(virtual_scale(2.25, 1920, 1080, &[]), 2.0);
+        assert_eq!(virtual_scale(2.25, 1080, 1920, &[]), 2.0);
+        assert_eq!(virtual_scale(2.25, 2160, 1080, &[]), 2.25);
+        assert_eq!(virtual_scale(1.5, 1366, 768, &[]), 1.0);
+        assert_eq!(virtual_scale(1.0, 1920, 1080, &[]), 1.0);
+        assert_eq!(virtual_scale(1.666_666_6, 3840, 2400, &[]), 3840.0 / 2304.0);
+    }
+
+    #[test]
+    fn virtual_scale_uses_the_selected_modes_list() {
+        use super::virtual_scale;
+        let scales = [f64::NAN, 0.0, 2.25, 2.0, 1.5, 1.0];
+        assert_eq!(virtual_scale(2.25, 1920, 1080, &scales), 2.0);
+        assert_eq!(virtual_scale(1.75, 1920, 1080, &scales), 1.5);
+        assert_eq!(virtual_scale(1.5, 1920, 1080, &[1.0]), 1.0);
+        assert_eq!(virtual_scale(1.5, 1920, 1080, &scales), 1.5);
+        assert_eq!(virtual_scale(f64::NAN, 1920, 1080, &[]), 1.0);
+        assert_eq!(virtual_scale(2.0, 0, 1080, &[]), 1.0);
     }
 
     #[test]
