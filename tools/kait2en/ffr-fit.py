@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Launch the existing FFR profile on a fixed 1080p display inside Gamescope."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+
+def xdg(key, fallback):
+    return Path(os.getenv(key) or Path.home() / fallback)
+
+
+DATA = xdg("XDG_DATA_HOME", ".local/share")
+CONFIG = xdg("XDG_CONFIG_HOME", ".config")
+STATE = xdg("XDG_STATE_HOME", ".local/state") / "punktfunk-kait2en" / "ffr-fit"
+APP = DATA / "applications/punktfunk-ffr-fit.desktop"
+BIN = Path.home() / ".local/bin/punktfunk-ffr-fit"
+MARK = "X-Punktfunk-FFR-Fit=true"
+SELF = Path(__file__).resolve()
+
+
+def game_id():
+    for base in (DATA, CONFIG):
+        db = base / "faugus-launcher/games.json"
+        if not db.is_file():
+            continue
+        games = json.loads(db.read_text())
+        if not isinstance(games, list):
+            raise ValueError(f"Unrecognized Faugus database in {db}")
+        matches = [g for g in games if isinstance(g, dict) and
+                   Path(str(g.get("path", ""))).name.casefold() == "ffrs.exe"]
+        if len(matches) > 1:
+            raise ValueError("Multiple FFR profiles found. Keep one or use the original launcher.")
+        if not matches:
+            continue
+        game = matches[0]
+        key = game.get("gameid")
+        if not isinstance(key, str) or not key.strip() or key.startswith("-"):
+            raise ValueError("Invalid FFR profile ID")
+        if any(Path(arg).name == "gamescope" for arg in shlex.split(game.get("launch_arguments") or "")):
+            raise ValueError("This profile already launches Gamescope. Avoid nesting it twice.")
+        return key
+    raise ValueError("No FFRS.exe profile in the native Faugus games.json files")
+
+
+def require(name):
+    path = shutil.which(name)
+    if not path:
+        raise ValueError(f"Missing {name} on PATH")
+    return path
+
+
+def plan():
+    if not os.getenv("WAYLAND_DISPLAY"):
+        raise ValueError("Start this from the GNOME Wayland session")
+    if os.getenv("GAMESCOPE_WAYLAND_DISPLAY") or os.getenv("WAYLAND_SOCKET"):
+        raise ValueError("Already inside Gamescope or using an inherited Wayland socket")
+    gamescope = require("gamescope")
+    faugus = require("faugus-launcher")
+    key = game_id()
+    help_text = subprocess.run([gamescope, "--help"], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=10, text=True).stdout
+    for flag in ("--backend", "--expose-wayland", "--scaler", "--fullscreen"):
+        if flag not in help_text:
+            raise ValueError(f"Installed Gamescope does not advertise {flag}")
+    # Lowercase dimensions fix the game's display. Fullscreen follows the outer output.
+    return [gamescope, "--backend", "sdl", "-f", "-w", "1920", "-h", "1080",
+            "-S", "fit", "-F", "linear", "--expose-wayland", "--",
+            sys.executable, str(SELF), "--inside", faugus, key]
+
+
+def inside(faugus, key):
+    display = os.getenv("WAYLAND_DISPLAY")
+    if not display or display != os.getenv("GAMESCOPE_WAYLAND_DISPLAY") or display == os.getenv("PF_FFR_OUTER"):
+        raise ValueError("Gamescope did not provide a separate Wayland display")
+    os.environ.pop("PF_FFR_OUTER", None)
+    os.environ["PROTON_ENABLE_WAYLAND"] = "1"
+    print("FFR fit: nested Wayland display ready", flush=True)
+    info = shutil.which("wayland-info")
+    if info:
+        try:
+            probe = subprocess.run([info], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
+            if probe.returncode == 0:
+                state = "available" if b"wl_subcompositor" in probe.stdout else "missing"
+                print(f"FFR fit: nested wl_subcompositor {state}", flush=True)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    os.execv(faugus, [faugus, "--game", key])
+
+
+def replace_file(path, data, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        new = Path(tmp) / "new"
+        new.write_bytes(data)
+        new.chmod(mode)
+        new.replace(path)
+
+
+def owned():
+    if APP.is_symlink() or (APP.exists() and MARK not in APP.read_text().splitlines()):
+        raise ValueError(f"Unrelated file at {APP}")
+    if BIN.is_symlink() or (BIN.exists() and b'X-Punktfunk-FFR-Fit=true' not in BIN.read_bytes()):
+        raise ValueError(f"Unrelated file at {BIN}")
+
+
+def install():
+    owned()
+    if not re.fullmatch(r"[/A-Za-z0-9._ -]+", str(BIN)):
+        raise ValueError("Unsupported shortcut path. Run this file directly.")
+    content = f"""[Desktop Entry]
+Type=Application
+Name=FFR (1080p Fit)
+Comment=Start Final Fantasy Resonance via Faugus in fullscreen Gamescope
+Exec="{BIN}"
+Icon=applications-games
+Terminal=false
+Categories=Game;
+{MARK}
+"""
+    replace_file(BIN, SELF.read_bytes(), 0o700)
+    replace_file(APP, content.encode(), 0o644)
+    print("Installed FFR (1080p Fit). Original Faugus profile unchanged.")
+
+
+def driver():
+    # Report the module mapped by the game, without recording its command line.
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if proc.stat().st_uid != os.getuid() or proc.joinpath("comm").read_bytes().strip().lower() != b"ffrs.exe":
+                continue
+            modules = proc.joinpath("maps").read_bytes().lower()
+            return ", ".join(s for s in ("winewayland.drv", "winex11.drv") if s.encode() in modules)
+        except OSError:
+            continue
+    return ""
+
+
+def active_outputs(monitors, logicals):
+    sizes = {}
+    for spec, modes, _ in monitors:
+        for mode in modes:
+            if mode[-1].get("is-current"):
+                sizes[spec[0]] = f"{mode[1]}x{mode[2]}"
+    return ", ".join(sorted(f"{spec[0]} {sizes.get(spec[0], '?')} @{logical[2]:g}x"
+                            for logical in logicals for spec in logical[5]))
+
+
+def monitor_reader():
+    # Read the outer GNOME layout only. A missing desktop bus must not stop the game.
+    try:
+        from gi.repository import Gio
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except Exception:
+        return lambda: ""
+
+    def read():
+        try:
+            state = bus.call_sync("org.gnome.Mutter.DisplayConfig",
+                                  "/org/gnome/Mutter/DisplayConfig",
+                                  "org.gnome.Mutter.DisplayConfig", "GetCurrentState",
+                                  None, None, Gio.DBusCallFlags.NONE, 800, None).unpack()
+            return active_outputs(state[1], state[2])
+        except Exception:
+            return ""
+
+    return read
+
+
+def diagnostics(pipe, write):
+    # Faugus also prints the launch environment. Keep only display diagnostics.
+    for line in pipe:
+        if line.startswith("FFR fit:") or re.search(
+                r"BadRRCrtc|wl_subcompositor|failed to initialize|failed to create.*(window|vulkan)|"
+                r"unknown option|unrecognized option|failed to connect to wayland|"
+                r"failed to open display|no capable devices|SDL_Init failed", line, re.I):
+            write(line.strip()[:240])
+
+
+def launch(cmd):
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("FFR Fit is already running") from None
+        if driver():
+            raise ValueError("Close the running FFR game before starting this test")
+        log = STATE / "latest.log"
+        print(f"FFR fit: private log at {log}", flush=True)
+        env = dict(os.environ, SDL_VIDEODRIVER="wayland", PF_FFR_OUTER=os.environ["WAYLAND_DISPLAY"])
+        read = monitor_reader()
+        with open(log, "w", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600)) as out:
+            os.fchmod(out.fileno(), 0o600)
+            guard = threading.Lock()
+
+            def write(line):
+                with guard:
+                    print(line, file=out, flush=True)
+
+            write("FFR fit: fullscreen, 1920x1080, fit, SDL on Wayland")
+            with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, text=True,
+                                  errors="replace", stderr=subprocess.STDOUT) as child:
+                reader = threading.Thread(target=diagnostics, args=(child.stdout, write), daemon=True)
+                reader.start()
+                last = layout = ""
+                while child.poll() is None:
+                    current = driver()
+                    if current and current != last:
+                        write(f"FFR fit: game modules {current}")
+                        last = current
+                    active = read()
+                    if active and active != layout:
+                        write(f"FFR fit: GNOME {active}")
+                        layout = active
+                    try:
+                        child.wait(timeout=2 if last else 1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                reader.join(timeout=2)
+                write(f"FFR fit: Gamescope exit {child.returncode}")
+                return child.returncode
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="check dependencies and the profile")
+    mode.add_argument("--install", action="store_true", help="add an independent GNOME launcher")
+    mode.add_argument("--remove", action="store_true", help="remove only this launcher and shortcut")
+    mode.add_argument("--report", action="store_true", help="show the latest display diagnostics")
+    mode.add_argument("--inside", nargs=2, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.inside:
+        inside(*args.inside)
+    elif args.remove:
+        owned()
+        APP.unlink(missing_ok=True)
+        BIN.unlink(missing_ok=True)
+        print("Removed the FFR Fit launcher. Local log retained.")
+    elif args.report:
+        print((STATE / "latest.log").read_text(), end="")
+    else:
+        cmd = plan()
+        if args.check or args.install:
+            print("FFR fit: Faugus profile found. Gamescope options available.")
+            if args.install:
+                install()
+        else:
+            return launch(cmd)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        sys.exit(f"FFR fit: {exc}")

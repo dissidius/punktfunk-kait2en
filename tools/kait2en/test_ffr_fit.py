@@ -1,0 +1,171 @@
+"""Exercise the real launcher with isolated Faugus and Gamescope stand-ins."""
+
+import json
+import os
+import runpy
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+SCRIPT = Path(__file__).with_name("ffr-fit.py").resolve()
+
+
+class FitTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="ffr fit ")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.data = self.home / ".local/share"
+        self.app = self.data / "applications/punktfunk-ffr-fit.desktop"
+        self.bin = self.home / ".local/bin/punktfunk-ffr-fit"
+        self.db = self.data / "faugus-launcher/games.json"
+        self.db.parent.mkdir(parents=True)
+        self.profile = {"gameid": "final-fantasy-resonance",
+                        "path": "/games/FINAL FANTASY RESONANCE/FFRS.exe",
+                        "wayland": True, "launch_arguments": "/home/test/.local/bin/artitux"}
+        self.db.write_text(json.dumps([self.profile]))
+        self.env = dict(HOME=str(self.home), PATH=f"{self.home}:/usr/bin:/bin",
+                        WAYLAND_DISPLAY="wayland-0")
+        self.stub("gamescope", """
+import sys, os, json
+from pathlib import Path
+if '--help' in sys.argv:
+    print('--backend --scaler --fullscreen --expose-wayland')
+    sys.exit()
+Path.home().joinpath('outer').write_text(json.dumps(sys.argv[1:sys.argv.index('--')]))
+if 'BROKEN' not in os.environ:
+    os.environ['WAYLAND_DISPLAY'] = os.environ['GAMESCOPE_WAYLAND_DISPLAY'] = 'gamescope-0'
+args = sys.argv[sys.argv.index('--')+1:]
+os.execv(args[0],args)
+""")
+        self.stub("faugus-launcher", """
+import os, json, sys
+from pathlib import Path
+Path.home().joinpath('inner').write_text(json.dumps(
+    [sys.argv[1:], os.environ['WAYLAND_DISPLAY'], os.environ['PROTON_ENABLE_WAYLAND']]))
+print('unrelated-launcher-data')
+sys.exit(int(os.getenv('EXIT', '0')))
+""")
+
+    def stub(self, name, source):
+        path = self.home / name
+        path.write_text("#!/usr/bin/python3\n" + source)
+        path.chmod(0o700)
+
+    def call(self, *args, script=SCRIPT, code=0):
+        result = subprocess.run([sys.executable, str(script), *args], env=self.env,
+                                capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def test_install_and_start(self):
+        saved = self.db.read_bytes()
+        self.call("--check")
+        self.assertFalse(self.app.exists())
+        self.call("--install")
+        self.call("--install")
+        self.assertIn(f'Exec="{self.bin}"', self.app.read_text())
+        if shutil.which("desktop-file-validate"):
+            subprocess.run(["desktop-file-validate", self.app], check=True)
+        self.call(script=self.bin)
+        outer = json.loads((self.home / "outer").read_text())
+        self.assertEqual(outer, ["--backend", "sdl", "-f", "-w", "1920", "-h", "1080",
+                                 "-S", "fit", "-F", "linear", "--expose-wayland"])
+        self.assertEqual(json.loads((self.home / "inner").read_text()),
+                         [["--game", self.profile["gameid"]], "gamescope-0", "1"])
+        self.assertNotIn("unrelated-launcher-data", self.call("--report"))
+        self.call("--remove", script=self.bin)
+        self.assertFalse(self.app.exists())
+        self.assertFalse(self.bin.exists())
+        self.assertEqual(saved, self.db.read_bytes())
+
+    def test_physical_and_virtual(self):
+        outputs = runpy.run_path(str(SCRIPT))["active_outputs"]
+        retina = ("eDP-1", "APP", "Color LCD", "private")
+        phone = ("Meta-0", "Meta", "", "")
+        monitors = [(spec, [("m", w, h, 60., 1., [], {"is-current": True})], {})
+                    for spec, w, h in [(retina, 3072, 1920), (phone, 1920, 1080)]]
+        self.assertEqual(outputs(monitors, [(0, 0, 1., 0, True, [phone], {})]),
+                         "Meta-0 1920x1080 @1x")
+        self.assertEqual(outputs(monitors[:1], [(0, 0, 2., 0, True, [retina], {})]),
+                         "eDP-1 3072x1920 @2x")
+
+    def test_mutter_reply(self):
+        try:
+            from gi.repository import GLib, Gio
+        except ImportError:
+            self.skipTest("PyGObject unavailable")
+        reader = runpy.run_path(str(SCRIPT))["monitor_reader"]
+        spec = ("eDP-1", "APP", "LCD", "serial")
+        modes = [("id", 3072, 1920, 60., 1., [], {"is-current": GLib.Variant("b", True)})]
+        reply = GLib.Variant("(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})",
+                             (1, [(spec, modes, {})], [(0, 0, 2., 0, True, [spec], {})], {}))
+        with patch.object(Gio, "bus_get_sync") as bus:
+            bus.return_value.call_sync.return_value = reply
+            read = reader()
+            self.assertEqual(read(), "eDP-1 3072x1920 @2x")
+            bus.return_value.call_sync.side_effect = OSError()
+            self.assertEqual(read(), "")
+
+    def test_wayland_probe(self):
+        self.stub("wayland-info", "print('wl_subcompositor')")
+        self.call()
+        self.assertIn("wl_subcompositor available", self.call("--report"))
+        self.assertEqual((self.home / ".local/state/punktfunk-kait2en/ffr-fit/latest.log").stat().st_mode & 0o777, 0o600)
+
+    def test_no_session(self):
+        self.env.pop("WAYLAND_DISPLAY")
+        self.assertIn("GNOME Wayland", self.call("--install", code=1))
+
+    def test_wrong_wayland_socket(self):
+        self.env["BROKEN"] = "1"
+        self.call(code=1)
+        self.assertFalse((self.home / "inner").exists())
+        self.assertIn("separate Wayland", self.call("--report"))
+
+    def test_no_nesting(self):
+        self.env["GAMESCOPE_WAYLAND_DISPLAY"] = "gamescope-0"
+        self.assertIn("Already inside", self.call(code=1))
+
+    def test_exit_code(self):
+        self.env["EXIT"] = "17"
+        self.call(code=17)
+        self.assertIn("exit 17", self.call("--report"))
+
+    def test_existing_gamescope(self):
+        self.profile["launch_arguments"] = "gamescope -f --"
+        self.db.write_text(json.dumps([self.profile]))
+        self.assertIn("already launches", self.call(code=1))
+
+    def test_missing_and_ambiguous(self):
+        self.db.write_text("[]")
+        self.assertIn("No FFRS", self.call(code=1))
+        self.db.write_text(json.dumps([self.profile, self.profile]))
+        self.assertIn("Multiple", self.call(code=1))
+
+    def test_unrelated_file(self):
+        self.app.parent.mkdir(parents=True)
+        self.app.write_text("unrelated")
+        self.call("--install", code=1)
+        self.call("--remove", code=1)
+        self.assertEqual(self.app.read_text(), "unrelated")
+
+    def test_literal_profile_id(self):
+        self.profile["gameid"] = "ffr $(touch flag)"
+        self.db.write_text(json.dumps([self.profile]))
+        self.call()
+        self.assertEqual(json.loads((self.home / "inner").read_text())[0][1], self.profile["gameid"])
+
+    def test_old_gamescope(self):
+        self.stub("gamescope", "print('--backend --scaler --fullscreen')")
+        self.assertIn("--expose-wayland", self.call("--install", code=1))
+        self.assertFalse(self.app.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
