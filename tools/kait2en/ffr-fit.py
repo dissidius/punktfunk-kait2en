@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch the existing FFR profile on a fixed 1080p display inside Gamescope."""
+"""Launch FFR on a private Gamescope display with optional Retina switching."""
 
 import argparse
 import fcntl
@@ -139,7 +139,68 @@ def inside(command):
         os.environ.pop(key, None)
     os.environ.update(SDL_VIDEODRIVER="x11", GDK_BACKEND="x11", QT_QPA_PLATFORM="xcb")
     stage("isolated XWayland ready, starting " + Path(command[0]).name)
-    os.execv(command[0], command)
+    if os.environ.pop("PF_FFR_RETINA", "") != "1":
+        os.execv(command[0], command)
+    with subprocess.Popen(command) as game:
+        track_panel(game)
+        raise SystemExit(game.wait())
+
+
+STREAM = (1920, 1080)
+RETINA = (3072, 1920)
+
+
+def target_mode(layout):
+    # Ignore incomplete, mixed and docked layouts during the transition.
+    if re.fullmatch(r"Meta-[0-9]+ 1920x1080 @[0-9.]+x", layout):
+        return STREAM
+    if re.fullmatch(r"eDP-1 3072x1920 @[0-9.]+x", layout):
+        return RETINA
+    return None
+
+
+def query(*argv):
+    return subprocess.check_output(argv, env=dict(os.environ, LC_ALL="C"), timeout=3,
+                                   stderr=subprocess.DEVNULL, text=True).strip()
+
+
+def set_mode(size):
+    # The property belongs to Gamescope server 0, never the GNOME display.
+    prop = "GAMESCOPE_XWAYLAND_MODE_CONTROL"
+    server = query("xprop", "-root", "GAMESCOPE_XWAYLAND_SERVER_ID")
+    if not re.fullmatch(r"GAMESCOPE_XWAYLAND_SERVER_ID\(CARDINAL\)\s*=\s*0", server):
+        raise ValueError("unverified Gamescope display")
+    w, h = size
+    query("xprop", "-root", "-f", prop, "32c", "-set", prop, f"0, {w}, {h}, 1")
+    for _ in range(8):
+        time.sleep(0.25)
+        if re.search(rf"current {w} x {h}\b", query("xrandr", "--current")):
+            return True
+    return False
+
+
+def track_panel(game):
+    read = monitor_reader()
+    previous, applied = None, STREAM
+    stage("Retina tracking started")
+    while game.poll() is None:
+        wanted = target_mode(read())
+        if wanted and wanted == previous and wanted != applied:
+            try:
+                ok = set_mode(wanted)
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                stage(f"mode switching unavailable ({type(exc).__name__}), game left running")
+                return
+            w, h = wanted
+            stage(f"nested display {w}x{h} " + ("confirmed" if ok else "unconfirmed"))
+            if not ok:
+                return
+            applied = wanted
+        previous = wanted
+        try:
+            game.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def replace_file(path, data, mode):
@@ -158,15 +219,15 @@ def owned():
         raise ValueError(f"Unrelated file at {BIN}")
 
 
-def install():
+def install(native):
     owned()
     if not re.fullmatch(r"[/A-Za-z0-9._ -]+", str(BIN)):
         raise ValueError("Unsupported shortcut path. Run this file directly.")
     content = f"""[Desktop Entry]
 Type=Application
-Name=FFR (1080p Fit)
+Name=FFR ({"Retina Auto" if native else "1080p Fit"})
 Comment=Start Final Fantasy Resonance via Faugus in fullscreen Gamescope
-Exec="{BIN}"
+Exec="{BIN}"{' --native' if native else ''}
 Icon=applications-games
 Terminal=false
 Categories=Game;
@@ -174,7 +235,7 @@ Categories=Game;
 """
     replace_file(BIN, SELF.read_bytes(), 0o700)
     replace_file(APP, content.encode(), 0o644)
-    print("Installed FFR (1080p Fit). Original Faugus profile unchanged.")
+    print("Installed FFR (Retina Auto)." if native else "Installed FFR (1080p Fit).")
 
 
 def driver():
@@ -250,7 +311,7 @@ def diagnostics(pipe, write):
             write("FFR fit: Wine sync initialized")
 
 
-def launch(cmd):
+def launch(cmd, native):
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (STATE / "lock").open("a") as lock:
         try:
@@ -261,7 +322,7 @@ def launch(cmd):
             raise ValueError("Close the running FFR game before starting this test")
         log = STATE / "latest.log"
         print(f"FFR fit: private log at {log}", flush=True)
-        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        env = dict(os.environ, PYTHONUNBUFFERED="1", PF_FFR_RETINA=str(int(native)))
         read = monitor_reader()
         with open(log, "w", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600)) as out:
             os.fchmod(out.fileno(), 0o600)
@@ -325,6 +386,7 @@ def show_status():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native", action="store_true", help="follow the undocked Retina panel after disconnect")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="check dependencies and the profile")
     mode.add_argument("--install", action="store_true", help="add an independent GNOME launcher")
@@ -356,13 +418,18 @@ def main():
         show_status()
     else:
         cmd = plan()
+        if args.native:
+            require("xprop")
+            require("xrandr")
+            if not monitor_reader()():
+                raise ValueError("Cannot read GNOME outputs. Retry after the desktop settles.")
         if args.check or args.install:
             print("FFR fit: Faugus profile found. Gamescope options available.")
             if args.install:
-                install()
+                install(args.native)
                 show_status()
         else:
-            return launch(cmd)
+            return launch(cmd, args.native)
 
 
 if __name__ == "__main__":

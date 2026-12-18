@@ -61,7 +61,7 @@ sys.exit(int(os.getenv('EXIT', '0')))
 
     def call(self, *args, script=SCRIPT, code=0):
         result = subprocess.run([sys.executable, str(script), *args], env=self.env,
-                                capture_output=True, text=True, timeout=8)
+                                capture_output=True, text=True, timeout=14)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
@@ -221,6 +221,80 @@ print("ntsync: up and running.")
             self.assertIn("currently active: yes", self.call("--install"))
             self.assertIn("already running", self.call(code=1))
             self.assertFalse((self.home / "outer").exists())
+
+    def test_native_handoff(self):
+        # Stand in for GNOME and simulate one disconnect followed by a reconnect.
+        self.env["PYTHONPATH"] = str(self.home)
+        package = self.home / "gi"
+        package.mkdir()
+        (package / "__init__.py").touch()
+        (package / "repository.py").write_text("""
+from pathlib import Path
+class Gio:
+    class BusType:
+        SESSION = 0
+    class DBusCallFlags:
+        NONE = 0
+    @staticmethod
+    def bus_get_sync(*args): return Gio()
+    def call_sync(self,*args): return self
+    def unpack(self):
+        panel = (Path.home() / 'panel').exists()
+        conn, w, h, scale = ('eDP-1',3072,1920,2.) if panel else ('Meta-0',1920,1080,1.)
+        spec = (conn,'a','b','c')
+        modes = [('id',w,h,60.,1.,[],{'is-current':True})]
+        return (0,[(spec,modes,{})],[(0,0,scale,0,True,[spec],{})],{})
+""")
+        self.stub("xprop", """
+import sys, os
+from pathlib import Path
+assert os.environ["DISPLAY"] == ":3"
+if '-set' not in sys.argv:
+    print("GAMESCOPE_XWAYLAND_SERVER_ID(CARDINAL) = 0")
+else:
+    with (Path.home() / 'modes').open('a') as log:
+        print(sys.argv[-1], file=log)
+""")
+        self.stub("xrandr", """
+from pathlib import Path
+mode = (Path.home() / 'modes').read_text().splitlines()[-1].split(', ')
+print(f'Screen 0: minimum 1 x 1, current {mode[1]} x {mode[2]}, maximum 8192 x 8192')
+""")
+        self.stub("faugus-launcher", """
+from pathlib import Path
+import time
+p = Path.home() / 'panel'
+p.touch()
+for i in range(100):
+    log = Path.home() / 'modes'
+    if log.exists():
+        p.unlink(missing_ok=True)
+        if len(log.read_text().splitlines()) == 2:
+            time.sleep(.45)
+            break
+    time.sleep(.08)
+""")
+        self.call("--install", "--native")
+        self.assertIn('" --native', self.app.read_text())
+        self.call("--native", script=self.bin)
+        self.assertEqual((self.home / "modes").read_text().splitlines(),
+                         ["0, 3072, 1920, 1", "0, 1920, 1080, 1"])
+        report = self.call("--report")
+        self.assertIn("3072x1920 confirmed", report)
+        self.assertIn("1920x1080 confirmed", report)
+
+    def test_protect_outer_display(self):
+        func = runpy.run_path(str(SCRIPT))["set_mode"]
+        calls = []
+        with patch.dict(func.__globals__, query=lambda *a: calls.append(a) or "no such atom"):
+            with self.assertRaises(ValueError):
+                func((3072, 1920))
+        self.assertEqual(calls, [("xprop", "-root", "GAMESCOPE_XWAYLAND_SERVER_ID")])
+
+    def test_ignore_dock(self):
+        target = runpy.run_path(str(SCRIPT))["target_mode"]
+        for layout in ("", "eDP-1 3072x1920 @2x, DP-1 1920x1080 @1x", "Meta-0 800x600 @1x"):
+            self.assertIsNone(target(layout))
 
     def test_old_gamescope(self):
         self.stub("gamescope", "print('--backend --fullscreen')")
