@@ -30,7 +30,7 @@ class FitTest(unittest.TestCase):
                         "wayland": True, "launch_arguments": "/home/test/.local/bin/artitux"}
         self.db.write_text(json.dumps([self.profile]))
         self.env = dict(HOME=str(self.home), PATH=f"{self.home}:/usr/bin:/bin",
-                        WAYLAND_DISPLAY="wayland-0")
+                        WAYLAND_DISPLAY="wayland-0", DISPLAY=":0", PROTON_ENABLE_WAYLAND="1")
         self.stub("gamescope", """
 import sys, os, json
 from pathlib import Path
@@ -39,7 +39,9 @@ if '--help' in sys.argv:
     sys.exit()
 Path.home().joinpath('outer').write_text(json.dumps(sys.argv[1:sys.argv.index('--')]))
 if 'BROKEN' not in os.environ:
-    os.environ['WAYLAND_DISPLAY'] = os.environ['GAMESCOPE_WAYLAND_DISPLAY'] = 'gamescope-0'
+    os.environ.pop("WAYLAND_DISPLAY", None)
+    os.environ["DISPLAY"] = ":3"
+    os.environ["GAMESCOPE_WAYLAND_DISPLAY"] = "gamescope-0"
 args = sys.argv[sys.argv.index('--')+1:]
 os.execv(args[0],args)
 """)
@@ -47,7 +49,7 @@ os.execv(args[0],args)
 import os, json, sys
 from pathlib import Path
 Path.home().joinpath('inner').write_text(json.dumps(
-    [sys.argv[1:], os.environ['WAYLAND_DISPLAY'], os.environ['PROTON_ENABLE_WAYLAND']]))
+    [sys.argv[1:], os.environ['DISPLAY'], os.environ.get('PROTON_ENABLE_WAYLAND')]))
 print('unrelated-launcher-data')
 sys.exit(int(os.getenv('EXIT', '0')))
 """)
@@ -75,9 +77,9 @@ sys.exit(int(os.getenv('EXIT', '0')))
         self.call(script=self.bin)
         outer = json.loads((self.home / "outer").read_text())
         self.assertEqual(outer, ["--backend", "sdl", "-f", "-w", "1920", "-h", "1080",
-                                 "-S", "fit", "-F", "linear", "--expose-wayland"])
+                                 "-S", "fit", "-F", "linear"])
         self.assertEqual(json.loads((self.home / "inner").read_text()),
-                         [["--game", self.profile["gameid"]], "gamescope-0", "1"])
+                         [["--game", self.profile["gameid"]], ":3", None])
         self.assertNotIn("unrelated-launcher-data", self.call("--report"))
         self.call("--remove", script=self.bin)
         self.assertFalse(self.app.exists())
@@ -112,11 +114,52 @@ sys.exit(int(os.getenv('EXIT', '0')))
             bus.return_value.call_sync.side_effect = OSError()
             self.assertEqual(read(), "")
 
-    def test_wayland_probe(self):
-        self.stub("wayland-info", "print('wl_subcompositor')")
+    def test_private_report(self):
         self.call()
-        self.assertIn("wl_subcompositor available", self.call("--report"))
+        self.assertIn("launcher currently active: no", self.call("--report"))
         self.assertEqual((self.home / ".local/state/punktfunk-kait2en/ffr-fit/latest.log").stat().st_mode & 0o777, 0o600)
+
+    def test_host_faugus(self):
+        package = self.home / "faugus"
+        package.mkdir()
+        (package / "__init__.py").touch()
+        (package / "runner.py").write_text("""
+import json, os, shlex
+from pathlib import Path
+UMU_RUN = str(Path.home() / "umu-run")
+def load_game_from_json(key):
+    return json.loads((Path.home() / ".local/share/faugus-launcher/games.json").read_text())[0]
+def build_launch_command(game):
+    assert not game["wayland"]
+    return shlex.join(["artitux", UMU_RUN, game["path"], "--test-mode"])
+class FaugusRun:
+    def __init__(self, command, *args, **kwargs):
+        self.cmd = shlex.split(command)
+    def run(self):
+        assert os.environ["WAYLAND_DISPLAY"] == "wayland-0"
+        os.execvp(self.cmd[0], self.cmd)
+""")
+        self.stub("artitux", """
+import os, sys
+assert os.environ["DISPLAY"] == ":0"
+os.environ["ARTITUX_TEST"] = "yes"
+os.execv(sys.argv[1], sys.argv[1:])
+""")
+        self.stub("umu-run", """
+import os, sys, json
+from pathlib import Path
+assert os.environ["ARTITUX_TEST"] == "yes"
+assert os.environ["DISPLAY"] == ":3"
+assert "WAYLAND_DISPLAY" not in os.environ
+assert "PROTON_ENABLE_WAYLAND" not in os.environ
+Path.home().joinpath('args').write_text(json.dumps(sys.argv[1:]))
+print("ntsync: up and running.")
+""")
+        original = self.db.read_bytes()
+        self.call()
+        self.assertEqual(self.db.read_bytes(), original)
+        self.assertEqual(json.loads((self.home / "args").read_text()), [self.profile["path"], "--test-mode"])
+        self.assertIn("Wine sync initialized", self.call("--report"))
 
     def test_no_session(self):
         self.env.pop("WAYLAND_DISPLAY")
@@ -126,7 +169,7 @@ sys.exit(int(os.getenv('EXIT', '0')))
         self.env["BROKEN"] = "1"
         self.call(code=1)
         self.assertFalse((self.home / "inner").exists())
-        self.assertIn("separate Wayland", self.call("--report"))
+        self.assertIn("isolated XWayland", self.call("--report"))
 
     def test_no_nesting(self):
         self.env["GAMESCOPE_WAYLAND_DISPLAY"] = "gamescope-0"
@@ -161,9 +204,27 @@ sys.exit(int(os.getenv('EXIT', '0')))
         self.call()
         self.assertEqual(json.loads((self.home / "inner").read_text())[0][1], self.profile["gameid"])
 
+    def test_filtered_report(self):
+        diagnostics = runpy.run_path(str(SCRIPT))["diagnostics"]
+        got = []
+        diagnostics(["SECRET=failed to create window", "Traceback (most recent call last):",
+                     "ModuleNotFoundError: No module named app", "INFO: Running 'Proton-GE'"], got.append)
+        self.assertEqual(got, ["FFR fit: Python traceback", "ModuleNotFoundError: No module named app",
+                              "FFR fit: Proton runner reached"])
+
+    def test_prior_lock(self):
+        import fcntl
+        root = self.home / ".local/state/punktfunk-kait2en/ffr-fit"
+        root.mkdir(parents=True)
+        with (root / "lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("currently active: yes", self.call("--install"))
+            self.assertIn("already running", self.call(code=1))
+            self.assertFalse((self.home / "outer").exists())
+
     def test_old_gamescope(self):
-        self.stub("gamescope", "print('--backend --scaler --fullscreen')")
-        self.assertIn("--expose-wayland", self.call("--install", code=1))
+        self.stub("gamescope", "print('--backend --fullscreen')")
+        self.assertIn("--scaler", self.call("--install", code=1))
         self.assertFalse(self.app.exists())
 
 

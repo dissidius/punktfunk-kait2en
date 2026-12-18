@@ -2,7 +2,10 @@
 
 Run `/usr/bin/python3 tools/kait2en/ffr-fit.py --install` on the GNOME host.
 The launcher uses the native Faugus installation, one profile targeting
-`FFRS.exe`, and Gamescope with an SDL backend and Wayland client support.
+`FFRS.exe`, and Gamescope with an SDL backend and a private XWayland display.
+Version 2 launches Faugus on GNOME and wraps UMU in Gamescope. If the
+Faugus Python interface is unavailable it starts the packaged launcher
+inside Gamescope via `--game`.
 Keep the Wayland driver enabled for FFR. Leave Gamescope out of the Faugus
 launch arguments. Keep the existing Artitux command there.
 
@@ -25,9 +28,14 @@ its own borders. These dimensions are targets, not measurements.
 
 The report shows the most recent run. GNOME output tracking needs PyGObject.
 The module check reads the current user's FFRS.exe mappings when visible.
-An absent module line leaves the driver unverified. With wayland-info installed,
-the report also checks the nested wl_subcompositor interface. Some Gamescope
-versions lack the interface needed by Wine Wayland even with --expose-wayland.
+An absent module line leaves the driver unverified. The normal Faugus
+shortcut keeps its Wayland setting. The Fit shortcut expects winex11.drv
+on the private display. Run `--report` while a launch is stuck to see
+the last recorded stage. The process summary can include other games.
+
+After installing, test once from GNOME without streaming, then close FFR
+before the streaming test. If another Fit instance still holds the lock,
+close its Gamescope window before retrying.
 
 If startup fails, use the original Faugus entry. The launcher leaves the host,
 Faugus configuration and game files unchanged. Launching FFR still uses its
