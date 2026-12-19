@@ -60,7 +60,7 @@ def require(name):
     return path
 
 
-def plan():
+def plan(require_wayland=False):
     if not os.getenv("WAYLAND_DISPLAY"):
         raise ValueError("Start this from the GNOME Wayland session")
     if os.getenv("GAMESCOPE_WAYLAND_DISPLAY") or os.getenv("WAYLAND_SOCKET"):
@@ -73,6 +73,8 @@ def plan():
     for flag in ("--backend", "--scaler", "--fullscreen"):
         if flag not in help_text:
             raise ValueError(f"Installed Gamescope does not advertise {flag}")
+    if require_wayland and not re.search(r"(?m)^\s*wayland\s*=>", help_text):
+        raise ValueError("FFR Seamless requires the native Gamescope Wayland backend")
     return [sys.executable, str(SELF), "--profile", faugus, gamescope, key]
 
 
@@ -134,6 +136,8 @@ def scope(gamescope, command):
                                    stderr=subprocess.STDOUT, timeout=10, text=True).stdout
         if re.search(r"(?m)^\s*wayland\s*=>", help_text):
             backend = "wayland"
+        elif os.getenv("PF_FFR_SEAMLESS") == "1":
+            raise ValueError("FFR Seamless requires the native Gamescope Wayland backend")
         stage(f"Gamescope {backend} backend, output {resolution} at 60 Hz")
     stage(f"starting fullscreen Gamescope on Wayland, inner display {inner}")
     os.environ.update(SDL_VIDEODRIVER="wayland", PF_FFR_OUTER_X=os.getenv("DISPLAY", ""))
@@ -446,15 +450,17 @@ def owned():
         raise ValueError(f"Unrelated file at {BIN}")
 
 
-def install(native):
+def install(native, seamless=False):
     owned()
     if not re.fullmatch(r"[/A-Za-z0-9._ -]+", str(BIN)):
         raise ValueError("Unsupported shortcut path. Run this file directly.")
+    name = "Seamless" if seamless else "Retina Auto" if native else "1080p Fit"
+    option = " --seamless" if seamless else " --native" if native else ""
     content = f"""[Desktop Entry]
 Type=Application
-Name=FFR ({"Retina Auto" if native else "1080p Fit"})
+Name=FFR ({name})
 Comment=Start Final Fantasy Resonance via Faugus in fullscreen Gamescope
-Exec="{BIN}"{' --native' if native else ''}
+Exec="{BIN}"{option}
 Icon=applications-games
 Terminal=false
 Categories=Game;
@@ -462,7 +468,7 @@ Categories=Game;
 """
     replace_file(BIN, SELF.read_bytes(), 0o700)
     replace_file(APP, content.encode(), 0o644)
-    print("Installed FFR (Retina Auto)." if native else "Installed FFR (1080p Fit).")
+    print(f"Installed FFR ({name}).")
 
 
 def game_process(proc):
@@ -574,7 +580,13 @@ def diagnostics(pipe, write):
             write("FFR fit: Wine sync initialized")
 
 
-def launch(cmd, native, fit_test=False, adaptive=False, flex=False):
+def seamless_output(layout):
+    # Keep the game display at 1440p. Only choose the initial output size.
+    match = re.fullmatch(r"Meta-[0-9]+ (1920x1080|2560x1440) @1x", layout)
+    return match[1] if match else "2560x1440"
+
+
+def launch(cmd, native, fit_test=False, adaptive=False, flex=False, seamless=False):
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (STATE / "lock").open("a") as lock:
         try:
@@ -587,17 +599,23 @@ def launch(cmd, native, fit_test=False, adaptive=False, flex=False):
         print(f"FFR fit: private log at {log}", flush=True)
         env = dict(os.environ, PYTHONUNBUFFERED="1", PF_FFR_RETINA=str(int(native)),
                    PF_FFR_SIZE="1920x1080", PF_FFR_TEST=str(int(fit_test)),
-                   PF_FFR_ADAPTIVE=str(int(adaptive)), PF_FFR_FLEX=str(int(flex)))
+                   PF_FFR_ADAPTIVE=str(int(adaptive)), PF_FFR_FLEX=str(int(flex)),
+                   PF_FFR_SEAMLESS=str(int(seamless)))
         read = monitor_reader()
         if fit_test:
             if native:
                 raise ValueError("The Fit test keeps the inner resolution fixed")
-            print("Connect one phone in Only screen mode at 1080p or 1440p, 1x.", flush=True)
-            layout = streaming(read, require("punktfunk-host"))
-            if driver():
-                raise ValueError("FFR was already launched during the wait")
-            env["PF_FFR_SIZE"] = layout.split()[1]
-            env["WINEDEBUG"] = "-all,trace+loaddll,trace+system" if adaptive or flex else "-all,trace+loaddll"
+            if seamless:
+                layout = read()
+                env["PF_FFR_SIZE"] = seamless_output(layout)
+                env["WINEDEBUG"] = "-all,trace+loaddll"
+            else:
+                print("Connect one phone in Only screen mode at 1080p or 1440p, 1x.", flush=True)
+                layout = streaming(read, require("punktfunk-host"))
+                if driver():
+                    raise ValueError("FFR was already launched during the wait")
+                env["PF_FFR_SIZE"] = layout.split()[1]
+                env["WINEDEBUG"] = "-all,trace+loaddll,trace+system" if adaptive or flex else "-all,trace+loaddll"
         else:
             layout = ""
         with open(log, "w", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600)) as out:
@@ -617,6 +635,8 @@ def launch(cmd, native, fit_test=False, adaptive=False, flex=False):
                 write("FFR fit: adaptive phone mode, 2560x1440 local target")
             if flex:
                 write("FFR fit: 2560x1440 initial game display, independent phone output")
+            if seamless:
+                write("FFR fit: Seamless launcher, game-controlled resolution, no live display requests")
             if layout:
                 write("GNOME " + layout)
             with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, text=True,
@@ -800,6 +820,8 @@ def main():
     mode.add_argument("--wayland-test", action="store_true", help="run once through Faugus without Gamescope")
     mode.add_argument("--check", action="store_true", help="check dependencies and the profile")
     mode.add_argument("--install", action="store_true", help="add an independent GNOME launcher")
+    mode.add_argument("--install-seamless", action="store_true", help="install the flexible FFR desktop shortcut")
+    mode.add_argument("--seamless", action="store_true", help="launch FFR locally or on an existing stream")
     mode.add_argument("--remove", action="store_true", help="remove only this launcher and shortcut")
     mode.add_argument("--report", action="store_true", help="show the latest display diagnostics")
     mode.add_argument("--profile", nargs=3, help=argparse.SUPPRESS)
@@ -812,6 +834,23 @@ def main():
         return 0
     if args.x11_set_mode:
         x11_operation(tuple(map(int, args.x11_set_mode.split("x"))))
+        return 0
+    if args.seamless or args.install_seamless:
+        if args.native:
+            parser.error("Seamless keeps the private display stable")
+        cmd = plan(require_wayland=True)
+        if args.seamless:
+            return launch(cmd, False, fit_test=True, flex=True, seamless=True)
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (STATE / "lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("Close the running Fit launcher before installing Seamless") from None
+            if driver():
+                raise ValueError("Close FFR before installing Seamless")
+            install(False, seamless=True)
+        show_status()
         return 0
     if args.fit_test or args.adaptive_test or args.flex_test or args.hybrid_test:
         if args.native:

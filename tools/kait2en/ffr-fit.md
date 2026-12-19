@@ -1,5 +1,39 @@
 # FFR fullscreen handoff test
 
+## Recommended daily launcher
+
+The flexible test passed manual 1080p/1440p selection and repeated
+streaming handoffs on KaiT2en. The hybrid test caused distorted
+fullscreen rendering after live private-display changes. Keep the
+private Gamescope display at 2560×1440 for the daily launcher.
+
+Close FFR and run
+`/usr/bin/python3 tools/kait2en/ffr-fit.py --install-seamless`. This
+installs **FFR (Seamless)** in the GNOME app menu, replacing the
+previous project-owned Fit shortcut if present. The original Faugus
+profile, Artitux launch arguments, Wine prefix and saves are unchanged.
+No root privileges, host upgrade or system service changes are needed.
+
+Launch the shortcut directly from GNOME, either locally or after
+connecting to the desktop from a phone. There is no wait for a stream.
+The launcher chooses the initial 1080p or 1440p output from a single
+matching virtual display. All other layouts use 1440p as the initial
+output. The private XWayland display starts at 1440p and no resolution
+requests are made after game launch. FFR retains control of rendering
+resolution; Gamescope fits the image to the active display.
+
+The daily shortcut uses the native Wayland backend (no SDL fallback)
+and disables verbose Wine system tracing. The streamed flexible path
+has been verified on KaiT2en; direct local startup and installation
+have been exercised with simulated tools and require one real smoke
+test. If a new version of Faugus or Gamescope breaks the launcher,
+the original Faugus profile remains usable.
+
+Launch directly with `~/.local/bin/punktfunk-ffr-fit --seamless` or view
+diagnostics using `~/.local/bin/punktfunk-ffr-fit --report`. Remove only
+the generated shortcut and executable with
+`~/.local/bin/punktfunk-ffr-fit --remove`; logs remain available.
+
 ## Fixed-resolution handoff test
 
 Close FFR. Run `/usr/bin/python3 tools/kait2en/ffr-fit.py --fit-test` from

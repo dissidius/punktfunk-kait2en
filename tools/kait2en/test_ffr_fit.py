@@ -87,6 +87,59 @@ sys.exit(int(os.getenv('EXIT', '0')))
         self.assertFalse(self.bin.exists())
         self.assertEqual(saved, self.db.read_bytes())
 
+    def test_seamless_install_and_launch(self):
+        self.mock_gnome()
+        self.stub("xrandr", """
+import os
+assert os.environ["DISPLAY"] == ":3"
+print("Screen 0: minimum 1 x 1, current 2560 x 1440, maximum 8192 x 8192")
+""")
+        self.stub("xprop", "raise SystemExit('Unexpected mode write')")
+        self.stub("punktfunk-host", "raise SystemExit('Host control is not required')")
+        original = self.db.read_bytes()
+        self.call("--install")
+        self.call("--install-seamless")
+        self.call("--install-seamless")
+        self.assertIn("Name=FFR (Seamless)", self.app.read_text())
+        self.assertIn(f'Exec="{self.bin}" --seamless', self.app.read_text())
+        if shutil.which("desktop-file-validate"):
+            subprocess.run(["desktop-file-validate", self.app], check=True)
+        for local, size in [(False, ["1920", "1080"]), (True, ["2560", "1440"])]:
+            if local:
+                (self.home / "panel").touch()
+            result = self.call("--seamless", script=self.bin)
+            self.assertIn("private XWayland initial mode 2560x1440", result)
+            self.assertIn("no live display requests", result)
+            self.assertNotIn("Connect one phone", result)
+            self.assertEqual(json.loads((self.home / "outer").read_text()),
+                             ["--backend", "wayland", "-f", "-w", "2560", "-h", "1440",
+                              "-W", size[0], "-H", size[1], "-r", "60", "-S", "fit", "-F", "linear"])
+        self.call("--remove", script=self.bin)
+        self.assertFalse(self.bin.exists())
+        self.assertFalse(self.app.exists())
+        self.assertEqual(original, self.db.read_bytes())
+
+    def test_seamless_output_selection(self):
+        choose = runpy.run_path(str(SCRIPT))["seamless_output"]
+        self.assertEqual(choose("Meta-0 1920x1080 @1x"), "1920x1080")
+        for layout in ("Meta-0 2560x1440 @1x", "eDP-1 3072x1920 @2x",
+                       "Meta-0 1920x1080 @2x", "Meta-0 1920x1080 @1x, DP-1 1920x1080 @1x", ""):
+            self.assertEqual(choose(layout), "2560x1440")
+
+    def test_seamless_requires_native_backend(self):
+        self.stub("gamescope", "print('--backend --scaler --fullscreen')")
+        self.assertIn("native Gamescope Wayland backend", self.call("--install-seamless", code=1))
+        self.assertFalse(self.app.exists())
+
+    def test_seamless_install_respects_lock(self):
+        import fcntl
+        root = self.home / ".local/state/punktfunk-kait2en/ffr-fit"
+        root.mkdir(parents=True)
+        with (root / "lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("Close the running Fit launcher", self.call("--install-seamless", code=1))
+        self.assertFalse(self.app.exists())
+
     def test_physical_and_virtual(self):
         outputs = runpy.run_path(str(SCRIPT))["active_outputs"]
         retina = ("eDP-1", "APP", "Color LCD", "private")
@@ -161,6 +214,10 @@ print("ntsync: up and running.")
         self.assertEqual(self.db.read_bytes(), original)
         self.assertEqual(json.loads((self.home / "args").read_text()), [self.profile["path"], "--test-mode"])
         self.assertIn("Wine sync initialized", self.call("--report"))
+        self.stub("xrandr", "print('Screen 0: minimum 1 x 1, current 2560 x 1440, maximum 8192 x 8192')")
+        self.call("--seamless")
+        self.assertEqual(self.db.read_bytes(), original)
+        self.assertEqual(json.loads((self.home / "args").read_text()), [self.profile["path"], "--test-mode"])
 
     def test_no_session(self):
         self.env.pop("WAYLAND_DISPLAY")
@@ -196,6 +253,7 @@ print("ntsync: up and running.")
         self.app.parent.mkdir(parents=True)
         self.app.write_text("unrelated")
         self.call("--install", code=1)
+        self.call("--install-seamless", code=1)
         self.call("--remove", code=1)
         self.assertEqual(self.app.read_text(), "unrelated")
 
