@@ -72,6 +72,31 @@ When FFR renders at 1440p, Gamescope can downscale the picture for the
 1440p from its options, report when that happens. The experiment does
 not prove that the game itself refreshes its mode list dynamically.
 
+## Hybrid handoff test
+
+On KaiT2en the independent display test exposed both 1080p and 1440p in
+FFR and preserved the game across disconnects. To test whether that full
+mode list survives automatic private-display changes, run
+`/usr/bin/python3 tools/kait2en/ffr-fit.py --hybrid-test` with the game
+closed and its saved fullscreen resolution at 1080p.
+
+The first stream uses the flexible 1440p private display, independent
+of the phone output. After the first stable local handoff the test
+requests 1440p locally and the phone resolution on subsequent streams.
+It checks the actual private mode once per settled layout, leaving
+in-game selections alone between handoffs. If a request cannot be
+confirmed, further switching stops and the game is left running.
+
+Connect at 1080p. Confirm both game resolutions are offered. Quit
+streaming, reconnect at 1080p, then quit again. After each handoff, check
+whether FFR still offers both resolutions and whether it updates its
+selected game resolution without a manual change. Test local and remote
+input, then quit FFR. The report remains in `latest.log`.
+
+This is a separate experiment, not a replacement for the verified
+flexible mode. A private display mode change alone does not prove that
+FFR changed the game's rendering resolution.
+
 ## One-run Wine Wayland test
 
 From the GNOME desktop, close FFR and run

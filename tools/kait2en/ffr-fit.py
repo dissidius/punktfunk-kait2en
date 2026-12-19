@@ -161,14 +161,18 @@ def inside(command):
     stage("isolated XWayland ready, starting " + Path(command[0]).name)
     if os.environ.pop("PF_FFR_TEST", "") == "1":
         flex = os.environ.pop("PF_FFR_FLEX", "") == "1"
+        adaptive = os.environ.pop("PF_FFR_ADAPTIVE", "") == "1"
         size = (2560, 1440) if flex else tuple(map(int, os.environ["PF_FFR_SIZE"].split("x")))
         before = prepare_game_mode(size)
         if flex:
-            stage("flexible mode: leave resolution changes to the game")
+            stage("hybrid mode: preserve the initial 1440p mode until the first local handoff"
+                  if adaptive else "flexible mode: leave resolution changes to the game")
             if before != size:
                 stage("1440p launch mode unconfirmed; check the game's available resolutions")
         with subprocess.Popen(command) as game:
-            if os.environ.pop("PF_FFR_ADAPTIVE", "") == "1":
+            if flex and adaptive:
+                hybrid_mode(game, before)
+            elif adaptive:
                 adaptive_mode(game, before)
             else:
                 monitor_game_mode(game, before)
@@ -356,6 +360,46 @@ def adaptive_mode(game, initial):
                 return
             applied = wanted
         previous = wanted
+        try:
+            game.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def hybrid_mode(game, initial):
+    # Establish the maximum mode before Wine and keep it for the first stream.
+    # Thereafter act once per settled layout, even when both targets are 1440p.
+    if initial != (2560, 1440):
+        stage("hybrid switching unavailable, flexible fit remains active")
+        return
+    read = monitor_reader()
+    previous = active = None
+    local_seen = False
+    while game.poll() is None:
+        try:
+            layout = read()
+            match = re.search(r"(?m)^sessions\s+(\d+)\s*$", query("punktfunk-host", "ctl", "sessions"))
+            count = int(match[1]) if match else -1
+            wanted = adaptive_target(layout, count)
+            state = (layout, count, wanted) if wanted else None
+        except (OSError, subprocess.SubprocessError):
+            state = None
+        if state and state == previous and state != active:
+            active = state
+            layout, count, wanted = state
+            local_seen = local_seen or count == 0
+            if local_seen:
+                observed = current_game_mode()
+                try:
+                    ok = observed == wanted or (observed is not None and set_mode(wanted))
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    ok = False
+                stage(f"hybrid private display {wanted[0]}x{wanted[1]} "
+                      + ("confirmed" if ok else "unconfirmed"))
+                if not ok:
+                    stage("further switching stopped, game left running")
+                    return
+        previous = state
         try:
             game.wait(timeout=1)
         except subprocess.TimeoutExpired:
@@ -569,7 +613,7 @@ def launch(cmd, native, fit_test=False, adaptive=False, flex=False):
                         print(row, flush=True)
 
             write(f"FFR fit: {env['PF_FFR_SIZE']}, fit, Wayland host, inner XWayland")
-            if adaptive:
+            if adaptive and not flex:
                 write("FFR fit: adaptive phone mode, 2560x1440 local target")
             if flex:
                 write("FFR fit: 2560x1440 initial game display, independent phone output")
@@ -750,6 +794,7 @@ def main():
     mode.add_argument("--fit-test", action="store_true", help="run a fixed-resolution Gamescope test")
     mode.add_argument("--adaptive-test", action="store_true", help="follow the restored Retina panel")
     mode.add_argument("--flex-test", action="store_true", help="expose 1440p at launch regardless of stream size")
+    mode.add_argument("--hybrid-test", action="store_true", help="expose 1440p at launch, adapt after the first handoff")
     mode.add_argument("--x11-screen-size", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--x11-set-mode", choices=("1920x1080", "2560x1440", "3072x1920"), help=argparse.SUPPRESS)
     mode.add_argument("--wayland-test", action="store_true", help="run once through Faugus without Gamescope")
@@ -768,10 +813,11 @@ def main():
     if args.x11_set_mode:
         x11_operation(tuple(map(int, args.x11_set_mode.split("x"))))
         return 0
-    if args.fit_test or args.adaptive_test or args.flex_test:
+    if args.fit_test or args.adaptive_test or args.flex_test or args.hybrid_test:
         if args.native:
             parser.error("The new tests use their own display policy")
-        return launch(plan(), False, fit_test=True, adaptive=args.adaptive_test, flex=args.flex_test)
+        return launch(plan(), False, fit_test=True, adaptive=args.adaptive_test or args.hybrid_test,
+                      flex=args.flex_test or args.hybrid_test)
     if args.wayland_test:
         if args.native:
             parser.error("--native is a Gamescope option")

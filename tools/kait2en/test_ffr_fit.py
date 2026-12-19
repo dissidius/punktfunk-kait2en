@@ -442,6 +442,59 @@ time.sleep(2.3)
         self.assertEqual(saved, self.db.read_bytes())
         self.assertFalse(self.app.exists())
 
+    def test_hybrid_waits_for_local_handoff(self):
+        f = runpy.run_path(str(SCRIPT))["hybrid_mode"]
+        from unittest.mock import Mock
+        remote = "Meta-0 1920x1080 @1x"
+        local = "eDP-1 3072x1920 @2x"
+        layouts = [remote, remote, remote, local, local, remote, remote,
+                   local, local, local]
+        game = Mock()
+        game.poll.side_effect = [None] * len(layouts) + [0]
+        current = Mock(side_effect=[(2560, 1440), (2560, 1440), (1920, 1080)])
+        setter = Mock(return_value=True)
+        messages = []
+        with patch.dict(f.__globals__, monitor_reader=lambda: Mock(side_effect=layouts),
+                        query=Mock(side_effect=["sessions  1"] * 3 + ["sessions  0"] * 2
+                                               + ["sessions  1"] * 2 + ["sessions  0"] * 3),
+                        current_game_mode=current, set_mode=setter, stage=messages.append):
+            f(game, (2560, 1440))
+        self.assertEqual([call.args[0] for call in setter.call_args_list], [(1920, 1080), (2560, 1440)])
+        self.assertEqual(messages, ["hybrid private display 2560x1440 confirmed",
+                                    "hybrid private display 1920x1080 confirmed",
+                                    "hybrid private display 2560x1440 confirmed"])
+
+    def test_hybrid_ignores_unsettled_states(self):
+        f = runpy.run_path(str(SCRIPT))["hybrid_mode"]
+        from unittest.mock import Mock
+        local = "eDP-1 3072x1920 @2x"
+        remote = "Meta-0 1920x1080 @1x"
+        layouts = [local, local, local + ", " + remote, remote, remote, local, local]
+        game = Mock()
+        game.poll.side_effect = [None] * len(layouts) + [0]
+        setter = Mock(return_value=True)
+        messages = []
+        with patch.dict(f.__globals__, monitor_reader=lambda: Mock(side_effect=layouts),
+                        query=Mock(side_effect=["sessions  1"] * 3 + ["sessions  1"] * 2 + ["sessions  0"] * 2),
+                        current_game_mode=lambda: (1920, 1080), set_mode=setter, stage=messages.append):
+            f(game, (2560, 1440))
+        setter.assert_called_once_with((2560, 1440))
+        self.assertEqual(messages, ["hybrid private display 2560x1440 confirmed"])
+
+    def test_hybrid_launch_preserves_first_stream(self):
+        self.mock_gnome()
+        self.stub("punktfunk-host", "print('sessions  1')")
+        self.stub("xrandr", "print('Screen 0: minimum 1 x 1, current 2560 x 1440, maximum 8192 x 8192')")
+        self.stub("xprop", "raise SystemExit('Unexpected mode write')")
+        self.stub("faugus-launcher", "import time; time.sleep(2.5)")
+        result = self.call("--hybrid-test")
+        self.assertIn("private XWayland initial mode 2560x1440", result)
+        self.assertIn("hybrid mode: preserve the initial 1440p mode until the first local handoff", result)
+        self.assertNotIn("hybrid private display", result)
+        self.assertEqual(json.loads((self.home / "outer").read_text()),
+                         ["--backend", "wayland", "-f", "-w", "2560", "-h", "1440",
+                          "-W", "1920", "-H", "1080", "-r", "60", "-S", "fit", "-F", "linear"])
+
     def test_adaptive_handoff(self):
         self.mock_gnome()
         self.stub("punktfunk-host", """
