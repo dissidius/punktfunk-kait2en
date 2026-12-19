@@ -242,6 +242,10 @@ impl InputInjector for MouseLayer {
     fn motion_reports(&self) -> usize {
         self.inner.motion_reports()
     }
+
+    fn is_direct_mutter(&self) -> bool {
+        self.inner.is_direct_mutter()
+    }
 }
 
 #[cfg(test)]

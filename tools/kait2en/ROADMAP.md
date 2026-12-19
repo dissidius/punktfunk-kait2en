@@ -1,0 +1,72 @@
+# KaiT2en Punktfunk development
+
+Checkpoint: 2026-12-19. Target: Fedora 45, GNOME Wayland on the T2 Intel
+MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
+
+## Workstreams
+
+| ID | Scope | State |
+| --- | --- | --- |
+| PF-01 | Native Mutter Only screen, physical display power and recovery | Working undocked; docking accepted for development, final docked regression pending |
+| PF-02 | Multiple clients, either disconnect order, no physical wake while a client remains | User-validated undocked |
+| PF-03 | Per-device and resolution scale, restore local HiDPI | 1x phone virtual displays and 2x 3072×1920 physical layout validated |
+| PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Experimental opt-in; on-device test pending |
+| PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Open: H.264 works; Intel HEVC stalls/hangs, AV1 unavailable on this host |
+| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Open: separate Zenith/T2 experiments established a direction; not a Punktfunk encoder yet |
+| PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
+| PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
+
+Native streaming and Internet connectivity work in the user's tests.
+The FFR seamless launcher is a separate opt-in compatibility layer, not
+a replacement for the host development plan.
+
+## Known-good baseline
+
+- Build 9: `c1f71760b6cb23396483073374fc243f61a33cda`.
+- FFR stable flexible launcher: `bf4dbda20fc23b90882cd9ed4b287ddc1a100fb0`.
+  Keep a fixed 2560×1440 private XWayland display, independent of the
+  physical or streamed output. The game controls its render resolution.
+  The user validated 1080p, 1440p and lower stream resolutions,
+  both in-game resolution directions and repeated reconnects.
+- Preserve the original signed RPMs and build 9 rollback. Do not
+  change Faugus, Artitux, the Wine prefix or the display recovery code
+  while validating PF-04.
+
+## PF-04 acceptance
+
+The opt-in host environment flag is
+`PUNKTFUNK_MUTTER_CLOSE_IDLE_EIS=1`. The direct Mutter input injector
+is closed only after the live-session registry remains empty for two
+seconds. It opens lazily on the next live input. The EIS worker
+releases held input, drains its Mutter axis calls and stops its own
+RemoteDesktop session; it never closes another application's session.
+The default host-lifetime injector policy stays in place without the
+flag. Pinned gamescope and other compositor backends do not use it.
+
+After a successful CI build, enable the flag with a user service
+drop-in, restart the host with no sessions and verify:
+
+1. Connect one phone and move the pointer/type; wait without input
+   and confirm remote input still works.
+2. Connect the second phone. Quit either one, then confirm the survivor
+   can still control its desktop and the host screens remain dark.
+3. Quit the last phone. Confirm local display recovery, no stuck
+   inputs, and the GNOME remote-control indicator clears. Check the
+   host log for the idle-close and session-stop messages.
+4. Reconnect; confirm pointer, keyboard and scrolling work. Repeat
+   both disconnect orders and try an abrupt loss of the connection.
+5. Confirm local input and any unrelated GNOME screen sharing continue.
+
+Remove the drop-in and restart to restore the previous idle policy.
+A build with the flag off still explicitly stops its own Mutter
+session on normal injector teardown.
+
+## Next
+
+Finish PF-04 first. Then isolate PF-05 with capability and encoder
+health diagnostics before changing automatic GPU choice. Keep H.264
+working; do not route into a known failing HEVC encoder by default.
+PF-06 needs a separate probe and integration plan for the Sidecar
+device, including its supported formats and failure recovery. Tune
+PyroWave only against a stable hardware-encoding baseline. Preserve
+separate host, encoder, launcher and RPM checkpoints.

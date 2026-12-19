@@ -342,7 +342,16 @@ pub(crate) async fn serve(
     let audio_cap: AudioCapSlot = Arc::new(std::sync::Mutex::new(None));
     // Host-lifetime injector shared by every session: a portal session per stream session can
     // stall EIS setup on rapid KWin reconnects. Gamepads stay per-session.
-    let injector = (!door).then(crate::inject::InjectorService::start);
+    let injector = (!door).then(|| {
+        #[cfg(target_os = "linux")]
+        if std::env::var("PUNKTFUNK_MUTTER_CLOSE_IDLE_EIS").as_deref() == Ok("1") {
+            tracing::info!("input: idle Mutter EIS cleanup enabled");
+            return crate::inject::InjectorService::start_with_mutter_idle_cleanup(
+                crate::session_status::count,
+            );
+        }
+        crate::inject::InjectorService::start()
+    });
     let inj_sender = || {
         injector
             .as_ref()
