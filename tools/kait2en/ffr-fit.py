@@ -151,6 +151,7 @@ def inside(command):
         raise ValueError("Gamescope did not provide an isolated XWayland display")
     # The game uses the stable private X server. GNOME remains on Wayland.
     os.environ.pop("WAYLAND_DISPLAY", None)
+    os.environ["PF_FFR_PRIVATE_X"] = display
     for key in ("WAYLAND_SOCKET", "PROTON_ENABLE_WAYLAND", "PROTON_USE_WAYLAND",
                 "WINE_GRAPHICS_DRIVER", "WAYLANDDRV_PRIMARY_MONITOR", "PROTON_WAYLAND_MONITOR"):
         os.environ.pop(key, None)
@@ -160,7 +161,10 @@ def inside(command):
         size = tuple(map(int, os.environ["PF_FFR_SIZE"].split("x")))
         before = prepare_game_mode(size)
         with subprocess.Popen(command) as game:
-            monitor_game_mode(game, before)
+            if os.environ.pop("PF_FFR_ADAPTIVE", "") == "1":
+                adaptive_mode(game, before)
+            else:
+                monitor_game_mode(game, before)
             raise SystemExit(game.wait())
     if os.environ.pop("PF_FFR_RETINA", "") != "1":
         os.execv(command[0], command)
@@ -190,32 +194,98 @@ def query(*argv):
 def set_mode(size):
     # The property belongs to Gamescope server 0, never the GNOME display.
     prop = "GAMESCOPE_XWAYLAND_MODE_CONTROL"
-    server = query("xprop", "-root", "GAMESCOPE_XWAYLAND_SERVER_ID")
-    if not re.fullmatch(r"GAMESCOPE_XWAYLAND_SERVER_ID\(CARDINAL\)\s*=\s*0", server):
-        raise ValueError("unverified Gamescope display")
     w, h = size
-    query("xprop", "-root", "-f", prop, "32c", "-set", prop, f"0, {w}, {h}, 1")
+    try:
+        server = query("xprop", "-root", "GAMESCOPE_XWAYLAND_SERVER_ID")
+        if not re.fullmatch(r"GAMESCOPE_XWAYLAND_SERVER_ID\(CARDINAL\)\s*=\s*0", server):
+            raise ValueError("unverified Gamescope display")
+        query("xprop", "-root", "-f", prop, "32c", "-set", prop, f"0, {w}, {h}, 1")
+    except FileNotFoundError:
+        query(sys.executable, str(SELF), "--x11-set-mode", f"{w}x{h}")
     for _ in range(8):
         time.sleep(0.25)
-        if re.search(rf"current {w} x {h}\b", query("xrandr", "--current")):
+        if current_game_mode() == size:
             return True
     return False
 
 
+def x11_operation(size=None):
+    # Isolate Xlib because it terminates on connection loss.
+    import ctypes as c
+    lib = c.CDLL("libX11.so.6")
+    ptr, n, u, word = c.c_void_p, c.c_int, c.c_ulong, c.c_long
+
+    def bind(name, result, *args):
+        fn = getattr(lib, name)
+        fn.restype = result
+        fn.argtypes = list(args)
+        return fn
+
+    open_display = bind("XOpenDisplay", ptr, c.c_char_p)
+    close_display = bind("XCloseDisplay", n, ptr)
+    default_screen = bind("XDefaultScreen", n, ptr)
+    root_window = bind("XRootWindow", u, ptr, n)
+    width = bind("XDisplayWidth", n, ptr, n)
+    height = bind("XDisplayHeight", n, ptr, n)
+    display = open_display(None)
+    if not display:
+        raise ValueError("X11 screen unavailable")
+    try:
+        screen = default_screen(display)
+        if size is None:
+            return width(display, screen), height(display, screen)
+        if not os.getenv("DISPLAY") or os.getenv("PF_FFR_PRIVATE_X") != os.getenv("DISPLAY"):
+            raise ValueError("unverified private X11 connection")
+        atom = bind("XInternAtom", u, ptr, c.c_char_p, n)
+        free = bind("XFree", n, ptr)
+        prop = bind("XGetWindowProperty", n, ptr, u, u, word, word, n, u,
+                    c.POINTER(u), c.POINTER(n), c.POINTER(u), c.POINTER(u), c.POINTER(ptr))
+        change = bind("XChangeProperty", n, ptr, u, u, u, n, n, ptr, n)
+        sync = bind("XSync", n, ptr, n)
+        root = root_window(display, screen)
+        token = atom(display, b"GAMESCOPE_XWAYLAND_SERVER_ID", 1)
+        control = atom(display, b"GAMESCOPE_XWAYLAND_MODE_CONTROL", 1)
+        if not token or not control:
+            raise ValueError("unverified Gamescope display")
+        cardinal = 6
+        kind, fmt, count, extra, data = u(), n(), u(), u(), ptr()
+        try:
+            code = prop(display, root, token, 0, 1, 0, cardinal, c.byref(kind),
+                        c.byref(fmt), c.byref(count), c.byref(extra), c.byref(data))
+            if (code or kind.value != cardinal or fmt.value != 32 or count.value != 1
+                    or extra.value or not data.value or c.cast(data, c.POINTER(u))[0] != 0):
+                raise ValueError("unverified Gamescope display")
+        finally:
+            if data.value:
+                free(data)
+        values = (u * 4)(0, *size, 1)
+        change(display, root, control, cardinal, 32, 0, c.cast(values, ptr), 4)
+        sync(display, 0)
+    finally:
+        close_display(display)
+
+
 def current_game_mode():
-    # DISPLAY is the isolated Gamescope server here.
+    # DISPLAY belongs to the isolated Gamescope server here.
     try:
         result = query("xrandr", "--current")
+        match = re.search(r"current (\d+) x (\d+)\b", result)
+        if match:
+            return tuple(map(int, match.groups()))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        result = query(sys.executable, str(SELF), "--x11-screen-size")
+        match = re.fullmatch(r"(\d+)x(\d+)", result)
+        return tuple(map(int, match.groups())) if match else None
     except (OSError, subprocess.SubprocessError):
         return None
-    match = re.search(r"current (\d+) x (\d+)\b", result)
-    return tuple(map(int, match.groups())) if match else None
 
 
 def prepare_game_mode(size):
     observed = current_game_mode()
     if not observed:
-        stage("private XWayland mode unverified (xrandr unavailable)")
+        stage("private XWayland mode unverified (X11 query unavailable)")
         return None
     stage(f"private XWayland initial mode {observed[0]}x{observed[1]}")
     if observed != size:
@@ -242,6 +312,47 @@ def monitor_game_mode(game, previous):
             if current and current != previous:
                 stage(f"private XWayland mode changed {current[0]}x{current[1]}")
                 previous = current
+
+
+def adaptive_target(layout, sessions):
+    # Start with a 16:9 resolution FFR offers on the physical display.
+    if sessions == 0 and layout == "eDP-1 3072x1920 @2x":
+        return (2560, 1440)
+    match = re.fullmatch(r"Meta-[0-9]+ (1920x1080|2560x1440) @1x", layout)
+    if match and sessions == 1:
+        return tuple(map(int, match[1].split("x")))
+    return None
+
+
+def adaptive_mode(game, initial):
+    if not initial:
+        stage("adaptive switching unavailable, fixed fit remains active")
+        return
+    read = monitor_reader()
+    previous, applied = None, initial
+    stage("adaptive display tracking started")
+    while game.poll() is None:
+        try:
+            sessions = query("punktfunk-host", "ctl", "sessions")
+            match = re.search(r"(?m)^sessions\s+(\d+)\s*$", sessions)
+            wanted = adaptive_target(read(), int(match[1])) if match else None
+        except (OSError, subprocess.SubprocessError):
+            wanted = None
+        if wanted and wanted == previous and wanted != applied:
+            try:
+                ok = set_mode(wanted)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                ok = False
+            stage(f"adaptive private display {wanted[0]}x{wanted[1]} " + ("confirmed" if ok else "unconfirmed"))
+            if not ok:
+                stage("further switching stopped, game left running")
+                return
+            applied = wanted
+        previous = wanted
+        try:
+            game.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def track_panel(game):
@@ -366,9 +477,16 @@ def diagnostics(pipe, write):
     # Faugus prints environment values and arguments. Select known diagnostic lines.
     loaded = set()
     game_messages = set()
+    last_modes = {}
     for line in pipe:
         line = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", line).strip()
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", line):
+            continue
+        mode = re.search(r":system:add_modes\s+(current|Faking current mode to) (\d{3,5}x\d{3,5})\b", line)
+        if mode:
+            if last_modes.get(mode[1]) != mode[2]:
+                last_modes[mode[1]] = mode[2]
+                write(("Wine host mode " if mode[1] == "current" else "Wine cached mode ") + mode[2])
             continue
         if ":loaddll:" in line:
             found = re.search(r"(?i)\b(winewayland|winex11)[.]drv\b", line)
@@ -405,7 +523,7 @@ def diagnostics(pipe, write):
             write("FFR fit: Wine sync initialized")
 
 
-def launch(cmd, native, fit_test=False):
+def launch(cmd, native, fit_test=False, adaptive=False):
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (STATE / "lock").open("a") as lock:
         try:
@@ -417,7 +535,8 @@ def launch(cmd, native, fit_test=False):
         log = STATE / "latest.log"
         print(f"FFR fit: private log at {log}", flush=True)
         env = dict(os.environ, PYTHONUNBUFFERED="1", PF_FFR_RETINA=str(int(native)),
-                   PF_FFR_SIZE="1920x1080", PF_FFR_TEST=str(int(fit_test)))
+                   PF_FFR_SIZE="1920x1080", PF_FFR_TEST=str(int(fit_test)),
+                   PF_FFR_ADAPTIVE=str(int(adaptive)))
         read = monitor_reader()
         if fit_test:
             if native:
@@ -427,7 +546,7 @@ def launch(cmd, native, fit_test=False):
             if driver():
                 raise ValueError("FFR was already launched during the wait")
             env["PF_FFR_SIZE"] = layout.split()[1]
-            env["WINEDEBUG"] = "-all,trace+loaddll"
+            env["WINEDEBUG"] = "-all,trace+loaddll,trace+system" if adaptive else "-all,trace+loaddll"
         else:
             layout = ""
         with open(log, "w", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600)) as out:
@@ -443,6 +562,8 @@ def launch(cmd, native, fit_test=False):
                         print(row, flush=True)
 
             write(f"FFR fit: {env['PF_FFR_SIZE']}, fit, Wayland host, inner XWayland")
+            if adaptive:
+                write("FFR fit: adaptive phone mode, 2560x1440 local target")
             if layout:
                 write("GNOME " + layout)
             with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, text=True,
@@ -618,6 +739,9 @@ def main():
     parser.add_argument("--native", action="store_true", help="follow the undocked Retina panel after disconnect")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fit-test", action="store_true", help="run a fixed-resolution Gamescope test")
+    mode.add_argument("--adaptive-test", action="store_true", help="follow the restored Retina panel")
+    mode.add_argument("--x11-screen-size", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--x11-set-mode", choices=("1920x1080", "2560x1440", "3072x1920"), help=argparse.SUPPRESS)
     mode.add_argument("--wayland-test", action="store_true", help="run once through Faugus without Gamescope")
     mode.add_argument("--check", action="store_true", help="check dependencies and the profile")
     mode.add_argument("--install", action="store_true", help="add an independent GNOME launcher")
@@ -627,10 +751,17 @@ def main():
     mode.add_argument("--scope", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     mode.add_argument("--inside", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.fit_test:
+    if args.x11_screen_size:
+        w, h = x11_operation()
+        print(f"{w}x{h}")
+        return 0
+    if args.x11_set_mode:
+        x11_operation(tuple(map(int, args.x11_set_mode.split("x"))))
+        return 0
+    if args.fit_test or args.adaptive_test:
         if args.native:
-            parser.error("--fit-test keeps the private resolution fixed")
-        return launch(plan(), False, fit_test=True)
+            parser.error("The new tests use their own display policy")
+        return launch(plan(), False, fit_test=True, adaptive=args.adaptive_test)
     if args.wayland_test:
         if args.native:
             parser.error("--native is a Gamescope option")

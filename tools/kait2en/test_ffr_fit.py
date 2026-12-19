@@ -394,6 +394,100 @@ print("Screen 0: minimum 1 x 1, current " + size + ", maximum 8192 x 8192")
             func(Game(), (1920, 1080))
         self.assertEqual(messages, ["private XWayland mode changed 1280x720"])
 
+    def test_adaptive_targets(self):
+        target = runpy.run_path(str(SCRIPT))["adaptive_target"]
+        self.assertEqual(target("eDP-1 3072x1920 @2x", 0), (2560, 1440))
+        self.assertEqual(target("Meta-0 1920x1080 @1x", 1), (1920, 1080))
+        self.assertEqual(target("Meta-1 2560x1440 @1x", 1), (2560, 1440))
+        for layout, count in [
+            ("eDP-1 3072x1920 @2x", 1),
+            ("eDP-1 3072x1920 @1x", 0),
+            ("Meta-0 1920x1080 @1x", 0),
+            ("Meta-0 1920x1080 @1x", 2),
+            ("Meta-0 1920x1080 @2x", 1),
+            ("eDP-1 3072x1920 @2x, DP-1 1920x1080 @1x", 0),
+            ("", 0),
+        ]:
+            self.assertIsNone(target(layout, count))
+
+    def test_adaptive_handoff(self):
+        self.mock_gnome()
+        self.stub("punktfunk-host", """
+from pathlib import Path
+print("sessions ", 0 if (Path.home() / "panel").exists() else 1)
+""")
+        self.stub("xprop", """
+import os, sys
+from pathlib import Path
+assert os.environ["DISPLAY"] == ":3"
+assert os.environ["PF_FFR_PRIVATE_X"] == ":3"
+if "-set" not in sys.argv:
+    print("GAMESCOPE_XWAYLAND_SERVER_ID(CARDINAL) = 0")
+else:
+    with (Path.home() / "modes").open("a") as log:
+        print(sys.argv[-1], file=log)
+""")
+        self.stub("xrandr", """
+from pathlib import Path
+log = Path.home() / "modes"
+mode = log.read_text().splitlines()[-1].split(", ") if log.exists() else ["0","1920","1080","1"]
+print(f"Screen 0: minimum 1 x 1, current {mode[1]} x {mode[2]}, maximum 8192 x 8192")
+""")
+        self.stub("faugus-launcher", """
+from pathlib import Path
+import time
+panel, modes = (Path.home() / name for name in ("panel", "modes"))
+panel.touch()
+for i in range(160):
+    if modes.exists():
+        steps = len(modes.read_text().splitlines())
+        if steps == 1:
+            panel.unlink(missing_ok=True)
+        elif steps == 2:
+            panel.touch()
+        elif steps >= 3:
+            time.sleep(.4)
+            break
+    time.sleep(.05)
+""")
+        saved = self.db.read_bytes()
+        result = self.call("--adaptive-test")
+        self.assertIn("adaptive display tracking started", result)
+        self.assertEqual((self.home / "modes").read_text().splitlines(),
+                         ["0, 2560, 1440, 1", "0, 1920, 1080, 1", "0, 2560, 1440, 1"])
+        self.assertEqual(result.count("adaptive private display 2560x1440 confirmed"), 2)
+        self.assertIn("adaptive private display 1920x1080 confirmed", result)
+        self.assertEqual(saved, self.db.read_bytes())
+        self.assertFalse(self.app.exists())
+
+    def test_adaptive_failure_keeps_game(self):
+        func = runpy.run_path(str(SCRIPT))["adaptive_mode"]
+        from unittest.mock import Mock
+        game = Mock()
+        game.poll.return_value = None
+        setter = Mock(return_value=False)
+        messages = []
+        with patch.dict(func.__globals__, query=lambda *a: "sessions  0",
+                        monitor_reader=lambda: lambda: "eDP-1 3072x1920 @2x",
+                        set_mode=setter, stage=messages.append):
+            func(game, (1920, 1080))
+        setter.assert_called_once_with((2560, 1440))
+        game.terminate.assert_not_called()
+        self.assertIn("further switching stopped, game left running", messages)
+
+    def test_x11_query_fallback(self):
+        f = runpy.run_path(str(SCRIPT))
+        calls = []
+        def missing_tools(*args):
+            calls.append(args)
+            if args[0] in ("xrandr", "xprop"):
+                raise FileNotFoundError()
+            return "2560x1440" if args[-1] == "--x11-screen-size" else ""
+        with patch.dict(f["set_mode"].__globals__, query=missing_tools), patch("time.sleep"):
+            self.assertTrue(f["set_mode"]((2560, 1440)))
+        self.assertEqual(calls[1][-2:], ("--x11-set-mode", "2560x1440"))
+        self.assertEqual(calls[-1][-1], "--x11-screen-size")
+
     def test_game_process(self):
         f = runpy.run_path(str(SCRIPT))["game_process"]
         comm = self.home / "comm"

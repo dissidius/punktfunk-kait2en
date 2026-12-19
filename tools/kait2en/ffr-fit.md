@@ -24,6 +24,32 @@ input. Quit the game normally. The local report is
 No launcher installation, host settings changes or Faugus profile edits
 are needed. The test uses the existing prefix and game saves.
 
+## Adaptive private-display test
+
+After confirming that FFR works at 1080p Fit, close the game and run
+`/usr/bin/python3 tools/kait2en/ffr-fit.py --adaptive-test`. Connect a single
+phone at 1920×1080, Only screen, 1×. Keep the game's initial fullscreen
+resolution at 1920×1080. The test uses the same Gamescope backend as Fit.
+It requests a different private XWayland mode only after two consecutive
+readings of the GNOME layout and Punktfunk session count agree:
+
+- No active sessions, sole eDP-1 at 3072×1920 and 2×: 2560×1440.
+- One active session, sole Meta output at 1080p or 1440p and 1×: its mode.
+- Other layouts or session counts: no request.
+
+The local target uses FFR's observed maximum 16:9 mode. Gamescope fits the
+picture to the Retina screen without stretching it. The host resolution is
+not changed. The X11 query and mode request have a libX11 fallback if the
+corresponding command-line tools are unavailable. Requests require the
+private Gamescope server; an unconfirmed change stops further switching.
+
+Quit the first stream, check picture, in-game resolution and local input,
+then reconnect at 1080p without closing FFR. Quit that stream and check
+again. Leave game settings unchanged during this test. Exit FFR normally
+and send `latest.log`. A confirmed mode indicates only the private X server's
+dimensions, not whether FFR has resized its render surface. Wine display
+tracing is enabled for this run and may affect performance.
+
 ## One-run Wine Wayland test
 
 From the GNOME desktop, close FFR and run
