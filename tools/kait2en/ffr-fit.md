@@ -1,5 +1,23 @@
 # FFR fullscreen handoff test
 
+## Fixed-resolution handoff test
+
+Close FFR. Run `/usr/bin/python3 tools/kait2en/ffr-fit.py --fit-test` from
+the physical GNOME desktop, then connect a single phone in Only screen
+mode at 1080p or 1440p, 1×. The script launches Faugus automatically after
+the display settles. Faugus retains the original game, prefix, runner and
+Artitux arguments. The Gamescope window runs on GNOME Wayland and exposes a
+private XWayland display of the streaming resolution for the game.
+
+Quit streaming in a menu with the game still open. The goal is to fill the
+width of the Retina panel while preserving the 16:9 picture, using
+Gamescope's fit scaler. The game continues to render at the streaming
+resolution. If that works, reconnect once and confirm local and remote
+input. Quit the game normally. The local report is
+`~/.local/state/punktfunk-kait2en/ffr-fit/latest.log`.
+No launcher installation, host settings changes or Faugus profile edits
+are needed. The test uses the existing prefix and game saves.
+
 ## One-run Wine Wayland test
 
 From the GNOME desktop, close FFR and run

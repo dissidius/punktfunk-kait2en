@@ -298,8 +298,64 @@ time.sleep(1.6)
             (self.home / "environ").write_bytes(b"private=redacted\0WINE_DISABLE_VULKAN_FULLSCREEN_HACK=" + value + b"\0")
             self.assertEqual(f(self.home), "winewayland.drv, Vulkan fullscreen override " + expected)
 
+    def test_fit_test(self):
+        self.mock_gnome()
+        self.stub("punktfunk-host", "print('sessions  1')")
+        # Even if Gamescope exposes its Wayland socket, Wine uses its private X server.
+        game = self.home / "gamescope"
+        game.write_text(game.read_text().replace(
+            'os.environ.pop("WAYLAND_DISPLAY", None)',
+            'os.environ["WAYLAND_DISPLAY"] = "gamescope-0"'))
+        self.stub("faugus-launcher", """
+import os, sys, time
+from pathlib import Path
+assert sys.argv[1:] == ['--game', 'final-fantasy-resonance']
+assert os.environ['DISPLAY'] == ':3'
+assert 'WAYLAND_DISPLAY' not in os.environ
+assert 'PROTON_ENABLE_WAYLAND' not in os.environ
+assert os.environ['WINEDEBUG'] == '-all,trace+loaddll'
+print('PRIVATE_DATA=never-print')
+print('0024:trace:loaddll:build_module Loaded winex11.drv')
+Path.home().joinpath("panel").touch()
+time.sleep(1.7)
+""")
+        saved = self.db.read_bytes()
+        result = self.call("--fit-test")
+        self.assertIn("inner display 1920x1080", result)
+        self.assertIn("GNOME eDP-1 3072x1920 @2x", result)
+        self.assertIn("Wine loaded winex11.drv", result)
+        self.assertNotIn("PRIVATE_DATA", result)
+        self.assertFalse(self.app.exists())
+        self.assertFalse(self.bin.exists())
+        self.assertEqual(saved, self.db.read_bytes())
+        self.assertEqual(json.loads((self.home / "outer").read_text())[3:7],
+                         ["-w", "1920", "-h", "1080"])
+
+    def test_fit_1440(self):
+        self.mock_gnome()
+        fixture = self.home / "gi/repository.py"
+        fixture.write_text(fixture.read_text().replace("1920,1080,1.", "2560,1440,1."))
+        self.stub("punktfunk-host", "print('sessions  1')")
+        result = self.call("--fit-test")
+        self.assertIn("GNOME Meta-0 2560x1440 @1x", result)
+        self.assertEqual(json.loads((self.home / "outer").read_text())[3:7],
+                         ["-w", "2560", "-h", "1440"])
+
+    def test_game_process(self):
+        f = runpy.run_path(str(SCRIPT))["game_process"]
+        comm = self.home / "comm"
+        command = self.home / "cmdline"
+        comm.write_text("GameThread")
+        command.write_bytes(b"wine64\0Z:\\games\\FFRS-Win64-Shipping.exe\0")
+        self.assertTrue(f(self.home))
+        command.write_bytes(b"wine64\0Z:\\games\\other.exe\0")
+        self.assertFalse(f(self.home))
+        comm.write_text("FFRS-Win64-Shi")
+        self.assertTrue(f(self.home))
+
     def test_reject_combined_modes(self):
         self.call("--wayland-test", "--native", code=2)
+        self.call("--fit-test", "--native", code=2)
 
     def test_native_handoff(self):
         self.mock_gnome()

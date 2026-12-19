@@ -121,9 +121,13 @@ def profile(faugus, gamescope, key):
 def scope(gamescope, command):
     if not command:
         raise ValueError("Missing game command")
-    stage("starting fullscreen Gamescope on Wayland")
+    resolution = os.environ.get("PF_FFR_SIZE", "1920x1080")
+    if resolution not in ("1920x1080", "2560x1440"):
+        raise ValueError("Unsupported Fit resolution")
+    w, h = resolution.split("x")
+    stage(f"starting fullscreen Gamescope on Wayland, inner display {resolution}")
     os.environ.update(SDL_VIDEODRIVER="wayland", PF_FFR_OUTER_X=os.getenv("DISPLAY", ""))
-    argv = [gamescope, "--backend", "sdl", "-f", "-w", "1920", "-h", "1080",
+    argv = [gamescope, "--backend", "sdl", "-f", "-w", w, "-h", h,
             "-S", "fit", "-F", "linear", "--", sys.executable, str(SELF), "--inside", *command]
     os.execv(gamescope, argv)
 
@@ -132,8 +136,11 @@ def inside(command):
     # Refuse a fallback to the desktop X server, which loses the virtual CRTC.
     display = os.getenv("DISPLAY")
     outer = os.environ.pop("PF_FFR_OUTER_X", "")
-    if not display or display.split(".")[0] == outer.split(".")[0] or os.getenv("WAYLAND_DISPLAY"):
+    if (not os.getenv("GAMESCOPE_WAYLAND_DISPLAY") or not display or
+            display.split(".")[0] == outer.split(".")[0]):
         raise ValueError("Gamescope did not provide an isolated XWayland display")
+    # The game uses the stable private X server. GNOME remains on Wayland.
+    os.environ.pop("WAYLAND_DISPLAY", None)
     for key in ("WAYLAND_SOCKET", "PROTON_ENABLE_WAYLAND", "PROTON_USE_WAYLAND",
                 "WINE_GRAPHICS_DRIVER", "WAYLANDDRV_PRIMARY_MONITOR", "PROTON_WAYLAND_MONITOR"):
         os.environ.pop(key, None)
@@ -238,15 +245,22 @@ Categories=Game;
     print("Installed FFR (Retina Auto)." if native else "Installed FFR (1080p Fit).")
 
 
+def game_process(proc):
+    # Wine can rename its threads or expose a truncated executable in comm.
+    def match(value):
+        name = re.split(rb"[/\\]", value)[-1].lower()
+        return bool(re.fullmatch(rb"ffrs(?:[.]exe|-win(?:32|64)(?:-[a-z0-9-]+)?(?:[.]exe)?)", name))
+
+    if match((proc / "comm").read_bytes().strip()):
+        return True
+    return any(match(arg) for arg in (proc / "cmdline").read_bytes().split(b"\0")[:2])
+
+
 def driver(details=False):
-    # Wine can start a bootstrap process before the actual game maps its driver.
     pending = ""
     for proc in Path("/proc").glob("[0-9]*"):
         try:
-            if proc.stat().st_uid != os.getuid():
-                continue
-            name = proc.joinpath("comm").read_bytes().strip().lower()
-            if not re.fullmatch(rb"ffrs(?:\.exe|-win(?:32|64)(?:-[a-z0-9-]+)?)", name):
+            if proc.stat().st_uid != os.getuid() or not game_process(proc):
                 continue
             if not details:
                 return "FFRS.exe"
@@ -291,10 +305,17 @@ def monitor_reader():
 
 
 def diagnostics(pipe, write):
-    # Faugus also prints the launch environment. Keep only display diagnostics.
+    # Faugus prints environment values and arguments. Select known diagnostic lines.
+    loaded = set()
     for line in pipe:
         line = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", line).strip()
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", line):
+            continue
+        if ":loaddll:" in line:
+            found = re.search(r"(?i)\b(winewayland|winex11)[.]drv\b", line)
+            if found and found[1].lower() not in loaded:
+                loaded.add(found[1].lower())
+                write("Wine loaded " + found[1].lower() + ".drv")
             continue
         if line.startswith("FFR fit:") or re.search(
                 r"BadRRCrtc|wl_subcompositor|failed to initialize|failed to create.*(window|vulkan)|"
@@ -319,7 +340,7 @@ def diagnostics(pipe, write):
             write("FFR fit: Wine sync initialized")
 
 
-def launch(cmd, native):
+def launch(cmd, native, fit_test=False):
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (STATE / "lock").open("a") as lock:
         try:
@@ -330,8 +351,20 @@ def launch(cmd, native):
             raise ValueError("Close the running FFR game before starting this test")
         log = STATE / "latest.log"
         print(f"FFR fit: private log at {log}", flush=True)
-        env = dict(os.environ, PYTHONUNBUFFERED="1", PF_FFR_RETINA=str(int(native)))
+        env = dict(os.environ, PYTHONUNBUFFERED="1", PF_FFR_RETINA=str(int(native)),
+                   PF_FFR_SIZE="1920x1080")
         read = monitor_reader()
+        if fit_test:
+            if native:
+                raise ValueError("The Fit test keeps the inner resolution fixed")
+            print("Connect one phone in Only screen mode at 1080p or 1440p, 1x.", flush=True)
+            layout = streaming(read, require("punktfunk-host"))
+            if driver():
+                raise ValueError("FFR was already launched during the wait")
+            env["PF_FFR_SIZE"] = layout.split()[1]
+            env["WINEDEBUG"] = "-all,trace+loaddll"
+        else:
+            layout = ""
         with open(log, "w", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600)) as out:
             os.fchmod(out.fileno(), 0o600)
             guard = threading.Lock()
@@ -339,16 +372,21 @@ def launch(cmd, native):
 
             def write(line):
                 with guard:
-                    print(f"{time.monotonic() - start:6.1f}s {line}", file=out, flush=True)
+                    row = f"{time.monotonic() - start:6.1f}s {line}"
+                    print(row, file=out, flush=True)
+                    if fit_test:
+                        print(row, flush=True)
 
-            write("FFR fit: v2, 1920x1080, fit, SDL on Wayland, inner XWayland")
+            write(f"FFR fit: {env['PF_FFR_SIZE']}, fit, SDL on Wayland, inner XWayland")
+            if layout:
+                write("GNOME " + layout)
             with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, text=True,
                                   errors="replace", stderr=subprocess.STDOUT) as child:
                 reader = threading.Thread(target=diagnostics, args=(child.stdout, write), daemon=True)
                 reader.start()
-                last = layout = ""
+                last = ""
                 while child.poll() is None:
-                    current = driver()
+                    current = driver(details=fit_test)
                     if current and current != last:
                         write(f"FFR fit: game modules {current}")
                         last = current
@@ -361,6 +399,8 @@ def launch(cmd, native):
                     except subprocess.TimeoutExpired:
                         pass
                 reader.join(timeout=2)
+                if fit_test and (not last or "driver pending" in last):
+                    write("FFR fit: game process driver unverified")
                 write(f"FFR fit: launcher exit {child.returncode}")
                 return child.returncode
 
@@ -512,6 +552,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", action="store_true", help="follow the undocked Retina panel after disconnect")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fit-test", action="store_true", help="run a fixed-resolution Gamescope test")
     mode.add_argument("--wayland-test", action="store_true", help="run once through Faugus without Gamescope")
     mode.add_argument("--check", action="store_true", help="check dependencies and the profile")
     mode.add_argument("--install", action="store_true", help="add an independent GNOME launcher")
@@ -521,6 +562,10 @@ def main():
     mode.add_argument("--scope", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     mode.add_argument("--inside", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.fit_test:
+        if args.native:
+            parser.error("--fit-test keeps the private resolution fixed")
+        return launch(plan(), False, fit_test=True)
     if args.wayland_test:
         if args.native:
             parser.error("--native is a Gamescope option")
