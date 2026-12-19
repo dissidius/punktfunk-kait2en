@@ -50,6 +50,28 @@ and send `latest.log`. A confirmed mode indicates only the private X server's
 dimensions, not whether FFR has resized its render surface. Wine display
 tracing is enabled for this run and may affect performance.
 
+## Independent game and stream resolution test
+
+The adaptive test changed the private display size successfully on KaiT2en,
+but FFR did not offer 1440p after a 1080p launch. Use
+`/usr/bin/python3 tools/kait2en/ffr-fit.py --flex-test` to advertise
+2560×1440 before starting Wine while using the phone's requested size as
+Gamescope's initial output. The private mode is checked at startup. Later
+mode changes are observed without overriding the game. The host and the
+existing adaptive test are unchanged.
+
+Start with FFR closed and its saved fullscreen game resolution at 1080p.
+Connect a single phone in Only screen mode at 1920×1080, 1×. Check whether
+both 1080p and 1440p are selectable in FFR. Try switching to 1440p, back to
+1080p, and then quit the stream. Check both modes again on the Mac and
+reconnect once. Exit the game normally and send `latest.log`.
+
+This test does not automatically change the game's render resolution.
+When FFR renders at 1440p, Gamescope can downscale the picture for the
+1080p output, which may require more GPU work. If the game still removes
+1440p from its options, report when that happens. The experiment does
+not prove that the game itself refreshes its mode list dynamically.
+
 ## One-run Wine Wayland test
 
 From the GNOME desktop, close FFR and run

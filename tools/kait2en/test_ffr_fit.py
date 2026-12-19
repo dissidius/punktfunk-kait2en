@@ -410,6 +410,38 @@ print("Screen 0: minimum 1 x 1, current " + size + ", maximum 8192 x 8192")
         ]:
             self.assertIsNone(target(layout, count))
 
+    def test_flex_1080_output_1440_game(self):
+        self.mock_gnome()
+        self.stub("punktfunk-host", "print('sessions  1')")
+        self.stub("xrandr", """
+from pathlib import Path
+import os
+assert os.environ["DISPLAY"] == ":3"
+size = "1920 x 1080" if (Path.home() / "panel").exists() else "2560 x 1440"
+print("Screen 0: minimum 1 x 1, current " + size + ", maximum 8192 x 8192")
+""")
+        self.stub("xprop", "raise SystemExit('Unexpected mode write')")
+        self.stub("faugus-launcher", """
+from pathlib import Path
+import os, time
+assert os.environ["DISPLAY"] == ":3"
+assert "PROTON_ENABLE_WAYLAND" not in os.environ
+assert os.environ["WINEDEBUG"] == "-all,trace+loaddll,trace+system"
+Path.home().joinpath("panel").touch()
+time.sleep(2.3)
+""")
+        saved = self.db.read_bytes()
+        result = self.call("--flex-test")
+        self.assertIn("private XWayland initial mode 2560x1440", result)
+        self.assertIn("private XWayland mode changed 1920x1080", result)
+        self.assertIn("flexible mode: leave resolution changes to the game", result)
+        self.assertNotIn("adaptive private display", result)
+        self.assertEqual(json.loads((self.home / "outer").read_text()),
+                         ["--backend", "wayland", "-f", "-w", "2560", "-h", "1440",
+                          "-W", "1920", "-H", "1080", "-r", "60", "-S", "fit", "-F", "linear"])
+        self.assertEqual(saved, self.db.read_bytes())
+        self.assertFalse(self.app.exists())
+
     def test_adaptive_handoff(self):
         self.mock_gnome()
         self.stub("punktfunk-host", """

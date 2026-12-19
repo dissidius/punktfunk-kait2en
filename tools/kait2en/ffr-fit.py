@@ -124,7 +124,9 @@ def scope(gamescope, command):
     resolution = os.environ.get("PF_FFR_SIZE", "1920x1080")
     if resolution not in ("1920x1080", "2560x1440"):
         raise ValueError("Unsupported Fit resolution")
-    w, h = resolution.split("x")
+    inner = "2560x1440" if os.getenv("PF_FFR_FLEX") == "1" else resolution
+    w, h = inner.split("x")
+    out_w, out_h = resolution.split("x")
     testing = os.environ.get("PF_FFR_TEST") == "1"
     backend = "sdl"
     if testing:
@@ -133,11 +135,11 @@ def scope(gamescope, command):
         if re.search(r"(?m)^\s*wayland\s*=>", help_text):
             backend = "wayland"
         stage(f"Gamescope {backend} backend, output {resolution} at 60 Hz")
-    stage(f"starting fullscreen Gamescope on Wayland, inner display {resolution}")
+    stage(f"starting fullscreen Gamescope on Wayland, inner display {inner}")
     os.environ.update(SDL_VIDEODRIVER="wayland", PF_FFR_OUTER_X=os.getenv("DISPLAY", ""))
     argv = [gamescope, "--backend", backend, "-f", "-w", w, "-h", h]
     if testing:
-        argv += ["-W", w, "-H", h, "-r", "60"]
+        argv += ["-W", out_w, "-H", out_h, "-r", "60"]
     argv += ["-S", "fit", "-F", "linear", "--", sys.executable, str(SELF), "--inside", *command]
     os.execv(gamescope, argv)
 
@@ -158,8 +160,13 @@ def inside(command):
     os.environ.update(SDL_VIDEODRIVER="x11", GDK_BACKEND="x11", QT_QPA_PLATFORM="xcb")
     stage("isolated XWayland ready, starting " + Path(command[0]).name)
     if os.environ.pop("PF_FFR_TEST", "") == "1":
-        size = tuple(map(int, os.environ["PF_FFR_SIZE"].split("x")))
+        flex = os.environ.pop("PF_FFR_FLEX", "") == "1"
+        size = (2560, 1440) if flex else tuple(map(int, os.environ["PF_FFR_SIZE"].split("x")))
         before = prepare_game_mode(size)
+        if flex:
+            stage("flexible mode: leave resolution changes to the game")
+            if before != size:
+                stage("1440p launch mode unconfirmed; check the game's available resolutions")
         with subprocess.Popen(command) as game:
             if os.environ.pop("PF_FFR_ADAPTIVE", "") == "1":
                 adaptive_mode(game, before)
@@ -523,7 +530,7 @@ def diagnostics(pipe, write):
             write("FFR fit: Wine sync initialized")
 
 
-def launch(cmd, native, fit_test=False, adaptive=False):
+def launch(cmd, native, fit_test=False, adaptive=False, flex=False):
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (STATE / "lock").open("a") as lock:
         try:
@@ -536,7 +543,7 @@ def launch(cmd, native, fit_test=False, adaptive=False):
         print(f"FFR fit: private log at {log}", flush=True)
         env = dict(os.environ, PYTHONUNBUFFERED="1", PF_FFR_RETINA=str(int(native)),
                    PF_FFR_SIZE="1920x1080", PF_FFR_TEST=str(int(fit_test)),
-                   PF_FFR_ADAPTIVE=str(int(adaptive)))
+                   PF_FFR_ADAPTIVE=str(int(adaptive)), PF_FFR_FLEX=str(int(flex)))
         read = monitor_reader()
         if fit_test:
             if native:
@@ -546,7 +553,7 @@ def launch(cmd, native, fit_test=False, adaptive=False):
             if driver():
                 raise ValueError("FFR was already launched during the wait")
             env["PF_FFR_SIZE"] = layout.split()[1]
-            env["WINEDEBUG"] = "-all,trace+loaddll,trace+system" if adaptive else "-all,trace+loaddll"
+            env["WINEDEBUG"] = "-all,trace+loaddll,trace+system" if adaptive or flex else "-all,trace+loaddll"
         else:
             layout = ""
         with open(log, "w", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600)) as out:
@@ -564,6 +571,8 @@ def launch(cmd, native, fit_test=False, adaptive=False):
             write(f"FFR fit: {env['PF_FFR_SIZE']}, fit, Wayland host, inner XWayland")
             if adaptive:
                 write("FFR fit: adaptive phone mode, 2560x1440 local target")
+            if flex:
+                write("FFR fit: 2560x1440 initial game display, independent phone output")
             if layout:
                 write("GNOME " + layout)
             with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, text=True,
@@ -740,6 +749,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fit-test", action="store_true", help="run a fixed-resolution Gamescope test")
     mode.add_argument("--adaptive-test", action="store_true", help="follow the restored Retina panel")
+    mode.add_argument("--flex-test", action="store_true", help="expose 1440p at launch regardless of stream size")
     mode.add_argument("--x11-screen-size", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--x11-set-mode", choices=("1920x1080", "2560x1440", "3072x1920"), help=argparse.SUPPRESS)
     mode.add_argument("--wayland-test", action="store_true", help="run once through Faugus without Gamescope")
@@ -758,10 +768,10 @@ def main():
     if args.x11_set_mode:
         x11_operation(tuple(map(int, args.x11_set_mode.split("x"))))
         return 0
-    if args.fit_test or args.adaptive_test:
+    if args.fit_test or args.adaptive_test or args.flex_test:
         if args.native:
             parser.error("The new tests use their own display policy")
-        return launch(plan(), False, fit_test=True, adaptive=args.adaptive_test)
+        return launch(plan(), False, fit_test=True, adaptive=args.adaptive_test, flex=args.flex_test)
     if args.wayland_test:
         if args.native:
             parser.error("--native is a Gamescope option")
