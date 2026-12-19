@@ -1,5 +1,29 @@
 # FFR fullscreen handoff test
 
+## One-run Wine Wayland test
+
+From the GNOME desktop, close FFR and run
+`/usr/bin/python3 tools/kait2en/ffr-fit.py --wayland-test`. Within three
+minutes connect one phone to the desktop in Only screen mode at 1× and
+1080p or 1440p. The script launches the existing Faugus profile once after
+the virtual output settles. Keep Artitux in that profile. No installation,
+Gamescope or display configuration changes are involved.
+
+The test sets `WINE_DISABLE_VULKAN_FULLSCREEN_HACK=1` to compare compositor
+scaling with GE-Proton's Vulkan scaler. It requests native Wayland, enables
+Wine system tracing for this run, and saves a filtered summary in
+`$XDG_STATE_HOME/punktfunk-kait2en/ffr-fit/wayland.log` (default state
+directory `~/.local/state`). Keep the terminal open until the game closes.
+This is a functional test. Tracing can affect performance.
+
+Quit streaming from an in-game menu. Look for full width with thin bars
+above and below on the Retina panel. Check pointer position and local input.
+A Wine host mode line means Wine reported the host size. It does not show
+the game's rendered dimensions. Missing trace lines are inconclusive.
+Launching normally restores the profile's usual environment.
+
+## Separate Gamescope shortcut
+
 Version 2 runs Gamescope as a fullscreen window on GNOME Wayland. FFR sees
 a private XWayland display that survives removal of the streaming monitor.
 The regular Faugus shortcut keeps its Wine Wayland setting.

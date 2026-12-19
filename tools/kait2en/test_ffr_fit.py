@@ -222,8 +222,7 @@ print("ntsync: up and running.")
             self.assertIn("already running", self.call(code=1))
             self.assertFalse((self.home / "outer").exists())
 
-    def test_native_handoff(self):
-        # Stand in for GNOME and simulate one disconnect followed by a reconnect.
+    def mock_gnome(self):
         self.env["PYTHONPATH"] = str(self.home)
         package = self.home / "gi"
         package.mkdir()
@@ -245,6 +244,65 @@ class Gio:
         modes = [('id',w,h,60.,1.,[],{'is-current':True})]
         return (0,[(spec,modes,{})],[(0,0,scale,0,True,[spec],{})],{})
 """)
+
+    def test_wayland_test(self):
+        self.mock_gnome()
+        self.stub("punktfunk-host", "print('sessions  1')")
+        self.stub("faugus-launcher", """
+import os, sys, time
+from pathlib import Path
+assert sys.argv[1:] == ['--game', 'final-fantasy-resonance']
+assert os.environ['WAYLAND_DISPLAY'] == 'wayland-0'
+assert os.environ['PROTON_ENABLE_WAYLAND'] == '1'
+assert os.environ['WINE_DISABLE_VULKAN_FULLSCREEN_HACK'] == '1'
+assert os.environ['WINEDEBUG'] == '-all,trace+system'
+print('PRIVATE_DATA=never-print')
+print('ProtonFixes[1234] INFO: Running protonfixes on "GE-Proton11-19", build at 2026')
+print('00aa:trace:system:add_modes current 1920x1080 32bits 60Hz, host_modes_count 1, host_modes ABC')
+Path.home().joinpath("panel").touch()
+print('00aa:trace:system:add_modes current 3072x1920 32bits 60Hz, host_modes_count 1, host_modes DEF')
+time.sleep(1.6)
+""")
+        saved = self.db.read_bytes()
+        (self.home / 'gamescope').unlink()
+        result = self.call("--wayland-test")
+        for item in ("GNOME eDP-1 3072x1920 @2x", "GNOME Meta-0 1920x1080 @1x",
+                     "Wine host mode 3072x1920", "Wine host mode 1920x1080", "Runner GE-Proton11-19"):
+            self.assertIn(item, result)
+        self.assertNotIn("PRIVATE_DATA", result)
+        self.assertFalse(self.bin.exists())
+        self.assertFalse(self.app.exists())
+        self.assertEqual(self.db.read_bytes(), saved)
+        self.assertFalse((self.home / "outer").exists())
+        log = self.home / ".local/state/punktfunk-kait2en/ffr-fit/wayland.log"
+        self.assertNotIn("PRIVATE_DATA", log.read_text())
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    def test_display_filter(self):
+        f = runpy.run_path(str(SCRIPT))["streaming"]
+        panel = "eDP-1 3072x1920 @2x"
+        meta = "Meta-1 2560x1440 @1x"
+        for layout, count in [(panel, 1), (panel + ", " + meta, 1), (meta, 2),
+                              (meta, 0), ("Meta-0 1920x1080 @2x", 1)]:
+            with patch.dict(f.__globals__, query=lambda *a: f"sessions  {count}"), \
+                    patch("time.monotonic", side_effect=[0, 1, 2, 4]), patch("time.sleep"):
+                with self.assertRaises(ValueError):
+                    f(lambda: layout, "host", 3)
+        with patch.dict(f.__globals__, query=lambda *a: "sessions  1\nmode      2560x1440 @ 60"), patch("time.sleep"):
+            self.assertEqual(f(lambda: meta, "host"), meta)
+
+    def test_read_only_override(self):
+        f = runpy.run_path(str(SCRIPT))["wine_status"]
+        (self.home / "maps").write_text("winewayland.drv")
+        for value, expected in [(b"1", "disabled"), (b"0", "enabled"), (b"unrelated", "unknown")]:
+            (self.home / "environ").write_bytes(b"private=redacted\0WINE_DISABLE_VULKAN_FULLSCREEN_HACK=" + value + b"\0")
+            self.assertEqual(f(self.home), "winewayland.drv, Vulkan fullscreen override " + expected)
+
+    def test_reject_combined_modes(self):
+        self.call("--wayland-test", "--native", code=2)
+
+    def test_native_handoff(self):
+        self.mock_gnome()
         self.stub("xprop", """
 import sys, os
 from pathlib import Path

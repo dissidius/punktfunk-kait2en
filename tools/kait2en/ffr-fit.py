@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch FFR on a private Gamescope display with optional Retina switching."""
+"""Test an FFR desktop handoff under Wine Wayland or Gamescope."""
 
 import argparse
 import fcntl
@@ -238,17 +238,25 @@ Categories=Game;
     print("Installed FFR (Retina Auto)." if native else "Installed FFR (1080p Fit).")
 
 
-def driver():
-    # Report the module mapped by the game, without recording its command line.
+def driver(details=False):
+    # Wine can start a bootstrap process before the actual game maps its driver.
+    pending = ""
     for proc in Path("/proc").glob("[0-9]*"):
         try:
-            if proc.stat().st_uid != os.getuid() or proc.joinpath("comm").read_bytes().strip().lower() != b"ffrs.exe":
+            if proc.stat().st_uid != os.getuid():
                 continue
-            modules = proc.joinpath("maps").read_bytes().lower()
-            return ", ".join(s for s in ("winewayland.drv", "winex11.drv") if s.encode() in modules)
+            name = proc.joinpath("comm").read_bytes().strip().lower()
+            if not re.fullmatch(rb"ffrs(?:\.exe|-win(?:32|64)(?:-[a-z0-9-]+)?)", name):
+                continue
+            if not details:
+                return "FFRS.exe"
+            observed = wine_status(proc)
+            if observed != "driver pending":
+                return observed
+            pending = observed
         except OSError:
             continue
-    return ""
+    return pending
 
 
 def active_outputs(monitors, logicals):
@@ -381,13 +389,130 @@ def show_status():
         except OSError:
             pass
     print("Matching processes for this user:", ", ".join(sorted(found)) or "none")
-    print("FFRS driver currently visible:", driver() or "unknown")
+    print("FFRS driver currently visible:", driver(details=True) or "unknown")
+
+
+def streaming(read, host, timeout=180):
+    # Wait for a single, stable Only screen session with no active physical output.
+    deadline = time.monotonic() + timeout
+    previous = None
+    while time.monotonic() < deadline:
+        layout = read()
+        if layout == previous and re.fullmatch(r"Meta-[0-9]+ (1920x1080|2560x1440) @1x", layout):
+            try:
+                sessions = query(host, "ctl", "sessions")
+            except (OSError, subprocess.SubprocessError):
+                sessions = ""
+            if re.search(r"(?m)^sessions\s+1\s*$", sessions) and read() == layout:
+                return layout
+        previous = layout
+        time.sleep(1)
+    raise ValueError("No single Only screen stream at 1080p or 1440p and 1x within three minutes")
+
+
+def wine_status(proc):
+    modules = (proc / "maps").read_bytes().lower()
+    names = [s for s in ("winewayland.drv", "winex11.drv") if s.encode() in modules]
+    if not names:
+        return "driver pending"
+    status = ", ".join(names)
+    # Report only the one boolean. Do not write environment values or command lines.
+    try:
+        entries = (proc / "environ").read_bytes().split(b"\0")
+        flag = next((v for v in (b"0", b"1") if b"WINE_DISABLE_VULKAN_FULLSCREEN_HACK=" + v in entries), None)
+    except OSError:
+        flag = None
+    state = {b"1": "disabled", b"0": "enabled"}.get(flag, "unknown")
+    return f"{status}, Vulkan fullscreen override {state}"
+
+
+def wine_display_events(pipe, write):
+    last_mode = last_version = None
+    for line in pipe:
+        # Faugus can also print the command and environment. Emit only typed fields.
+        if "host_modes_count" in line:
+            found = re.search(r":system:add_modes\s+current (\d{3,5}x\d{3,5})\b.*host_modes_count", line)
+            if found and found[1] != last_mode:
+                last_mode = found[1]
+                write("Wine host mode " + last_mode)
+        elif "Running protonfixes on" in line:
+            found = re.search(r'Running protonfixes on "(GE-Proton[\w.-]{1,40})"', line)
+            if found and found[1] != last_version:
+                last_version = found[1]
+                write("Runner " + last_version)
+        elif "Traceback (most recent call last)" in line:
+            write("Launcher Python error")
+        elif "BadRRCrtc" in line:
+            write("X11 BadRRCrtc error")
+        elif "VK_ERROR_DEVICE_LOST" in line:
+            write("Vulkan device lost")
+
+
+def wayland_test():
+    if not os.getenv("WAYLAND_DISPLAY") or os.getenv("GAMESCOPE_WAYLAND_DISPLAY"):
+        raise ValueError("Run this from GNOME Wayland outside Gamescope")
+    faugus, host = require("faugus-launcher"), require("punktfunk-host")
+    key = game_id()
+    read = monitor_reader()
+    if not read():
+        raise ValueError("Cannot read the active GNOME displays")
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("A Fit launcher or Wayland test is already active") from None
+        if driver():
+            raise ValueError("Close FFR before starting the Wayland test")
+        print("Waiting up to 3 minutes for one 1080p or 1440p Only screen session at 1x.", flush=True)
+        layout = streaming(read, host)
+        if driver():
+            raise ValueError("FFR was already launched during the wait")
+        env = dict(os.environ, PROTON_ENABLE_WAYLAND="1", WINE_DISABLE_VULKAN_FULLSCREEN_HACK="1",
+                   PYTHONUNBUFFERED="1", WINEDEBUG="-all,trace+system")
+        path = STATE / "wayland.log"
+        with open(path, "w", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW, 0o600)) as log:
+            os.fchmod(log.fileno(), 0o600)
+            start, guard = time.monotonic(), threading.Lock()
+
+            def write(line):
+                with guard:
+                    row = f"{time.monotonic()-start:6.1f}s {line}"
+                    print(row, file=log, flush=True)
+                    print(row, flush=True)
+
+            write("GNOME " + layout)
+            write("Launching FFR via Faugus with GE Vulkan fullscreen scaling disabled for this run")
+            with subprocess.Popen([faugus, "--game", key], env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, errors="replace") as child:
+                reader = threading.Thread(target=wine_display_events, args=(child.stdout, write), daemon=True)
+                reader.start()
+                last = ""
+                while child.poll() is None:
+                    status = driver(details=True)
+                    if status and status != last:
+                        write("FFR " + status)
+                        last = status
+                    active = read()
+                    if active and active != layout:
+                        layout = active
+                        write("GNOME " + layout)
+                    try:
+                        child.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                reader.join(timeout=2)
+                if not last or "driver pending" in last:
+                    write("Could not verify the FFR driver")
+                write(f"Faugus exit {child.returncode}")
+                return child.returncode
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", action="store_true", help="follow the undocked Retina panel after disconnect")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--wayland-test", action="store_true", help="run once through Faugus without Gamescope")
     mode.add_argument("--check", action="store_true", help="check dependencies and the profile")
     mode.add_argument("--install", action="store_true", help="add an independent GNOME launcher")
     mode.add_argument("--remove", action="store_true", help="remove only this launcher and shortcut")
@@ -396,6 +521,10 @@ def main():
     mode.add_argument("--scope", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     mode.add_argument("--inside", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.wayland_test:
+        if args.native:
+            parser.error("--native is a Gamescope option")
+        return wayland_test()
     if args.profile:
         profile(*args.profile)
     elif args.scope is not None:
