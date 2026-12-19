@@ -6,13 +6,19 @@ Close FFR. Run `/usr/bin/python3 tools/kait2en/ffr-fit.py --fit-test` from
 the physical GNOME desktop, then connect a single phone in Only screen
 mode at 1080p or 1440p, 1×. The script launches Faugus automatically after
 the display settles. Faugus retains the original game, prefix, runner and
-Artitux arguments. The Gamescope window runs on GNOME Wayland and exposes a
-private XWayland display of the streaming resolution for the game.
+Artitux arguments. Gamescope uses its native Wayland backend if advertised
+in its help output, with SDL as a fallback. The test specifies both the
+private and initial output dimensions at 60 Hz. It checks the private
+XWayland mode before launch using xrandr if available. If the initial mode
+differs, it requests the streaming mode once through the private Gamescope
+server. Subsequent mode changes are logged without modifying them.
 
 Quit streaming in a menu with the game still open. The goal is to fill the
 width of the Retina panel while preserving the 16:9 picture, using
-Gamescope's fit scaler. The game continues to render at the streaming
-resolution. If that works, reconnect once and confirm local and remote
+Gamescope's fit scaler. The game may select a lower rendering mode.
+Check the resolution shown in the game's settings, observe flicker both
+during and after streaming, then reconnect once if playback is smooth.
+Confirm local and remote
 input. Quit the game normally. The local report is
 `~/.local/state/punktfunk-kait2en/ffr-fit/latest.log`.
 No launcher installation, host settings changes or Faugus profile edits

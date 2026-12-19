@@ -36,6 +36,7 @@ import sys, os, json
 from pathlib import Path
 if '--help' in sys.argv:
     print('--backend --scaler --fullscreen --expose-wayland')
+    print('    wayland => use Wayland backend')
     sys.exit()
 Path.home().joinpath('outer').write_text(json.dumps(sys.argv[1:sys.argv.index('--')]))
 if 'BROKEN' not in os.environ:
@@ -301,6 +302,11 @@ time.sleep(1.6)
     def test_fit_test(self):
         self.mock_gnome()
         self.stub("punktfunk-host", "print('sessions  1')")
+        self.stub("xrandr", """
+import os
+assert os.environ["DISPLAY"] == ":3"
+print("Screen 0: minimum 1 x 1, current 1920 x 1080, maximum 8192 x 8192")
+""")
         # Even if Gamescope exposes its Wayland socket, Wine uses its private X server.
         game = self.home / "gamescope"
         game.write_text(game.read_text().replace(
@@ -328,18 +334,65 @@ time.sleep(1.7)
         self.assertFalse(self.app.exists())
         self.assertFalse(self.bin.exists())
         self.assertEqual(saved, self.db.read_bytes())
-        self.assertEqual(json.loads((self.home / "outer").read_text())[3:7],
-                         ["-w", "1920", "-h", "1080"])
+        self.assertEqual(json.loads((self.home / "outer").read_text()),
+                         ["--backend", "wayland", "-f", "-w", "1920", "-h", "1080",
+                          "-W", "1920", "-H", "1080", "-r", "60", "-S", "fit", "-F", "linear"])
+        self.assertIn("private XWayland initial mode 1920x1080", result)
 
     def test_fit_1440(self):
         self.mock_gnome()
         fixture = self.home / "gi/repository.py"
         fixture.write_text(fixture.read_text().replace("1920,1080,1.", "2560,1440,1."))
         self.stub("punktfunk-host", "print('sessions  1')")
+        self.stub("xprop", """
+import os, sys
+from pathlib import Path
+assert os.environ["DISPLAY"] == ":3"
+if "-set" in sys.argv:
+    assert sys.argv[-1] == "0, 2560, 1440, 1"
+    Path.home().joinpath("mode-requested").touch()
+else:
+    print("GAMESCOPE_XWAYLAND_SERVER_ID(CARDINAL) = 0")
+""")
+        self.stub("xrandr", """
+import os
+from pathlib import Path
+assert os.environ["DISPLAY"] == ":3"
+size = "2560 x 1440" if Path.home().joinpath("mode-requested").exists() else "1280 x 720"
+print("Screen 0: minimum 1 x 1, current " + size + ", maximum 8192 x 8192")
+""")
         result = self.call("--fit-test")
         self.assertIn("GNOME Meta-0 2560x1440 @1x", result)
-        self.assertEqual(json.loads((self.home / "outer").read_text())[3:7],
-                         ["-w", "2560", "-h", "1440"])
+        self.assertEqual(json.loads((self.home / "outer").read_text())[3:13],
+                         ["-w", "2560", "-h", "1440", "-W", "2560", "-H", "1440", "-r", "60"])
+        self.assertIn("private XWayland initial mode 1280x720", result)
+        self.assertIn("private XWayland mode before game 2560x1440", result)
+
+    def test_fit_sdl_fallback(self):
+        self.mock_gnome()
+        self.stub("punktfunk-host", "print('sessions  1')")
+        game = self.home / "gamescope"
+        game.write_text(game.read_text().replace("    print('    wayland => use Wayland backend')", ""))
+        self.stub("xrandr", "raise SystemExit(1)")
+        result = self.call("--fit-test")
+        self.assertIn("Gamescope sdl backend", result)
+        self.assertIn("private XWayland mode unverified", result)
+        self.assertEqual(json.loads((self.home / "outer").read_text())[:2], ["--backend", "sdl"])
+
+    def test_nested_mode_observation(self):
+        func = runpy.run_path(str(SCRIPT))["monitor_game_mode"]
+        class Game:
+            def __init__(self):
+                self.done = False
+            def poll(self):
+                return 0 if self.done else None
+            def wait(self, timeout):
+                self.done = True
+                raise subprocess.TimeoutExpired("game", timeout)
+        messages = []
+        with patch.dict(func.__globals__, current_game_mode=lambda: (1280, 720), stage=messages.append):
+            func(Game(), (1920, 1080))
+        self.assertEqual(messages, ["private XWayland mode changed 1280x720"])
 
     def test_game_process(self):
         f = runpy.run_path(str(SCRIPT))["game_process"]

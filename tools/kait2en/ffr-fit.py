@@ -125,10 +125,20 @@ def scope(gamescope, command):
     if resolution not in ("1920x1080", "2560x1440"):
         raise ValueError("Unsupported Fit resolution")
     w, h = resolution.split("x")
+    testing = os.environ.get("PF_FFR_TEST") == "1"
+    backend = "sdl"
+    if testing:
+        help_text = subprocess.run([gamescope, "--help"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, timeout=10, text=True).stdout
+        if re.search(r"(?m)^\s*wayland\s*=>", help_text):
+            backend = "wayland"
+        stage(f"Gamescope {backend} backend, output {resolution} at 60 Hz")
     stage(f"starting fullscreen Gamescope on Wayland, inner display {resolution}")
     os.environ.update(SDL_VIDEODRIVER="wayland", PF_FFR_OUTER_X=os.getenv("DISPLAY", ""))
-    argv = [gamescope, "--backend", "sdl", "-f", "-w", w, "-h", h,
-            "-S", "fit", "-F", "linear", "--", sys.executable, str(SELF), "--inside", *command]
+    argv = [gamescope, "--backend", backend, "-f", "-w", w, "-h", h]
+    if testing:
+        argv += ["-W", w, "-H", h, "-r", "60"]
+    argv += ["-S", "fit", "-F", "linear", "--", sys.executable, str(SELF), "--inside", *command]
     os.execv(gamescope, argv)
 
 
@@ -146,6 +156,12 @@ def inside(command):
         os.environ.pop(key, None)
     os.environ.update(SDL_VIDEODRIVER="x11", GDK_BACKEND="x11", QT_QPA_PLATFORM="xcb")
     stage("isolated XWayland ready, starting " + Path(command[0]).name)
+    if os.environ.pop("PF_FFR_TEST", "") == "1":
+        size = tuple(map(int, os.environ["PF_FFR_SIZE"].split("x")))
+        before = prepare_game_mode(size)
+        with subprocess.Popen(command) as game:
+            monitor_game_mode(game, before)
+            raise SystemExit(game.wait())
     if os.environ.pop("PF_FFR_RETINA", "") != "1":
         os.execv(command[0], command)
     with subprocess.Popen(command) as game:
@@ -184,6 +200,48 @@ def set_mode(size):
         if re.search(rf"current {w} x {h}\b", query("xrandr", "--current")):
             return True
     return False
+
+
+def current_game_mode():
+    # DISPLAY is the isolated Gamescope server here.
+    try:
+        result = query("xrandr", "--current")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"current (\d+) x (\d+)\b", result)
+    return tuple(map(int, match.groups())) if match else None
+
+
+def prepare_game_mode(size):
+    observed = current_game_mode()
+    if not observed:
+        stage("private XWayland mode unverified (xrandr unavailable)")
+        return None
+    stage(f"private XWayland initial mode {observed[0]}x{observed[1]}")
+    if observed != size:
+        # Correct an unexpected startup mode before Wine enumerates displays.
+        try:
+            set_mode(size)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            stage("private XWayland mode request unavailable")
+        observed = current_game_mode()
+        if observed:
+            stage(f"private XWayland mode before game {observed[0]}x{observed[1]}")
+    return observed
+
+
+def monitor_game_mode(game, previous):
+    # Observe game-driven mode changes without competing with fullscreen requests.
+    if not previous:
+        return
+    while game.poll() is None:
+        try:
+            game.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            current = current_game_mode()
+            if current and current != previous:
+                stage(f"private XWayland mode changed {current[0]}x{current[1]}")
+                previous = current
 
 
 def track_panel(game):
@@ -307,6 +365,7 @@ def monitor_reader():
 def diagnostics(pipe, write):
     # Faugus prints environment values and arguments. Select known diagnostic lines.
     loaded = set()
+    game_messages = set()
     for line in pipe:
         line = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", line).strip()
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", line):
@@ -316,6 +375,12 @@ def diagnostics(pipe, write):
             if found and found[1].lower() not in loaded:
                 loaded.add(found[1].lower())
                 write("Wine loaded " + found[1].lower() + ".drv")
+            continue
+        if line.startswith("[gamescope]") and re.search(
+                r"\b(warn|error|fatal)\b|same buffer|vk_error|swapchain|physical device", line, re.I):
+            if len(game_messages) < 25 and line not in game_messages:
+                game_messages.add(line)
+                write(line[:240])
             continue
         if line.startswith("FFR fit:") or re.search(
                 r"BadRRCrtc|wl_subcompositor|failed to initialize|failed to create.*(window|vulkan)|"
@@ -352,7 +417,7 @@ def launch(cmd, native, fit_test=False):
         log = STATE / "latest.log"
         print(f"FFR fit: private log at {log}", flush=True)
         env = dict(os.environ, PYTHONUNBUFFERED="1", PF_FFR_RETINA=str(int(native)),
-                   PF_FFR_SIZE="1920x1080")
+                   PF_FFR_SIZE="1920x1080", PF_FFR_TEST=str(int(fit_test)))
         read = monitor_reader()
         if fit_test:
             if native:
@@ -377,7 +442,7 @@ def launch(cmd, native, fit_test=False):
                     if fit_test:
                         print(row, flush=True)
 
-            write(f"FFR fit: {env['PF_FFR_SIZE']}, fit, SDL on Wayland, inner XWayland")
+            write(f"FFR fit: {env['PF_FFR_SIZE']}, fit, Wayland host, inner XWayland")
             if layout:
                 write("GNOME " + layout)
             with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, text=True,
