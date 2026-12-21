@@ -11,7 +11,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-02 | Multiple clients, either disconnect order, no physical wake while a client remains | User-validated undocked |
 | PF-03 | Per-device and resolution scale, restore local HiDPI | 1x phone virtual displays and 2x 3072×1920 physical layout validated |
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
-| PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11 CI passed; available-source fallback awaiting on-device validation |
+| PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Open: H.264 works; Intel HEVC stalls/hangs, AV1 unavailable on this host |
 | PF-06 | Apple T2 Sidecar H.264/HEVC integration | Open: separate Zenith/T2 experiments established a direction; not a Punktfunk encoder yet |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
@@ -95,6 +95,12 @@ if it disappears, a real available source wins instead of the remote mic.
 Preserve unrelated audio device changes and remaining remote sessions.
 Retain the intentional stable mic endpoint until session-local lifetime
 has been tested against games that bind a capture device only once.
+
+## Fedora 45 baseline refresh (2026-12-21)
+
+The user's unrestricted Fedora update and KaiT2en reinstall/update were followed by a reboot. Running kernel: 7.3.9-300.fc45.x86_64; fallback kernels 7.3.6 and 7.3.8 retained. KaiT2en checkout: `1cda9f9`; Mesa 26.3.2-2, GNOME/Mutter 51.2, Intel media driver 26.3.5, PipeWire 1.6.12, WirePlumber 0.5.19, Gamescope 3.16.31, Faugus 2.6.6. Build 11 RPMs remain installed and the host is active with zero sessions. The remote mic is suspended and a local USB mic is selected. Both GPU drivers are bound; the Intel render node resolves via PCI 00:02.0 and AMD via 03:00.0. The rebuilt KaiT2en AMD/i915/wireless modules, Apple T2 bridge and T2 Sidecar modules resolve to matching 7.3.9 vermagic. Sidecar `/dev/video7` and separate T2 HEVC `/dev/video0` enumerate; actual encoding is not yet validated. NetworkManager is now 1.58.1-4.fc45 and the custom `kai_*`/`rsdb_*` parameters did not appear in the post-upgrade inventory. Treat hotspot porting as a separate workstream, with parameter absence requiring confirmation against the loaded module. Perform display/audio/input/FFR regression before changing encoder selection.
+
+Before the platform refresh, the user confirmed the Mac DSP mic became the default again after disconnect, with the remote mic remaining suspended, and Mutter EIS stopped. No post-refresh streaming behavior has been verified yet.
 
 ## Next
 
