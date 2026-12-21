@@ -159,6 +159,51 @@ automatic routing unchanged until AMD live-stream validity is
 established, then design codec-aware policy at the selection
 boundary with matching capture and advertised capabilities.
 
+## PF-05 Build 12 live streaming and Build 13 CI checkpoint (2026-12-21)
+
+Current installed baseline is Build 12, not Build 13. Six sequential
+Android 0.50.0-ci56370 test sessions completed and tore down their
+Mutter virtual displays. Native 8-bit AMD VAAPI was selected on
+PCI 03:00.0 (renderD129 at test time) for both H.264 and HEVC, with
+1920x1080@60 and 2560x1440@60 modes requested at 20 Mbit/s.
+First-packet bringup was 873 ms and 392 ms at 1080p, 416 ms and
+497 ms at 1440p (H.264 then HEVC). Both 1440p streams escalated
+pipelined encoder retrieval when cadence could not be maintained.
+1080p HEVC showed 0.04–0.08% mean loss across its reporting windows;
+the 1080p H.264 main window showed 0.75%. These are host log
+observations, not measured end-to-end client display latency or
+visual-quality confirmation. Live Main10 remains unverified.
+
+PyroWave completed two further sessions (1440p60, 1080p60), both
+capped to 60 Mbit/s despite a 20 Mbit/s client request. Mean loss
+was 3.04% and 2.38%, respectively, with unrecovered frames and
+UDP send-offload fallback; retain this for PF-07, not as proof
+of an encoder defect. Repeated final-session idle EIS cleanup
+and local microphone restoration were logged. Keep earlier
+multi-client and docked acceptance tests open where not witnessed.
+
+Build 13 commit a9accb0c5fd81a40ba13c2d5751509e2d796a729
+(branch fix/mutter-headless-power, Actions run 50847278240) passed
+host tests and Fedora RPM build; all six candidate RPMs were uploaded
+in artifact 17460215846. It adds only the opt-in Intel full HEVC
+preset diagnostic; default behavior remains unchanged. Install
+using tools/kait2en/upgrade-build13.sh; verified Build 12 and signed
+original rollback RPMs are required before the package transaction.
+Run the same helper with --test after installation and with no
+active streams. It checks PCI identity, runs AMD and Intel H.264
+controls and AMD HEVC/Main10 controls, then compares Intel HEVC/Main10
+with unset, default and level 1 presets, each in its own bounded
+process. It changes no persistent encoder setting. Upload the
+diagnostic results.log. To return to Build 12 use --rollback.
+Build 13 is CI-validated only until the user reports installation and
+hardware test results.
+
+Project continuity convention: when Ardit asks "Where are we here?",
+report this project's current checkpoint, installed build and commit,
+all PF-01–PF-08 workstreams, evidence-backed status and the exact next
+action. Keep the complete roadmap, including FFR as a separate
+compatibility layer, rather than narrowing the project to one game.
+
 ## Next
 
 Finish PF-04 regression checks and validate PF-04b on hardware first. Then isolate PF-05 with capability and encoder
