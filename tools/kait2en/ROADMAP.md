@@ -247,6 +247,40 @@ helper and trace collector implement this. The existing .tar.xz
 attachment was reviewed successfully; no repeat of the preset matrix
 is required.
 
+## PF-05 Build 13 native/FFmpeg trace comparison, Build 14 queued (2026-12-21 21:57 CET)
+
+The user's archived synthetic libva trace matrix completed as requested:
+Intel iHD 26.3.5, libva 2.24.1, FFmpeg-free 9.0.3, same renderD128,
+1920x1080@60, Main/Main10, VAEntrypointEncSlice and 10 Mbit/s CBR.
+Both native tests failed at first coded-buffer retrieval after successful
+vaRenderPicture, vaEndPicture and vaSyncBuffer. Both FFmpeg tests
+encoded three frames successfully (132276 and 132890 encoded bytes).
+This proves the device/driver has a working comparable HEVC CBR path,
+not that native ingest and parameter buffers are identical.
+
+First-frame trace facts (same differences for Main and Main10):
+- Both allocate 1920x1088 encode contexts. Native sequence/SPS signals
+  1920x1080 vs FFmpeg 1920x1088 with display crop. Both contain 2040 CTUs.
+- Native BRC window 17 ms / HRD 166666 bits / fullness 124998 bits vs
+  FFmpeg 1000 ms / 10000000 bits / fullness 7500000.
+- Native driver-side GOP budgets 65535 vs FFmpeg 60.
+- Other observed differences: packed-header mask 0x5 vs 0xd, AMP 0 vs 1,
+  level 123 vs 120, CU QP delta depth 2 vs 0, RC flags and input
+  VPP vs direct NV12/P010; no single root cause established yet.
+
+Build 14 source 98c3fd4a94ff632f43c5ba8fb7383cbb4f15c773,
+CI run 50897958674 (in progress when recorded). Scope strictly full
+Intel HEVC; unset diagnostic preserves earlier behavior. Process-local
+PUNKTFUNK_VAAPI_INTEL_HEVC_DIAG variants aligned, long-vbv, gop60
+and combined test three independent differences. Build 14 helper
+62868e7 verifies successful pinned CI/artifact SHA256 and rollback,
+then --test runs four known-working controls and ten Intel HEVC
+Main/Main10 variants (baseline plus four diagnostic modes, preset
+default). It prints one tar.gz for upload. Do not change automatic
+GPU routing, general capture, low-latency default, or FFR. Diagnose
+remaining buffer/ingest differences only if these tests fail.
+Build 13 remains actually installed until user confirms upgrade.
+
 ## Next
 
 Finish PF-04 regression checks and validate PF-04b on hardware first. Then isolate PF-05 with capability and encoder
