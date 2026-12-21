@@ -630,6 +630,15 @@ pub fn manual_selection() -> Option<GpuInfo> {
     gpus.into_iter().nth(i)
 }
 
+/// Normalize a live render-node symlink (e.g. /dev/dri/by-path/pci-*-render)
+/// before matching against the inventory or deriving the sysfs device name.
+/// Keep a missing explicit path intact: an unavailable pin must not silently
+/// switch GPUs.
+#[cfg(target_os = "linux")]
+fn normalize_render_node(node: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&node).unwrap_or(node)
+}
+
 /// Trimmed `PUNKTFUNK_RENDER_NODE` override; empty = unset. Parsed here so
 /// every call site agrees on trim. Callers that must not consult the console
 /// preference (PyroWave's oracle: no oracle may change ITS device) read this
@@ -641,6 +650,7 @@ pub fn render_node_env() -> Option<PathBuf> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .map(normalize_render_node)
 }
 
 /// The manual preference's render node, else the live [`render_node_env`] read, else the
@@ -855,6 +865,24 @@ mod tests {
                 name: name.into(),
             }),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kait2en_render_node_normalizes_pci_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let by_path = dir.path().join("by-path");
+        std::fs::create_dir(&by_path).unwrap();
+        let intel = dir.path().join("renderD128");
+        let amd = dir.path().join("renderD129");
+        std::fs::write(&intel, "").unwrap();
+        std::fs::write(&amd, "").unwrap();
+        let pin = by_path.join("pci-0000:03:00.0-render");
+        std::os::unix::fs::symlink("../renderD129", &pin).unwrap();
+        assert_eq!(normalize_render_node(pin.clone()), amd.canonicalize().unwrap());
+        assert_ne!(normalize_render_node(pin.clone()), intel.canonicalize().unwrap());
+        std::fs::remove_file(&amd).unwrap();
+        assert_eq!(normalize_render_node(pin.clone()), pin);
     }
 
     #[cfg(target_os = "linux")]

@@ -12,7 +12,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-03 | Per-device and resolution scale, restore local HiDPI | 1x phone virtual displays and 2x 3072×1920 physical layout validated |
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
-| PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Open: H.264 works; Intel HEVC stalls/hangs, AV1 unavailable on this host |
+| PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | In progress: both GPUs pass FFmpeg H.264/HEVC; native HEVC streaming diagnosis pending |
 | PF-06 | Apple T2 Sidecar H.264/HEVC integration | Open: separate Zenith/T2 experiments established a direction; not a Punktfunk encoder yet |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
@@ -105,6 +105,30 @@ Before the platform refresh, the user confirmed the Mac DSP mic became the defau
 ## PF-05 initial hardware evidence (2026-12-21)
 
 The user reported the post-refresh regression worked. Build 11 logs show three H.264 1600x900@60 native sessions, repeated local microphone restore and idle Mutter RemoteDesktop stop. The Intel iHD VAAPI probe exposes H.264/HEVC encode (including Main10 HEVC), while the AMD stock Mesa radeonsi VAAPI probe exposes no encode entrypoints. Restore RPM Fusion's codec-enabled VAAPI driver alongside Fedora Mesa, then retest both GPU render nodes and run bounded codec smoke tests before changing resolver policy. Encoder enumeration alone does not establish health. The Apple `apple-ave` V4L2 device exposes HEVC with NV12/NM12/P010 inputs, while `t2-sidecar` exposes H.264/HEVC with NV12 input and VBR-only control. Both enumerate as memory-to-memory multiplanar encoders; keep the Apple AVE and Sidecar paths distinct and do not assume operational encoding from enumeration.
+
+## PF-05 hardware smoke results (2026-12-21)
+
+RPM Fusion mesa-va-drivers-freeworld 26.3.2-1.fc45 (x86_64 and i686)
+installed alongside Fedora Mesa. AMD radeonsi now lists H.264 and HEVC
+EncSlice (including Main10). Both GPU nodes passed 60-frame FFmpeg
+1920x1080@60 NV12 10 Mbit/s tests: Intel H.264 4.03x, HEVC 1.81x,
+AMD H.264 3.95x, HEVC 5.17x. Intel HEVC reported guessed driver feature
+and block size defaults but completed all frames. These are isolated
+encoder smoke results, not end-to-end stream performance or proof of
+Punktfunk's native HEVC path.
+
+PF-05 first code checkpoint: resolve live PCI render-node symlinks to
+their DRM node, retain a missing explicit pin rather than falling back,
+keep native VAAPI session resets on their original node, and log node,
+vendor and low-power entrypoint. New Linux-only CLI runs the actual
+native encoder with synthetic packed RGB and collects 60 nonempty AUs,
+including an initial keyframe. Run each separately with an external
+timeout, no active streams:
+`timeout --kill-after=3s 20s punktfunk-host vaapi-selftest NODE h264|hevc|hevc10`
+(use one profile per invocation). Does not start the host or alter its
+settings. This is a diagnostic, not a runtime failover policy. Preserve
+H.264, all capture policy and the existing automatic GPU choice until
+native results and streaming regression are available.
 
 ## Next
 

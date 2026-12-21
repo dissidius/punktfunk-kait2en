@@ -117,6 +117,8 @@ mod sw;
 #[cfg(target_os = "linux")]
 #[path = "enc/linux/vaapi_native.rs"]
 mod vaapi_native;
+#[cfg(target_os = "linux")]
+pub use vaapi_native::kait2en_vaapi_selftest;
 // Vulkan Video on Linux (AMD/Intel). App-owned DPB (real RFI); on-GPU RGB→NV12
 // CSC. Needs `--features vulkan-encode`. See `design/linux-vulkan-video-encode.md`.
 #[cfg(all(target_os = "linux", feature = "vulkan-encode"))]

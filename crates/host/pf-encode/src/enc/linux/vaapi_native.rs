@@ -48,6 +48,8 @@ struct WaveKnobs {
 pub struct NativeVaapiEncoder {
     /// `None` between a [`Encoder::reset`] and the submit that reopens.
     session: Option<Session>,
+    /// Pin the selected node for the session's whole lifetime, including resets.
+    node: std::path::PathBuf,
     params: SessionParams,
     waves: WaveKnobs,
     codec: CodecParams,
@@ -110,6 +112,35 @@ impl NativeVaapiEncoder {
         full_range: bool,
         knobs: &Knobs,
     ) -> Result<Self> {
+        Self::open_on_node(
+            pf_gpu::linux_render_node(),
+            codec,
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            bit_depth,
+            chroma,
+            hdr,
+            full_range,
+            knobs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_on_node(
+        node: std::path::PathBuf,
+        codec: Codec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u64,
+        bit_depth: u8,
+        chroma: ChromaFormat,
+        hdr: bool,
+        full_range: bool,
+        knobs: &Knobs,
+    ) -> Result<Self> {
         ensure!(!chroma.is_444(), "the native VAAPI encoder is 4:2:0 only");
         let ten_bit = bit_depth == 10;
         let codec = match codec {
@@ -146,6 +177,7 @@ impl NativeVaapiEncoder {
         });
         let mut this = Self {
             session: None,
+            node,
             params,
             waves: WaveKnobs {
                 enabled: rfi::wave_enabled(),
@@ -182,6 +214,9 @@ impl NativeVaapiEncoder {
             fps,
             bitrate_bps,
             slots = params.slots,
+            render_node = %this.node.display(),
+            vendor = ?pf_libva::node_vendor_id(&this.node),
+            low_power = this.session.as_ref().is_some_and(|s| s.low_power()),
             reopens_on_a_count = this.rate_unspent.is_some(),
             "native VAAPI encode session open"
         );
@@ -191,7 +226,7 @@ impl NativeVaapiEncoder {
     /// Open on the GPU the host chose, never the first node that initialises.
     fn open_session(&mut self) -> Result<()> {
         let va = Libva::load().context("libva")?;
-        let node = pf_gpu::linux_render_node();
+        let node = &self.node;
         let display = Display::open_path(va, &node.to_string_lossy())
             .with_context(|| format!("VAAPI display on {}", node.display()))?;
         let mut session =
@@ -201,7 +236,7 @@ impl NativeVaapiEncoder {
         session.set_au_buffers(crate::au_pool::take);
         self.session = Some(session);
         self.force_kf = true;
-        self.rate_unspent = crate::vcn_firmware::query(&node)
+        self.rate_unspent = crate::vcn_firmware::query(node)
             .filter(|vcn| vcn.carries_unspent())
             .map(|_| Unspent::new(true));
         Ok(())
@@ -275,6 +310,112 @@ impl NativeVaapiEncoder {
             chunk_aligned: false,
         }))
     }
+}
+
+/// Diagnostic-only native encoding exercise. The CLI runs in a separate process;
+/// use an external timeout because a blocked libva call cannot be cancelled safely
+/// by abandoning an in-process thread. No capture, virtual display or live host
+/// setting is touched. This proves AU production, not decoder or capture health.
+pub fn kait2en_vaapi_selftest(node: &str, profile: &str) -> Result<()> {
+    let (codec, depth) = kait2en_selftest_profile(profile)?;
+    let node = std::fs::canonicalize(node).context("resolve explicit render node")?;
+    ensure!(
+        pf_gpu::enumerate()
+            .iter()
+            .any(|g| g.handle.render_node.as_deref() == Some(node.as_path())),
+        "{} is not an enumerated DRM render node",
+        node.display()
+    );
+    let (width, height, fps) = (1920u32, 1080u32, 60u32);
+    let mut knobs = Knobs::from_env();
+    // A diagnostic must not truncate a production bitstream dump.
+    knobs.vaapi_dump = None;
+    eprintln!(
+        "PF05: opening native VAAPI node={} profile={profile} {width}x{height}@{fps}",
+        node.display()
+    );
+    let start = std::time::Instant::now();
+    let mut enc = NativeVaapiEncoder::open_on_node(
+        node,
+        codec,
+        width,
+        height,
+        fps,
+        10_000_000,
+        depth,
+        ChromaFormat::Yuv420,
+        false,
+        true,
+        &knobs,
+    )?;
+    eprintln!(
+        "PF05: open completed in {:?}; low_power={}",
+        start.elapsed(),
+        enc.session.as_ref().is_some_and(|s| s.low_power())
+    );
+    let mut frame = CapturedFrame {
+        provenance: Default::default(),
+        width,
+        height,
+        pts_ns: 0,
+        format: PixelFormat::Bgrx,
+        payload: FramePayload::Cpu(vec![0; (width * height * 4) as usize]),
+        cursor: None,
+    };
+    let mut bytes = 0usize;
+    let encode_start = std::time::Instant::now();
+    for i in 0..fps {
+        frame.pts_ns = u64::from(i) * 1_000_000_000 / u64::from(fps);
+        if let FramePayload::Cpu(buf) = &mut frame.payload {
+            for (row, pixels) in buf.chunks_exact_mut((width * 4) as usize).enumerate() {
+                let luma = if (row + i as usize * 3) / 32 % 2 == 0 { 48 } else { 192 };
+                pixels.fill(luma);
+            }
+        }
+        if i == 0 {
+            eprintln!("PF05: submitting first packed RGB frame");
+        }
+        enc.submit(&frame).with_context(|| format!("submit frame {i}"))?;
+        if i == 0 {
+            eprintln!("PF05: first submit completed; waiting for AU");
+        }
+        let au = enc
+            .poll()
+            .with_context(|| format!("collect frame {i}"))?
+            .with_context(|| format!("no AU for frame {i}"))?;
+        ensure!(!au.data.is_empty(), "empty AU for frame {i}");
+        ensure!(i != 0 || au.keyframe, "first AU was not a keyframe");
+        bytes += au.data.len();
+        if i == 0 || (i + 1) % 15 == 0 {
+            eprintln!("PF05: collected {}/{} AUs", i + 1, fps);
+        }
+    }
+    let elapsed = encode_start.elapsed();
+    eprintln!("PF05: dropping native encoder");
+    drop(enc);
+    println!(
+        "PF05: PASS profile={profile} frames={fps} bytes={bytes} elapsed={elapsed:?}"
+    );
+    Ok(())
+}
+
+fn kait2en_selftest_profile(profile: &str) -> Result<(Codec, u8)> {
+    match profile {
+        "h264" => Ok((Codec::H264, 8)),
+        "hevc" => Ok((Codec::H265, 8)),
+        "hevc10" => Ok((Codec::H265, 10)),
+        _ => bail!("profile must be h264, hevc or hevc10"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn kait2en_selftest_profiles_are_explicit() {
+    assert_eq!(kait2en_selftest_profile("h264").unwrap(), (Codec::H264, 8));
+    assert_eq!(kait2en_selftest_profile("hevc").unwrap(), (Codec::H265, 8));
+    assert_eq!(kait2en_selftest_profile("hevc10").unwrap(), (Codec::H265, 10));
+    assert!(kait2en_selftest_profile("av1").is_err());
+    assert!(kait2en_selftest_profile("").is_err());
 }
 
 /// Probe picture size. iHD binds a Tile4 import compressed only above 64×64, so a smaller probe

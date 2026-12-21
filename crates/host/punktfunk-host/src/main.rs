@@ -507,6 +507,18 @@ fn startup(args: &[String]) {
 }
 
 fn real_main() -> Result<()> {
+    // The isolated hardware diagnostic does not initialize the serving host.
+    #[cfg(target_os = "linux")]
+    {
+        let args = launch_args();
+        if args.first().map(String::as_str) == Some("vaapi-selftest") {
+            anyhow::ensure!(
+                args.len() == 3,
+                "usage: punktfunk-host vaapi-selftest RENDER_NODE h264|hevc|hevc10"
+            );
+            return pf_encode::kait2en_vaapi_selftest(&args[1], &args[2]);
+        }
+    }
     take_env_credentials();
     let args = launch_args();
     // `play`'s environment is the game's: no encoder opt-in of the host's in it.
@@ -788,6 +800,7 @@ USAGE:
     punktfunk-host library [art --clear]      print the game catalog as JSON; `art --clear` drops
                                               every cover the host fetched and cached on disk
     punktfunk-host punktfunk1-host [OPTIONS]  native punktfunk host alone (tests and benches)
+    punktfunk-host vaapi-selftest NODE PROFILE  Linux native encoder diagnostic (h264/hevc/hevc10)
     punktfunk-host probe-compositor           exit 0 iff the compositor is up + ready (bringup gate)
     punktfunk-host list-monitors              list the host's physical monitors (Linux, macOS) — the
                                               connector names PUNKTFUNK_CAPTURE_MONITOR takes
