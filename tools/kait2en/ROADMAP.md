@@ -204,6 +204,49 @@ all PF-01–PF-08 workstreams, evidence-backed status and the exact next
 action. Keep the complete roadmap, including FFR as a separate
 compatibility layer, rather than narrowing the project to one game.
 
+## PF-05 Build 13 installed and hardware test result (2026-12-21 18:11 CET)
+
+Build 13 a9accb0 is now the actual installed baseline, all five installed
+RPMs match, host/web/scripting are active, native headless flag remains
+enabled and the host reported zero sessions. Build 12 rollback and the
+original signed rollback RPMs were verified before the transaction.
+The startup log advertises H.264 and HEVC (AV1 unavailable); this
+advertisement does not prove every GPU/codec pair is operational.
+
+The physical 1920x1080@60 10 Mbit/s native test matrix produced four passes
+(60/60 access units, success exit codes):
+- AMD H.264 617.11 ms, 97.2 fps equivalent synthetic throughput.
+- AMD HEVC Main 490.30 ms, 122.4 fps.
+- AMD HEVC Main10 527.59 ms, 113.7 fps.
+- Intel H.264 478.42 ms, 125.4 fps.
+
+All six Intel full-entrypoint Main/Main10 HEVC variants failed collecting
+frame zero with vaMapBuffer(coded) internal encoding error 24, with
+quality Some(7), omitted (default), and Some(1) explicitly verified in
+the logs. This rules out preset selection as the sole cause, not the
+driver, packed headers, parameters or VPP/ingest. The four true passes
+were incorrectly marked FAIL/UNCONFIRMED by the shell summary because
+it matched "PF05 PASS" rather than "PF05: PASS"; the underlying logs
+and exit codes are authoritative. Helper corrected in 125589e.
+
+Next: keep Build 13 installed. Run tools/kait2en/pf05-vaapi-trace.sh
+(619494d) with no active clients. It compares native packed-RGB
+selftests (Intel main/main10, default preset) against FFmpeg synthetic
+NV12/P010 hardware uploads, CBR, full entrypoint, same render PCI
+device, using process-local libva parameter tracing and bounded runs.
+Compare actual traces (including driver capability fallback, sequence,
+picture, slice, packed headers, surface formats and rate control) before
+changing native code. Do not enable known-failing Intel HEVC in runtime
+GPU routing; AMD paths remain functional. No hardware/screen recording
+or persistent environment change is needed.
+
+User convention: all future local diagnostic collectors should close
+and flush their logs, create a single .tar.gz (even on an interrupted
+run where practical), and print the upload path. The Build 13 test
+helper and trace collector implement this. The existing .tar.xz
+attachment was reviewed successfully; no repeat of the preset matrix
+is required.
+
 ## Next
 
 Finish PF-04 regression checks and validate PF-04b on hardware first. Then isolate PF-05 with capability and encoder
