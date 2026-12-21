@@ -1,16 +1,17 @@
 # KaiT2en Punktfunk development
 
-Checkpoint: 2026-12-19. Target: Fedora 45, GNOME Wayland on the T2 Intel
+Checkpoint: 2026-12-21. Target: Fedora 45, GNOME Wayland on the T2 Intel
 MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 
 ## Workstreams
 
 | ID | Scope | State |
 | --- | --- | --- |
-| PF-01 | Native Mutter Only screen, physical display power and recovery | Working undocked; docking accepted for development, final docked regression pending |
+| PF-01 | Native Mutter Only screen, physical display power and recovery | Working undocked; docked single-client recovery logged on build 10, full docked regression pending |
 | PF-02 | Multiple clients, either disconnect order, no physical wake while a client remains | User-validated undocked |
 | PF-03 | Per-device and resolution scale, restore local HiDPI | 1x phone virtual displays and 2x 3072×1920 physical layout validated |
-| PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Experimental opt-in; on-device test pending |
+| PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
+| PF-04b | Virtual microphone lifecycle and local audio default restoration | Open: virtual source remains selected after final stream despite restore of Bluetooth preference |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Open: H.264 works; Intel HEVC stalls/hangs, AV1 unavailable on this host |
 | PF-06 | Apple T2 Sidecar H.264/HEVC integration | Open: separate Zenith/T2 experiments established a direction; not a Punktfunk encoder yet |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
@@ -61,9 +62,24 @@ Remove the drop-in and restart to restore the previous idle policy.
 A build with the flag off still explicitly stops its own Mutter
 session on normal injector teardown.
 
+## PF-04b: audio device restoration
+
+Build 10 logs show `virtual mic ready (host-lifetime)` at startup.
+The docked test received no remote mic frames. On final quit the host
+restored a configured Bluetooth source, but GNOME still selected the
+Punktfunk microphone. Capture both the configured and effective defaults
+and available sources before and after streaming with a known local mic.
+Distinguish a stale or unavailable saved preference from default election.
+
+Acceptance: the previous available local mic returns after final quit;
+if it disappears, a real available source wins instead of the remote mic.
+Preserve unrelated audio device changes and remaining remote sessions.
+Retain the intentional stable mic endpoint until session-local lifetime
+has been tested against games that bind a capture device only once.
+
 ## Next
 
-Finish PF-04 first. Then isolate PF-05 with capability and encoder
+Finish PF-04 and investigate PF-04b first. Then isolate PF-05 with capability and encoder
 health diagnostics before changing automatic GPU choice. Keep H.264
 working; do not route into a known failing HEVC encoder by default.
 PF-06 needs a separate probe and integration plan for the Sidecar
