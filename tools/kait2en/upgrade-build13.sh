@@ -91,8 +91,29 @@ if [[ ${1:-} == --test ]]; then
     amd=$(readlink -e /dev/dri/by-path/pci-0000:03:00.0-render) || fail "AMD PCI render node not found."
     [[ -c "$intel" && $(cat "/sys/class/drm/${intel##*/}/device/vendor") == 0x8086 ]] || fail "Intel render node verification failed."
     [[ -c "$amd" && $(cat "/sys/class/drm/${amd##*/}/device/vendor") == 0x1002 ]] || fail "AMD render node verification failed."
+    command -v tar >/dev/null || fail "Missing tar"
     logdir=$(mktemp -d "$HOME/Downloads/PF05-build13-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+    exec 3>&1 4>&2
     exec > >(tee "$logdir/results.log") 2>&1
+    tee_pid=$!
+    archive_logs() {
+        local status=$? archive="${logdir}.tar.gz"
+        trap - EXIT INT TERM
+        set +e
+        exec 1>&3 2>&4 3>&- 4>&-
+        wait "$tee_pid" || { echo "Warning: failed to finish results.log" >&2; (( status != 0 )) || status=1; }
+        if tar -C "$(dirname "$logdir")" -czf "$archive.partial" "$(basename "$logdir")" && mv "$archive.partial" "$archive"; then
+            printf 'Upload: %s\n' "$archive"
+        else
+            rm -f "$archive.partial"
+            echo "Archive creation failed; logs remain in $logdir" >&2
+            (( status != 0 )) || status=1
+        fi
+        exit "$status"
+    }
+    trap archive_logs EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     echo "===== PF-05 BUILD 13: $(date -Is) ====="
     uname -r
     rpm -q "${packages[@]}"
@@ -108,7 +129,7 @@ if [[ ${1:-} == --test ]]; then
             timeout --kill-after=3s 20s env "PUNKTFUNK_VAAPI_INTEL_HEVC_PRESET=$preset" punktfunk-host vaapi-selftest "$node" "$codec" > "$logdir/$label.log" 2>&1 || rc=$?
         fi
         cat "$logdir/$label.log"
-        if (( rc == 0 )) && grep -q "PF05 PASS" "$logdir/$label.log"; then
+        if (( rc == 0 )) && grep -Eq "^PF05: PASS profile=${codec} frames=60( |$)" "$logdir/$label.log"; then
             printf '%s PASS (exit=%s)\n' "$label" "$rc" | tee -a "$logdir/summary.txt"
         else
             printf '%s FAIL/UNCONFIRMED (exit=%s)\n' "$label" "$rc" | tee -a "$logdir/summary.txt"
