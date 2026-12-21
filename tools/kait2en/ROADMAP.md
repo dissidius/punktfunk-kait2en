@@ -11,7 +11,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-02 | Multiple clients, either disconnect order, no physical wake while a client remains | User-validated undocked |
 | PF-03 | Per-device and resolution scale, restore local HiDPI | 1x phone virtual displays and 2x 3072×1920 physical layout validated |
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
-| PF-04b | Virtual microphone lifecycle and local audio default restoration | Open: virtual source remains selected after final stream despite restore of Bluetooth preference |
+| PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 10 restores available sources; unavailable Bluetooth preference reproduces fallback to virtual mic |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Open: H.264 works; Intel HEVC stalls/hangs, AV1 unavailable on this host |
 | PF-06 | Apple T2 Sidecar H.264/HEVC integration | Open: separate Zenith/T2 experiments established a direction; not a Punktfunk encoder yet |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
@@ -69,7 +69,21 @@ The docked test received no remote mic frames. On final quit the host
 restored a configured Bluetooth source, but GNOME still selected the
 Punktfunk microphone. Capture both the configured and effective defaults
 and available sources before and after streaming with a known local mic.
-Distinguish a stale or unavailable saved preference from default election.
+The next docked test restored the Mac DSP source and speaker after final
+quit; the virtual mic was suspended. This isolates the missing-device fallback.
+
+The opt-in `PUNKTFUNK_RESTORE_LOCAL_MIC=1` restore selects the saved
+source if present, then the last local effective source if present,
+then the highest-priority available non-Punktfunk source. It leaves
+an intervening user selection alone. This can replace a missing or
+unset configured preference with an explicit local source. If no local
+source is available the previous preference is retained. The shared mic
+endpoint stays registered for applications that bind it once.
+
+Verify the flag off baseline, then flag on with an available local mic,
+missing Bluetooth source, two clients and both departure orders. Confirm
+remote mic audio works and local capture resumes. Remove the flag to
+restore the original policy.
 
 Acceptance: the previous available local mic returns after final quit;
 if it disappears, a real available source wins instead of the remote mic.

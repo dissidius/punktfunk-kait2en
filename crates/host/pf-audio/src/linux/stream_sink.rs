@@ -135,8 +135,57 @@ impl Ledger {
 
 /// The `name` inside WirePlumber's `{"name":"…"}` value.
 fn json_name(value: &str) -> Option<&str> {
-    let rest = value.split_once(r#""name":""#)?.1;
+    let rest = value.split_once(r#""name""#)?.1.trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start().strip_prefix('"')?;
     rest.split_once('"').map(|(name, _)| name)
+}
+
+/// One available non-Punktfunk input node.
+struct LocalSource {
+    name: String,
+    priority: i32,
+}
+
+fn local_source(name: &str, class: &str, priority: Option<&str>) -> Option<LocalSource> {
+    if !matches!(class, "Audio/Source" | "Audio/Source/Virtual")
+        || name.is_empty()
+        || name.starts_with(MIC_NAME)
+        || name.ends_with(".monitor")
+        || name.chars().any(|c| c.is_control() || matches!(c, '"' | '\\'))
+    {
+        return None;
+    }
+    Some(LocalSource {
+        name: name.to_owned(),
+        priority: priority.and_then(|v| v.parse().ok()).unwrap_or(0),
+    })
+}
+
+fn source_restore(restore: Restore, previous: Option<&str>, sources: &[LocalSource]) -> Restore {
+    if let Restore::Value(v) = &restore {
+        if json_name(v).is_some_and(|name| sources.iter().any(|s| s.name == name)) {
+            return restore;
+        }
+    }
+    let chosen = previous
+        .and_then(|name| sources.iter().find(|s| s.name == name))
+        .or_else(|| {
+            sources.iter().max_by(|a, b| {
+                a.priority
+                    .cmp(&b.priority)
+                    .then_with(|| b.name.cmp(&a.name))
+            })
+        });
+    match chosen {
+        Some(s) => Restore::Value(format!(r#"{{"name":"{}"}}"#, s.name)),
+        None => restore,
+    }
+}
+
+fn owns_source(current: Option<&str>) -> bool {
+    current
+        .and_then(json_name)
+        .is_some_and(|n| n.starts_with(MIC_NAME))
 }
 
 impl DefaultClaim {
@@ -171,13 +220,12 @@ impl DefaultClaim {
         }
     }
 
-    /// Release `node`'s claim. The newest leaving hands the default to the next newest
-    /// session's node; the last release writes the pre-claim default back.
+    /// Release a claim; hand off to the newest survivor or restore the local default.
     pub(super) fn release(&self, node: &str) {
         let mut ledger = self.ledger.lock().unwrap();
         match ledger.on_release(node) {
             None => {}
-            Some(Release::Restore(r)) => self.apply(r),
+            Some(Release::Restore(r)) => self.apply(r, ledger.host.as_deref()),
             Some(Release::Repoint(top)) => {
                 match self.write(Some(&format!(r#"{{"name":"{top}"}}"#))) {
                     Ok(_) => tracing::info!(
@@ -192,8 +240,7 @@ impl DefaultClaim {
         }
     }
 
-    /// Host stopping: drop every claim and write the pre-claim default back. The process exits
-    /// without running the destructors that would.
+    /// Restore the local default on host exit before the process drops its claims.
     pub(super) fn release_all(&self) {
         let mut ledger = self.ledger.lock().unwrap();
         if ledger.claims.is_empty() {
@@ -201,12 +248,11 @@ impl DefaultClaim {
         }
         ledger.claims.clear();
         if let Some(restore) = ledger.restore.take() {
-            self.apply(restore);
+            self.apply(restore, ledger.host.as_deref());
         }
     }
 
-    /// Host start: a default still naming a node of ours is a crashed host's claim. Write the
-    /// saved pre-claim value back. PipeWire not up keeps the saved copy for a later start.
+    /// Heal a stale host-owned default at startup; keep the saved value if PipeWire is down.
     pub(super) fn heal(&self) {
         let ledger = self.ledger.lock().unwrap();
         if !ledger.claims.is_empty() {
@@ -214,13 +260,29 @@ impl DefaultClaim {
         }
         let Ok(current) = self.read() else { return };
         if current.as_deref().is_some_and(|v| v.contains(self.ours)) {
-            self.apply(self.read_saved().map_or(Restore::Delete, Restore::Value));
+            self.apply(
+                self.read_saved().map_or(Restore::Delete, Restore::Value),
+                ledger.host.as_deref(),
+            );
         } else {
             let _ = std::fs::remove_file(self.saved_path());
         }
     }
 
-    fn apply(&self, restore: Restore) {
+    fn apply(&self, restore: Restore, previous: Option<&str>) {
+        if self.ours == MIC_NAME
+            && std::env::var("PUNKTFUNK_RESTORE_LOCAL_MIC").is_ok_and(|v| v == "1")
+        {
+            match self.restore_local_source(restore, previous) {
+                Ok(restored) => {
+                    let _ = std::fs::remove_file(self.saved_path());
+                    tracing::info!(?restored, "audio: local microphone restore complete");
+                }
+                Err(e) => tracing::warn!(error = %format!("{e:#}"),
+                    "audio: local microphone restore failed"),
+            }
+            return;
+        }
         let value = match &restore {
             Restore::Value(v) => Some(v.as_str()),
             // Delete only our own claim. A key naming no node of ours is the operator's pick
@@ -247,6 +309,84 @@ impl DefaultClaim {
             Err(e) => tracing::warn!(error = %format!("{e:#}"), key = self.configured_key,
                 "audio default not restored — set it manually (wpctl set-default)"),
         }
+    }
+
+    /// Snapshot available inputs and restore only our own configured claim.
+    fn restore_local_source(
+        &self,
+        restore: Restore,
+        previous: Option<&str>,
+    ) -> Result<Option<Restore>> {
+        use std::{cell::RefCell, collections::HashMap, rc::Rc};
+        let session = super::pw_oneshot::OneShot::connect("restore mic", super::pw_oneshot::TIMEOUT)?;
+        let sources = Rc::new(RefCell::new(HashMap::<u32, LocalSource>::new()));
+        // Node info carries session priority even when the registry omits it.
+        let bindings = Rc::new(RefCell::new(Vec::new()));
+        let _listener = session
+            .registry
+            .add_listener_local()
+            .global({
+                let sources = sources.clone();
+                let bindings = bindings.clone();
+                let registry = session.registry.clone();
+                move |global| {
+                    if global.type_ != pipewire::types::ObjectType::Node {
+                        return;
+                    }
+                    let Some(p) = global.props else { return };
+                    let (Some(name), Some(class)) = (p.get("node.name"), p.get("media.class")) else {
+                        return;
+                    };
+                    let Some(source) = local_source(name, class, p.get("priority.session")) else {
+                        return;
+                    };
+                    let id = global.id;
+                    sources.borrow_mut().insert(id, source);
+                    let Ok(node) = registry.bind::<pipewire::node::Node, _>(global) else {
+                        return;
+                    };
+                    let listener = node
+                        .add_listener_local()
+                        .info({
+                            let sources = sources.clone();
+                            move |info| {
+                                let Some(props) = info.props() else { return };
+                                if let Some(p) = props.get("priority.session").and_then(|v| v.parse::<i32>().ok()) {
+                                    if let Some(source) = sources.borrow_mut().get_mut(&id) {
+                                        source.priority = p;
+                                    }
+                                }
+                            }
+                        })
+                        .register();
+                    bindings.borrow_mut().push((listener, node));
+                }
+            })
+            .global_remove({
+                let sources = sources.clone();
+                move |id| {
+                    sources.borrow_mut().remove(&id);
+                }
+            })
+            .register();
+        let (metadata, defaults) = session.default_metadata()?;
+        if !owns_source(defaults.get(self.configured_key).map(String::as_str)) {
+            return Ok(None);
+        }
+        let candidates: Vec<_> = sources.take().into_values().collect();
+        let chosen = source_restore(restore, previous, &candidates);
+        let value = match &chosen {
+            Restore::Value(v) => Some(v.as_str()),
+            Restore::Delete => None,
+        };
+        metadata.set_property(
+            0,
+            self.configured_key,
+            value.map(|_| "Spa:String:JSON"),
+            value,
+        );
+        session.round()?;
+        Ok(Some(chosen))
     }
 
     fn saved_path(&self) -> std::path::PathBuf {
@@ -327,6 +467,56 @@ mod tests {
     use super::*;
 
     const OURS: &str = SINK_NAME_PREFIX;
+
+    fn inputs() -> Vec<LocalSource> {
+        vec![
+            local_source("local-dsp", "Audio/Source", Some("2000")).unwrap(),
+            local_source("local-raw", "Audio/Source", Some("1000")).unwrap(),
+        ]
+    }
+
+    fn preference(name: &str) -> Restore {
+        Restore::Value(format!(r#"{{"name":"{name}"}}"#))
+    }
+
+    #[test]
+    fn source_restore_keeps_available_preference() {
+        let saved = Restore::Value(r#"{ "name": "local-raw" }"#.into());
+        assert_eq!(source_restore(Restore::Value(r#"{ "name": "local-raw" }"#.into()), Some("local-dsp"), &inputs()), saved);
+    }
+
+    #[test]
+    fn source_restore_chooses_previous_available_input() {
+        assert_eq!(source_restore(preference("missing-bluetooth"), Some("local-raw"), &inputs()), preference("local-raw"));
+    }
+
+    #[test]
+    fn source_restore_falls_back_to_highest_priority_input() {
+        assert_eq!(source_restore(preference("missing-bluetooth"), Some(MIC_NAME), &inputs()), preference("local-dsp"));
+        assert_eq!(source_restore(Restore::Delete, None, &inputs()), preference("local-dsp"));
+    }
+
+    #[test]
+    fn source_restore_keeps_preference_if_no_real_input_exists() {
+        assert_eq!(source_restore(preference("missing-bluetooth"), None, &[]), preference("missing-bluetooth"));
+        assert_eq!(source_restore(Restore::Delete, None, &[]), Restore::Delete);
+    }
+
+    #[test]
+    fn source_restore_filters_remote_sources_and_monitors() {
+        assert!(local_source(MIC_NAME, "Audio/Source", None).is_none());
+        assert!(local_source("punktfunk-mic-seat-1", "Audio/Source", None).is_none());
+        assert!(local_source("speaker.monitor", "Audio/Source", None).is_none());
+        assert!(local_source("speaker", "Audio/Sink", None).is_none());
+        assert!(local_source("dsp", "Audio/Source/Virtual", None).is_some());
+    }
+
+    #[test]
+    fn source_restore_leaves_operator_selection_alone() {
+        assert!(owns_source(Some(r#"{ "name": "punktfunk-mic" }"#)));
+        assert!(!owns_source(Some(r#"{"name":"local-dsp"}"#)));
+        assert!(!owns_source(None));
+    }
 
     #[test]
     fn claim_release_roundtrip() {
