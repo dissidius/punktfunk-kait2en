@@ -281,6 +281,41 @@ GPU routing, general capture, low-latency default, or FFR. Diagnose
 remaining buffer/ingest differences only if these tests fail.
 Build 13 remains actually installed until user confirms upgrade.
 
+## PF-05 Build 14 hardware breakthrough (2026-12-21 22:28 CET)
+
+Build 14 98c3fd4 installed successfully; Build 13 and original signed
+rollback artifacts verified. Host readiness was zero sessions and all
+three services active; native headless opt-in preserved. Build 14
+14-case isolated test matrix: 8 passed, 6 failed as negative controls.
+AMD native H.264, Main, Main10 and Intel H.264 pass (60 AUs each).
+Intel Main and Main10:
+- Baseline, long-vbv alone and gop60 alone each failed collecting frame 0,
+  same internal encoding error 24 as Build 13.
+- Aligned alone: Main 60 AUs / 687.27 ms; Main10 60 AUs / 799.94 ms.
+- Combined also passed both, but unnecessary for 1080p: alignment alone
+  preserves the original one-frame VBV and 65535 driver GOP budget.
+
+The 16-aligned HEVC sequence/SPS geometry is the decisive factor in this
+synthetic 1920x1080 test: 1920x1088 coded surface with crop back to the
+requested 1920x1080 instead of the earlier 1080-row coded sequence.
+This demonstrates native Intel HEVC encode output, not yet client
+bitstream decode quality, edge correctness, real-game cadence, or
+runtime reliability. Do not promote alignment globally or change
+auto GPU routing until live validation. AMD and H.264 untouched.
+
+Next: tools/kait2en/pf05-b14-intel-live.sh (85dbc5e). The script checks
+both codecs with aligned + automatic preset, then applies the tested
+preset (7 only if both pass with quality=Some(7), otherwise default)
+and temporary runtime-only Intel PCI pin with aligned mode. Existing
+GPU preference must be Auto/Intel, since manual AMD would override pin.
+Run Android HEVC sessions at 1920x1080, 1600x900 and 2560x1440 @60,
+20 Mbps requested; optionally Main10 if client offers it.
+Check visual correctness including bottom edge, responsiveness, audio
+and local headless restoration, and disconnect all clients. Final
+cleanup removes the owned runtime drop-in, restarts the original host
+and emits one .tar.gz. Keep Build 14 installed and retain Build 13
+rollback. Do not change FFR or permanent GPU/host settings.
+
 ## Next
 
 Finish PF-04 regression checks and validate PF-04b on hardware first. Then isolate PF-05 with capability and encoder
