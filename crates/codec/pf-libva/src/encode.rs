@@ -141,6 +141,8 @@ pub struct Encoder {
     entrypoint: c_int,
     /// The preset every picture asks for; `None` keeps the driver's default.
     quality_level: Option<u32>,
+    /// Opt-in, full-entrypoint Intel HEVC diagnostics. Never applied by default.
+    intel_hevc_diag: IntelHevcDiag,
     /// HDR10 static metadata, written as an SEI with every HEVC IDR.
     hdr: Option<HdrStatic>,
     /// HEVC picture order count of the next picture; an IDR's is 0.
@@ -209,7 +211,7 @@ impl Encoder {
 
     /// Open a session on `display`. An error destroys the config and context made
     /// here; the surfaces and coded buffers go with the display, which this owns.
-    pub fn new(display: Display, params: SessionParams, codec: CodecParams) -> Result<Self> {
+    pub fn new(display: Display, mut params: SessionParams, codec: CodecParams) -> Result<Self> {
         let coded_w = i32::from(params.width_in_mbs()) * 16;
         let coded_h = i32::from(params.height_in_mbs()) * 16;
         let (profile, rt_format) = match codec {
@@ -339,6 +341,24 @@ impl Encoder {
         if supported_rc & vah::VA_RC_CBR == 0 {
             bail!("this driver offers no CBR rate control for profile {profile}");
         }
+        // PF-05: trace comparison with FFmpeg (same iHD device and CBR entrypoint)
+        // identified three independent candidates. Keep the previous behavior
+        // unless a bounded, explicitly requested Intel-only diagnostic is active.
+        let intel_hevc_diag = if matches!(codec, CodecParams::Hevc { .. })
+            && entrypoint == vah::VA_ENTRYPOINT_ENC_SLICE
+            && vendor == Some(PCI_VENDOR_INTEL)
+        {
+            let requested = std::env::var("PUNKTFUNK_VAAPI_INTEL_HEVC_DIAG").ok();
+            let diag = IntelHevcDiag::parse(requested.as_deref())?;
+            if diag.long_vbv {
+                params.vbv_frames = (params.fps_num as f32 / params.fps_den.max(1) as f32).max(1.0);
+            }
+            tracing::info!(?requested, ?diag, vbv_frames = params.vbv_frames,
+                "VAAPI: Intel full HEVC geometry/rate-control diagnostic");
+            diag
+        } else {
+            IntelHevcDiag::default()
+        };
         // The driver dictates HEVC's block sizes and which tools it has; the SPS is
         // written from its word, as ffmpeg does, and a silent driver gets ffmpeg's
         // guess.
@@ -356,7 +376,7 @@ impl Encoder {
                 let direction = probe[5].value;
                 features.gpb = direction != vahevc::VA_ATTRIB_NOT_SUPPORTED
                     && direction & vahevc::VA_PREDICTION_DIRECTION_BI_NOT_EMPTY != 0;
-                features.exact_size = vendor == Some(PCI_VENDOR_INTEL);
+                features.exact_size = vendor == Some(PCI_VENDOR_INTEL) && !intel_hevc_diag.align16;
                 Codec::Hevc(HevcParams {
                     common: params,
                     ten_bit,
@@ -449,6 +469,7 @@ impl Encoder {
             codec,
             entrypoint,
             quality_level,
+            intel_hevc_diag,
             hdr: None,
             poc: 0,
             config,
@@ -1094,7 +1115,13 @@ impl Encoder {
                 &preset,
             )?;
         }
-        let seq = hevc.va_sequence();
+        let mut seq = hevc.va_sequence();
+        if self.intel_hevc_diag.gop60 {
+            // Driver-side GOP budget only; picture types and recovery policy
+            // remain controlled by the host. This is for the 60-frame selftest.
+            seq.intra_period = 60;
+            seq.intra_idr_period = 60;
+        }
         self.render(owned, vah::VA_ENC_SEQUENCE_PARAMETER_BUFFER_TYPE, &seq)?;
         let (rc, hrd, frame_rate) = self.params.rate_control();
         self.render_misc(owned, vah::VA_ENC_MISC_PARAMETER_TYPE_RATE_CONTROL, &rc)?;
@@ -1427,6 +1454,30 @@ fn preset(hevc: bool, entrypoint: c_int, vendor: Option<u32>, range: u32) -> Opt
         .then_some(range)
 }
 
+/// Independently alter the three strongest differences observed in PF-05 traces:
+/// sequence/SPS coded dimensions, VBV duration, and driver-side GOP budget.
+/// This deliberately does not select a production Intel HEVC policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct IntelHevcDiag {
+    align16: bool,
+    long_vbv: bool,
+    gop60: bool,
+}
+
+impl IntelHevcDiag {
+    fn parse(requested: Option<&str>) -> Result<Self> {
+        let (align16, long_vbv, gop60) = match requested {
+            None => (false, false, false),
+            Some("aligned") => (true, false, false),
+            Some("long-vbv") => (false, true, false),
+            Some("gop60") => (false, false, true),
+            Some("combined") => (true, true, true),
+            Some(value) => bail!("unknown Intel HEVC diagnostic: {value}"),
+        };
+        Ok(Self { align16, long_vbv, gop60 })
+    }
+}
+
 /// Diagnostic-only override on Intel's full HEVC entrypoint. "default"
 /// omits the quality-level misc buffer; an explicit level must fit the
 /// queried range. The caller gates this by codec, entrypoint and vendor.
@@ -1549,6 +1600,20 @@ mod direct_ingest_tests {
             kait2en_intel_hevc_preset(None, Some("default")).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn kait2en_intel_hevc_preset_trace_diagnostics_are_independent() {
+        assert_eq!(IntelHevcDiag::parse(None).unwrap(), IntelHevcDiag::default());
+        assert_eq!(IntelHevcDiag::parse(Some("aligned")).unwrap(),
+            IntelHevcDiag { align16: true, ..IntelHevcDiag::default() });
+        assert_eq!(IntelHevcDiag::parse(Some("long-vbv")).unwrap(),
+            IntelHevcDiag { long_vbv: true, ..IntelHevcDiag::default() });
+        assert_eq!(IntelHevcDiag::parse(Some("gop60")).unwrap(),
+            IntelHevcDiag { gop60: true, ..IntelHevcDiag::default() });
+        assert_eq!(IntelHevcDiag::parse(Some("combined")).unwrap(),
+            IntelHevcDiag { align16: true, long_vbv: true, gop60: true });
+        assert!(IntelHevcDiag::parse(Some("invalid")).is_err());
     }
 
     #[test]
