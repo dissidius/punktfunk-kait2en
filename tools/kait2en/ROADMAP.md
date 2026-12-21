@@ -102,6 +102,10 @@ The user's unrestricted Fedora update and KaiT2en reinstall/update were followed
 
 Before the platform refresh, the user confirmed the Mac DSP mic became the default again after disconnect, with the remote mic remaining suspended, and Mutter EIS stopped. No post-refresh streaming behavior has been verified yet.
 
+## PF-05 initial hardware evidence (2026-12-21)
+
+The user reported the post-refresh regression worked. Build 11 logs show three H.264 1600x900@60 native sessions, repeated local microphone restore and idle Mutter RemoteDesktop stop. The Intel iHD VAAPI probe exposes H.264/HEVC encode (including Main10 HEVC), while the AMD stock Mesa radeonsi VAAPI probe exposes no encode entrypoints. Restore RPM Fusion's codec-enabled VAAPI driver alongside Fedora Mesa, then retest both GPU render nodes and run bounded codec smoke tests before changing resolver policy. Encoder enumeration alone does not establish health. The Apple `apple-ave` V4L2 device exposes HEVC with NV12/NM12/P010 inputs, while `t2-sidecar` exposes H.264/HEVC with NV12 input and VBR-only control. Both enumerate as memory-to-memory multiplanar encoders; keep the Apple AVE and Sidecar paths distinct and do not assume operational encoding from enumeration.
+
 ## Next
 
 Finish PF-04 regression checks and validate PF-04b on hardware first. Then isolate PF-05 with capability and encoder
