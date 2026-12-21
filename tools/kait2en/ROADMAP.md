@@ -11,7 +11,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-02 | Multiple clients, either disconnect order, no physical wake while a client remains | User-validated undocked |
 | PF-03 | Per-device and resolution scale, restore local HiDPI | 1x phone virtual displays and 2x 3072×1920 physical layout validated |
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
-| PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 10 restores available sources; unavailable Bluetooth preference reproduces fallback to virtual mic |
+| PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11 CI passed; available-source fallback awaiting on-device validation |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Open: H.264 works; Intel HEVC stalls/hangs, AV1 unavailable on this host |
 | PF-06 | Apple T2 Sidecar H.264/HEVC integration | Open: separate Zenith/T2 experiments established a direction; not a Punktfunk encoder yet |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
@@ -80,7 +80,12 @@ unset configured preference with an explicit local source. If no local
 source is available the previous preference is retained. The shared mic
 endpoint stays registered for applications that bind it once.
 
-Verify the flag off baseline, then flag on with an available local mic,
+Build 11 (`852a56338cc17832117a8ed2a9a075ae75bfcb6e`), CI run 50790800205:
+794 display, 24 injector and 14 audio tests passed (14 display tests
+ignored). Six Fedora 45 RPMs uploaded. Upgrade via
+`tools/kait2en/upgrade-build11.sh`; keep the build 10 artifact for rollback.
+
+The flag-off baseline was observed on build 10. Verify flag on with an available local mic,
 missing Bluetooth source, two clients and both departure orders. Confirm
 remote mic audio works and local capture resumes. Remove the flag to
 restore the original policy.
@@ -93,7 +98,7 @@ has been tested against games that bind a capture device only once.
 
 ## Next
 
-Finish PF-04 and investigate PF-04b first. Then isolate PF-05 with capability and encoder
+Finish PF-04 regression checks and validate PF-04b on hardware first. Then isolate PF-05 with capability and encoder
 health diagnostics before changing automatic GPU choice. Keep H.264
 working; do not route into a known failing HEVC encoder by default.
 PF-06 needs a separate probe and integration plan for the Sidecar
