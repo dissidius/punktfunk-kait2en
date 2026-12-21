@@ -12,7 +12,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-03 | Per-device and resolution scale, restore local HiDPI | 1x phone virtual displays and 2x 3072×1920 physical layout validated |
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
-| PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | In progress: both GPUs pass FFmpeg H.264/HEVC; native HEVC streaming diagnosis pending |
+| PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 14: Intel Main/Main10 synthetic alignment pass and live Intel Main at 900p/1080p/1440p verified; Build 15 default-path regression pending, then GPU routing |
 | PF-06 | Apple T2 Sidecar H.264/HEVC integration | Open: separate Zenith/T2 experiments established a direction; not a Punktfunk encoder yet |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
@@ -316,11 +316,68 @@ cleanup removes the owned runtime drop-in, restarts the original host
 and emits one .tar.gz. Keep Build 14 installed and retain Build 13
 rollback. Do not change FFR or permanent GPU/host settings.
 
+## PF-05 Build 14 live validation (2026-12-21)
+
+User provided the archived host journal and Android screenshots for the
+three requested resolutions. Build 14 remains installed. Automatic
+preset synthetic selftests (aligned, quality Some(7)) passed 60 AUs
+on Intel renderD128: Main 343.93 ms (~174.5 fps equivalent), Main10
+383.80 ms (~156.3 fps equivalent). These are isolated throughput figures,
+not livestream frame rates.
+
+Actual host journal confirms four Intel full-entrypoint Main (8-bit)
+native sessions, 1920x1080, 1600x900, 2560x1440 and repeated 1920x1080,
+each negotiated 60 fps and used vendor 0x8086, renderD128, aligned
+diagnostic, preset 7 and 1-frame VBV. All four link summaries show
+zero loss windows/unrecovered packets/gaps and no socket drops over
+27, 16, 13 and 17 seconds respectively. Mutter virtual displays were
+torn down and local RawMic restored after all four. No ERROR entries;
+seven early libei pointer-capability warnings were observed, so retain
+PF-04 input reconnect regression checks. The management connection
+refused briefly on restart; final readiness and original environment
+were restored (RESTORED=yes EXIT=0). No permanent settings changed.
+
+Android overlay (HEVC 8-bit Qualcomm low-latency hardware decoder):
+
+| Resolution | Received fps | Host ms | Decode ms | Display ms | RTT ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1920x1080@60 | 24 | 6.1 | 6.9 | 2.8 | 10.8 |
+| 1600x900@60 | 26 | 5.6 | 5.9 | 2.1 | 10.3 |
+| 2560x1440@60 | 27 | 11.5 | 6.1 | 2.7 | 9.4 |
+
+User saw no visual corruption; screenshot edges appear clean. Mostly
+static desktop snapshots are not proof of sustained 60 fps, shipping
+quality under gameplay, live Main10 or end-to-end latency.
+
+## PF-05 Build 15 default alignment correction
+
+Source 362e8d1796ec41a3fda38a1a7333dd20f610d891, CI run 50905771926 (in progress at
+recording). Scope: Intel full HEVC EncSlice and guessed HEVC capabilities
+(feature or block attribute unsupported), the tested iHD path. Use
+existing aligned sequence and SPS crop automatically; Intel low-power,
+Intel full drivers with reported capabilities, H.264, AMD, VBV, GOP
+and automatic preset policy remain unchanged. Preserve the explicit
+diagnostic flags for troubleshooting; unit-test the geometry decision.
+Do not change automatic GPU routing yet.
+
+Installer 633704eb15a46c585333f01dade10da8b0d91f9c verifies pinned source, CI run,
+RPM artifact SHA256 and Build 14 rollback (artifact 17480233638, digest
+40f754af3d1f078028ec6afa5199d93d8534eed7253208c4323039515b15cbc4).
+Validator bb72ad3bed3e1a93ae452f2bef61f17452a6642f runs all six default native
+encoder cases, checks 60 AUs and actual geometry policy, then starts
+live Intel tests only if all pass. Runtime service pins Intel only;
+both preset and geometry diagnostic environment variables are unset.
+Capture continuous gameplay/motion, check screen edges, input/audio and
+recovery. All results and host journal are emitted as one .tar.gz;
+restore original service variables. Build 15 is not installed until
+user confirms. Keep Build 14 rollback.
+
 ## Next
 
-Finish PF-04 regression checks and validate PF-04b on hardware first. Then isolate PF-05 with capability and encoder
-health diagnostics before changing automatic GPU choice. Keep H.264
-working; do not route into a known failing HEVC encoder by default.
+Verify Build 15 default-path regression on hardware, including live
+HEVC, before implementing capability/health-aware automatic GPU choice.
+Retain PF-04 and PF-04b docked/multi-client/missing-source regression
+checks; do not route into a known failing HEVC encoder by default.
 PF-06 needs a separate probe and integration plan for the Sidecar
 device, including its supported formats and failure recovery. Tune
 PyroWave only against a stable hardware-encoding baseline. Preserve
