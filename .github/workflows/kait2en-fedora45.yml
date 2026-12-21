@@ -97,7 +97,8 @@ jobs:
             cargo test --locked -p pf-inject --lib service::tests
             cargo test --locked -p pf-audio --lib linux::stream_sink::tests
             cargo test --locked -p pf-gpu --lib kait2en_render_node
-            cargo test --locked -p pf-encode --lib kait2en_selftest'
+            cargo test --locked -p pf-encode --lib kait2en_selftest
+            cargo test --locked -p pf-libva --lib kait2en_intel_hevc_preset'
       - name: Build experimental RPM set
         run: |
           docker run --rm -e GITHUB_RUN_NUMBER \

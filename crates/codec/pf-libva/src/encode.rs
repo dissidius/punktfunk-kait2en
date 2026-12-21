@@ -306,18 +306,36 @@ impl Encoder {
         let supported_rc = probe[1].value;
         let supported_packed = probe[2].value;
         let vendor = crate::node_vendor_id(std::path::Path::new(&display.path));
-        let quality_level = preset(
+        let auto_quality = preset(
             matches!(codec, CodecParams::Hevc { .. }),
             entrypoint,
             vendor,
             probe[6].value,
         );
-        if let Some(level) = quality_level {
+        // PF-05: test whether forcing the fastest Intel full HEVC preset
+        // explains a native CBR failure. Never alter other codecs/vendors,
+        // and preserve the upstream preset unless the diagnostic is explicit.
+        let quality_level = if matches!(codec, CodecParams::Hevc { .. })
+            && entrypoint == vah::VA_ENTRYPOINT_ENC_SLICE
+            && vendor == Some(PCI_VENDOR_INTEL)
+        {
+            let requested = std::env::var("PUNKTFUNK_VAAPI_INTEL_HEVC_PRESET").ok();
+            let quality = kait2en_intel_hevc_preset(auto_quality, requested.as_deref())?;
             tracing::info!(
-                level,
-                "VAAPI: Intel's full HEVC entrypoint runs its fastest preset"
+                ?requested,
+                ?quality,
+                range = probe[6].value,
+                rc = supported_rc,
+                packed = supported_packed,
+                features = probe[3].value,
+                blocks = probe[4].value,
+                direction = probe[5].value,
+                "VAAPI: Intel full HEVC preset and driver attributes"
             );
-        }
+            quality
+        } else {
+            auto_quality
+        };
         if supported_rc & vah::VA_RC_CBR == 0 {
             bail!("this driver offers no CBR rate control for profile {profile}");
         }
@@ -1409,6 +1427,29 @@ fn preset(hevc: bool, entrypoint: c_int, vendor: Option<u32>, range: u32) -> Opt
         .then_some(range)
 }
 
+/// Diagnostic-only override on Intel's full HEVC entrypoint. "default"
+/// omits the quality-level misc buffer; an explicit level must fit the
+/// queried range. The caller gates this by codec, entrypoint and vendor.
+fn kait2en_intel_hevc_preset(
+    automatic: Option<u32>,
+    requested: Option<&str>,
+) -> Result<Option<u32>> {
+    let Some(requested) = requested else {
+        return Ok(automatic);
+    };
+    if requested == "default" {
+        return Ok(None);
+    }
+    let level: u32 = requested
+        .parse()
+        .context("PUNKTFUNK_VAAPI_INTEL_HEVC_PRESET must be default or a supported integer")?;
+    anyhow::ensure!(
+        automatic.is_some_and(|max| level >= 1 && level <= max),
+        "Intel full HEVC preset {level} is outside the queried quality range {automatic:?}"
+    );
+    Ok(Some(level))
+}
+
 pub fn open(params: SessionParams, codec: CodecParams) -> Result<Encoder> {
     let va = crate::Libva::load().context("libva")?;
     let display = Display::open(va).context("no VAAPI display")?;
@@ -1483,6 +1524,32 @@ fn direct_ingest(
 #[cfg(test)]
 mod direct_ingest_tests {
     use super::*;
+
+    #[test]
+    fn kait2en_intel_hevc_preset_respects_driver_range() {
+        let range = Some(7);
+        assert_eq!(kait2en_intel_hevc_preset(range, None).unwrap(), range);
+        assert_eq!(
+            kait2en_intel_hevc_preset(range, Some("default")).unwrap(),
+            None
+        );
+        assert_eq!(
+            kait2en_intel_hevc_preset(range, Some("1")).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            kait2en_intel_hevc_preset(range, Some("7")).unwrap(),
+            range
+        );
+        for invalid in ["0", "8", "-1", "", "fast"] {
+            assert!(kait2en_intel_hevc_preset(range, Some(invalid)).is_err());
+        }
+        assert!(kait2en_intel_hevc_preset(None, Some("1")).is_err());
+        assert_eq!(
+            kait2en_intel_hevc_preset(None, Some("default")).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn only_intels_full_hevc_entrypoint_runs_the_fastest_preset() {

@@ -130,6 +130,35 @@ settings. This is a diagnostic, not a runtime failover policy. Preserve
 H.264, all capture policy and the existing automatic GPU choice until
 native results and streaming regression are available.
 
+## PF-05 Build 12 native result (2026-12-21)
+
+Build 12 (7a4ee97f27cea94e7e3e5c18c579aa43a9980d36, CI run
+50840737247) installed successfully; all five installed RPMs match,
+the service is ready, and the Build 11 and original signed rollback
+RPMs were verified. Native packed-RGB selftest at 1920x1080@60,
+10 Mbit/s, 60 AUs: AMD H.264 685.49 ms, HEVC 530.95 ms,
+HEVC Main10 557.42 ms; Intel H.264 489.50 ms (EncSliceLP).
+Intel HEVC Main and Main10 both opened EncSlice at preset 7 and
+failed collecting frame zero with vaMapBuffer(coded) internal
+encoding error (24), after about 6.5–7 s, not a timeout. Node
+canonicalization and driver/vendor selection are verified.
+FFmpeg's previous NV12 tests passed on both devices; these do
+not prove native HEVC works. AMD 10-bit output needs client
+decode and live-stream regression, as do both AMD 8-bit codecs.
+No claim of an Intel hardware or driver defect in isolation.
+
+Next diagnostic: explicitly opt in to the Intel full HEVC preset
+override (PUNKTFUNK_VAAPI_INTEL_HEVC_PRESET=default or a level
+within the driver-reported range, e.g. 1). Unset preserves preset
+7. Both codecs, AMD and Intel H.264 are otherwise unchanged.
+Run only isolated selftests initially; compare the default and
+explicit level 1 against Build 12. If they also fail, investigate
+input conversion and native HEVC parameter buffers versus FFmpeg,
+rather than repeatedly trying live Intel HEVC sessions. Keep
+automatic routing unchanged until AMD live-stream validity is
+established, then design codec-aware policy at the selection
+boundary with matching capture and advertised capabilities.
+
 ## Next
 
 Finish PF-04 regression checks and validate PF-04b on hardware first. Then isolate PF-05 with capability and encoder
