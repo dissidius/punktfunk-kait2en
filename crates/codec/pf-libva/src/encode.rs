@@ -342,8 +342,9 @@ impl Encoder {
             bail!("this driver offers no CBR rate control for profile {profile}");
         }
         // PF-05: trace comparison with FFmpeg (same iHD device and CBR entrypoint)
-        // identified three independent candidates. Keep the previous behavior
-        // unless a bounded, explicitly requested Intel-only diagnostic is active.
+        // identified three independent candidates. Aligned geometry is now the
+        // default for the affected guessed-capability path below; the optional
+        // rate-control and explicit alignment diagnostics remain Intel-only.
         let intel_hevc_diag = if matches!(codec, CodecParams::Hevc { .. })
             && entrypoint == vah::VA_ENTRYPOINT_ENC_SLICE
             && vendor == Some(PCI_VENDOR_INTEL)
@@ -365,18 +366,30 @@ impl Encoder {
         let codec = match codec {
             CodecParams::H264 => Codec::H264,
             CodecParams::Hevc { ten_bit, colour } => {
-                let (features, blocks) = (probe[3].value, probe[4].value);
-                let mut features = if features == vahevc::VA_ATTRIB_NOT_SUPPORTED
-                    || blocks == vahevc::VA_ATTRIB_NOT_SUPPORTED
-                {
+                let (raw_features, blocks) = (probe[3].value, probe[4].value);
+                let guessed = raw_features == vahevc::VA_ATTRIB_NOT_SUPPORTED
+                    || blocks == vahevc::VA_ATTRIB_NOT_SUPPORTED;
+                let mut features = if guessed {
                     HevcFeatures::guessed()
                 } else {
-                    HevcFeatures::from_attributes(features, blocks)
+                    HevcFeatures::from_attributes(raw_features, blocks)
                 };
                 let direction = probe[5].value;
                 features.gpb = direction != vahevc::VA_ATTRIB_NOT_SUPPORTED
                     && direction & vahevc::VA_PREDICTION_DIRECTION_BI_NOT_EMPTY != 0;
-                features.exact_size = vendor == Some(PCI_VENDOR_INTEL) && !intel_hevc_diag.align16;
+                features.exact_size = kait2en_intel_hevc_exact_size(
+                    vendor,
+                    entrypoint,
+                    guessed,
+                    intel_hevc_diag.align16,
+                );
+                if vendor == Some(PCI_VENDOR_INTEL) && entrypoint == vah::VA_ENTRYPOINT_ENC_SLICE {
+                    tracing::info!(
+                        exact_size = features.exact_size,
+                        guessed_capabilities = guessed,
+                        "VAAPI: Intel full HEVC coded geometry policy"
+                    );
+                }
                 Codec::Hevc(HevcParams {
                     common: params,
                     ten_bit,
@@ -1454,9 +1467,26 @@ fn preset(hevc: bool, entrypoint: c_int, vendor: Option<u32>, range: u32) -> Opt
         .then_some(range)
 }
 
+/// Preserve the previous geometry on Intel low-power HEVC and drivers that
+/// report HEVC capabilities. On the full entrypoint with guessed capabilities
+/// (observed on Coffee Lake iHD), use the existing aligned SPS/sequence path so
+/// the coded size matches the allocated surface; the SPS crops to visible size.
+/// AMD/unknown vendors already use aligned geometry. H.264 never calls this.
+fn kait2en_intel_hevc_exact_size(
+    vendor: Option<u32>,
+    entrypoint: c_int,
+    guessed_capabilities: bool,
+    force_aligned: bool,
+) -> bool {
+    vendor == Some(PCI_VENDOR_INTEL)
+        && !(entrypoint == vah::VA_ENTRYPOINT_ENC_SLICE
+            && (guessed_capabilities || force_aligned))
+}
+
 /// Independently alter the three strongest differences observed in PF-05 traces:
 /// sequence/SPS coded dimensions, VBV duration, and driver-side GOP budget.
-/// This deliberately does not select a production Intel HEVC policy.
+/// Alignment is automatic on the affected full-entrypoint guessed-capability
+/// path; the explicit alignment flag can also exercise other full Intel drivers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct IntelHevcDiag {
     align16: bool,
@@ -1614,6 +1644,22 @@ mod direct_ingest_tests {
         assert_eq!(IntelHevcDiag::parse(Some("combined")).unwrap(),
             IntelHevcDiag { align16: true, long_vbv: true, gop60: true });
         assert!(IntelHevcDiag::parse(Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn kait2en_intel_hevc_preset_geometry_is_scoped_to_affected_path() {
+        let intel = Some(PCI_VENDOR_INTEL);
+        let full = vah::VA_ENTRYPOINT_ENC_SLICE;
+        let lp = vah::VA_ENTRYPOINT_ENC_SLICE_LP;
+        // Main and Main10 share the same geometry policy.
+        assert!(!kait2en_intel_hevc_exact_size(intel, full, true, false));
+        assert!(kait2en_intel_hevc_exact_size(intel, full, false, false));
+        assert!(!kait2en_intel_hevc_exact_size(intel, full, false, true));
+        for guessed in [false, true] {
+            assert!(kait2en_intel_hevc_exact_size(intel, lp, guessed, false));
+            assert!(!kait2en_intel_hevc_exact_size(Some(0x1002), full, guessed, false));
+            assert!(!kait2en_intel_hevc_exact_size(None, full, guessed, false));
+        }
     }
 
     #[test]
