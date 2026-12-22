@@ -428,6 +428,14 @@ writes, no default-enable. Unit-test all 64 profile-health combinations.
 This covers native H.26x health, not HDR capture, AV1/PyroWave,
 decoder quality, realtime load or hotplug recovery.
 
+Build 17 source 4ab2fb5547cbd2a6aa218edb623e7245a90b4c73, CI run 51051824632.
+Installer 5255cb9183086aeebcef659369dfa4bfd9c130e7 upgrades directly from Build 15,
+verifying the authenticated artifact, and retains Build 15 rollback.
+Validator 89446f75302780e6ec82a00da58ff1945a989fa1 temporarily enables the native Intel-first
+policy, verifies the journal decision and one live Auto HEVC session,
+restores the original environment and archives all logs in one tar.gz.
+Build 15 remains installed until user confirms successful Build 17 upgrade.
+
 ## Next
 
 Build 16 (48a904b) was superseded before hardware installation because
