@@ -12,8 +12,8 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-03 | Per-device and resolution scale, restore local HiDPI | 1x phone virtual displays and 2x 3072×1920 physical layout validated |
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
-| PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 15: six native default cases pass; Intel live Main and SDR Main10 validated, true HDR not negotiated; health-aware GPU selection in progress |
-| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Open: separate Zenith/T2 experiments established a direction; not a Punktfunk encoder yet |
+| PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 17: Intel-first happy path hardware-validated; AMD native H.26x verified, physical failover untested; persistent activation pending; true HDR/4:4:4 not negotiated |
+| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1: explicit-device standalone V4L2 encode/decode probe ready; hardware test pending; not a Punktfunk encoder yet |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
 
@@ -436,7 +436,7 @@ policy, verifies the journal decision and one live Auto HEVC session,
 restores the original environment and archives all logs in one tar.gz.
 Build 15 remains installed until user confirms successful Build 17 upgrade.
 
-## Next
+## Previous Build 17 validation plan (superseded by hardware acceptance below)
 
 Build 16 (48a904b) was superseded before hardware installation because
 the user explicitly requested Intel first, AMD only on Intel failure.
