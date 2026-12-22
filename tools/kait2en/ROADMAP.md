@@ -451,3 +451,68 @@ PF-06 needs a separate probe and integration plan for the Sidecar
 device, including its supported formats and failure recovery. Tune
 PyroWave only against a stable hardware-encoding baseline. Preserve
 separate host, encoder, launcher and RPM checkpoints.
+
+## PF-05 Build 17 hardware acceptance — 2026-12-22
+
+Installed Build 17 4ab2fb5, kernel 7.3.9-300.fc45, all five RPMs and
+services ready. CI 51051824632 successful, artifact 17545442003,
+SHA256 c12bdb385e91bd0dded00ce3acb581c93e6cbb98334d94285f7fc9780a9dca95.
+Archive PF05-B17-INTEL-FIRST-20261222-132458-NGoeRU.tar.gz:
+Intel H.264 60 AUs / 477.04 ms, Main / 319.67 ms, Main10 / 351.51 ms.
+intel_health=[true,true,true], amd_health=None,
+selected=/dev/dri/renderD128, reason=intel-preferred-healthy.
+Six live Auto Intel HEVC sessions: 2 Main, 2 Main10 SDR requests,
+2 HDR-request Main10 SDR fallback. All six had zero loss windows,
+unrecovered packets and gaps, clean virtual display teardown and
+local mic restoration. Original environment restored; RESTORED=yes,
+EXIT=0. This verifies the healthy Intel startup path, not a physically
+induced Intel failure. AMD hardware availability was already verified
+and fallback logic is covered in unit tests.
+
+Additional exported logs (deduplicated with B17 archive): 28 native
+HEVC sessions, Intel 18 (4 Main, 6 Main10 SDR, 8 HDR requests falling
+back to Main10 SDR); AMD 10 (3 Main, 3 Main10 SDR, 4 HDR requests
+falling back to Main10 SDR). All native hardware encoder opens
+confirmed by vendor/render node; clean display teardown/mic restoration.
+Some pre-B17 Intel sessions have network loss; no encoder failure
+evidence. Bitrate/throughput on this mixed desktop workload is not
+a controlled compression quality benchmark.
+
+Host 4:4:4 was enabled for 25 of these sessions, but client_supports_444=false,
+ingest_chain_supports_444=true and negotiated Yuv420. This is client
+advertisement, not a conclusion about either phone's hardware.
+All capture remained BGRx, BT.709 SDR; Main10 widened SDR input.
+HDR requests had capture_supports_hdr=false, display_hdr=false,
+session_hdr=false. True HDR and negotiated 4:4:4 remain open.
+No claims of sustained gaming 60fps based on static screenshots.
+
+Decision: permanently opt into Intel-first on this machine using
+pf05-enable-intel-first.sh; it installs only an owned user-service
+drop-in, leaves GPU/Encoder Auto (manual routing remains supported),
+verifies startup decision, archives logs and has --disable. Keep
+Build 15 rollback. Does not change the upstream default or force Intel
+when unhealthy. The user must run the helper; persistent activation
+not yet confirmed. No new RPM required. Continue PF-04/04b regression
+and maintain all existing roadmap items.
+
+## PF-06 Stage 1: Apple T2 Sidecar — next hardware investigation
+
+Use prior Zenith branch feature/t2-sidecar findings rather than rerun
+generic FFmpeg autodiscovery. Distinguish Apple T2 Sidecar (exact
+t2-sidecar driver/card identity, dynamic video node) from separate
+apple-ave-enc. Earlier work demonstrated H.264 with NV12 input and
+documented re-enumeration/detachment, VBR and pacing concerns. Do not
+assume prior HEVC FFmpeg output came from Sidecar.
+New standalone pf06-sidecar-probe.sh and pf06-v4l2-sidecar.c:
+explicit identity-checked V4L2 multiplanar M2M, MMAP queues, NV12
+moving bars, 60 frames per case, H.264 then HEVC at 720p and 1080p,
+bounded deadlines, independently decode and count 60 pictures with
+expected dimensions/format, capture queue/drain behavior and kernel
+messages, stop on first failed case or changed device, no resets or
+host configuration changes. One .tar.gz includes synthetic streams
+and diagnostic logs. Compile with strict warnings and negative test
+against /dev/null; both shell scripts syntax-checked. Actual T2
+hardware result pending. No production encoder integration yet.
+Intel-first policy remains in effect; AMD only on startup Intel
+health failure. Do not introduce Sidecar into automatic routing until
+its stability and capture/encode interoperability are demonstrated.
