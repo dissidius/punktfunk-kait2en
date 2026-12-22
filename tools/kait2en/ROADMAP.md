@@ -409,29 +409,34 @@ BT.709 [1,1,1] SDR, widening BGRx capture. The 12:41 HDR request fell
 back to 8-bit with host_wants_10bit=false. True HDR capture and
 metadata remain a separate follow-up, not a failure of Main10 encoding.
 
-## PF-05 Phase 2: conservative hardware health selection (Build 16)
+## PF-05 Phase 2: Intel-first hardware health selection (Build 17)
 
 Opt-in startup policy PUNKTFUNK_KAIT2EN_GPU_HEALTH=1 for the AMD/Intel
 two-render-GPU Auto path only. Read-only command
 `punktfunk-host gpu-health` reports both candidates. Bounded isolated
 native 60-AU probes for H.264, HEVC Main and Main10, no preset or
-geometry diagnostic overrides. Prefer the ordinary display/boot GPU
-when all three pass; fallback only if it does not pass all three and
-the alternate does; if neither passes all three retain the original
-route and report the failure. No timing-based ranking. Manual GPU or
+geometry diagnostic overrides. User decision 2026-12-22: prioritize
+Intel whenever it passes H.264, HEVC Main and Main10; probe AMD at
+startup only if Intel fails any profile. AMD is eligible only if all
+three pass. If neither passes all three retain the ordinary platform
+route with an explicit unconfirmed-health warning. The read-only CLI
+tests both GPUs for diagnostic use. No timing-based ranking. Manual GPU or
 render-node pin and non-Auto encoder, NVIDIA or other inventories are
 not overridden. Startup selection is process-local; workers inherit
-a derived pin only for actual fallback. No live rerouting, no config
+a derived pin for the healthy Intel-first choice. No live rerouting, no config
 writes, no default-enable. Unit-test all 64 profile-health combinations.
 This covers native H.26x health, not HDR capture, AV1/PyroWave,
 decoder quality, realtime load or hotplug recovery.
 
 ## Next
 
-Validate the opt-in policy in Build 16, confirm actual live Auto GPU
-and AMD Main/Main10 streaming under the same workload. Compare real
-cadence, encoder time, bitrate and capture-copy cost before designing
-a more aggressive GPU offload preference. Retain PF-04 and PF-04b
+Build 16 (48a904b) was superseded before hardware installation because
+the user explicitly requested Intel first, AMD only on Intel failure.
+Validate the Build 17 opt-in policy with one live Auto HEVC session
+and confirm no AMD probe on a healthy Intel startup. Keep AMD fallback
+verified by pure logic tests, Build 15 hardware selftests and optional
+read-only GPU health reporting; no forced AMD unless investigating it.
+Apple T2 Sidecar is the next separate hardware encoding workstream. Retain PF-04 and PF-04b
 docked/multi-client/missing-source regression checks; no default
 routing change yet. Track native HDR capture separately.
 PF-06 needs a separate probe and integration plan for the Sidecar

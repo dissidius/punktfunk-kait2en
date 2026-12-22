@@ -1,7 +1,7 @@
 //! Opt-in KaiT2en startup health check for the two-GPU AMD/Intel VAAPI path.
 //! Never run driver submission in the serving process: a hung libva call cannot
 //! be cancelled safely. Reuse the isolated 60-AU CLI and a bounded child.
-//! This is a conservative host-wide fallback, not a per-session performance rank.
+//! This is an Intel-first host-wide health policy, not a per-session performance rank.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,34 +9,30 @@ use std::process::Command;
 const PROFILES: [&str; 3] = ["h264", "hevc", "hevc10"];
 
 struct Verdict {
-    baseline: PathBuf,
-    alternate: PathBuf,
-    baseline_ok: [bool; 3],
-    alternate_ok: [bool; 3],
+    platform_default: PathBuf,
+    intel: PathBuf,
+    amd: PathBuf,
+    intel_ok: [bool; 3],
+    amd_ok: Option<[bool; 3]>,
 }
 
 impl Verdict {
-    fn fallback(&self) -> bool {
-        pf_gpu::kait2en_render_node_health_fallback(self.baseline_ok, self.alternate_ok)
+    fn choice(&self) -> Option<u32> {
+        pf_gpu::kait2en_render_node_health_choice(self.intel_ok, self.amd_ok.unwrap_or([false; 3]))
     }
 
     fn selected(&self) -> &Path {
-        if self.fallback() {
-            &self.alternate
-        } else {
-            &self.baseline
+        match self.choice() {
+            Some(pf_gpu::VENDOR_INTEL) => &self.intel,
+            Some(pf_gpu::VENDOR_AMD) => &self.amd,
+            _ => &self.platform_default,
         }
-    }
-
-    fn complete(&self) -> bool {
-        self.baseline_ok.iter().all(|&ok| ok) || self.alternate_ok.iter().all(|&ok| ok)
     }
 }
 
-/// The old selection is the tie-breaker: boot/display affinity avoids speculative
-/// cross-GPU copies and preserves an idle GPU until measurements say otherwise.
 /// Manual mode (including an absent manual GPU) and explicit pins never probe.
-fn candidates() -> anyhow::Result<(PathBuf, PathBuf)> {
+/// Restrict the experimental health priority to an AMD + Intel inventory.
+fn candidates() -> anyhow::Result<(PathBuf, PathBuf, PathBuf)> {
     anyhow::ensure!(
         pf_gpu::prefs().get().mode == pf_gpu::GpuMode::Auto,
         "GPU preference is not Auto"
@@ -48,23 +44,21 @@ fn candidates() -> anyhow::Result<(PathBuf, PathBuf)> {
     );
     anyhow::ensure!(!pf_gpu::nvidia_present(), "NVIDIA path is out of scope");
     let gpus = pf_gpu::enumerate();
+    anyhow::ensure!(gpus.len() == 2, "requires one Intel and one AMD render GPU");
+    let node_for = |vendor| {
+        gpus.iter()
+            .find(|g| g.vendor_id == vendor)
+            .and_then(|g| g.handle.render_node.clone())
+            .ok_or_else(|| anyhow::anyhow!("required GPU render node unavailable: {vendor:#x}"))
+    };
+    let intel = node_for(pf_gpu::VENDOR_INTEL)?;
+    let amd = node_for(pf_gpu::VENDOR_AMD)?;
+    let platform_default = pf_gpu::linux_render_node();
     anyhow::ensure!(
-        gpus.len() == 2
-            && gpus.iter().any(|g| g.vendor_id == pf_gpu::VENDOR_INTEL)
-            && gpus.iter().any(|g| g.vendor_id == pf_gpu::VENDOR_AMD),
-        "requires one Intel and one AMD render GPU"
-    );
-    let baseline = pf_gpu::linux_render_node();
-    anyhow::ensure!(
-        gpus.iter().any(|g| g.handle.render_node.as_deref() == Some(baseline.as_path())),
+        platform_default == intel || platform_default == amd,
         "default render node is not in the current inventory"
     );
-    let alternate = gpus
-        .into_iter()
-        .filter_map(|g| g.handle.render_node)
-        .find(|node| node != &baseline)
-        .ok_or_else(|| anyhow::anyhow!("alternate render node unavailable"))?;
-    Ok((baseline, alternate))
+    Ok((platform_default, intel, amd))
 }
 
 fn probe(exe: &Path, node: &Path, profile: &str) -> bool {
@@ -103,31 +97,33 @@ fn probe(exe: &Path, node: &Path, profile: &str) -> bool {
     }
 }
 
-fn evaluate() -> anyhow::Result<Verdict> {
-    let (baseline, alternate) = candidates()?;
+fn evaluate(report_all: bool) -> anyhow::Result<Verdict> {
+    let (platform_default, intel, amd) = candidates()?;
     let exe = std::env::current_exe()?;
-    let baseline_ok = PROFILES.map(|profile| probe(&exe, &baseline, profile));
-    let alternate_ok = PROFILES.map(|profile| probe(&exe, &alternate, profile));
-    let verdict = Verdict { baseline, alternate, baseline_ok, alternate_ok };
-    let reason = if verdict.fallback() {
-        "alternate-fully-healthy"
-    } else if verdict.complete() {
-        "default-fully-healthy"
-    } else {
-        "neither-fully-healthy-preserve-default"
+    let intel_ok = PROFILES.map(|profile| probe(&exe, &intel, profile));
+    // Startup avoids waking AMD if Intel is healthy. The explicit read-only
+    // diagnostic may exercise both; that does not change routing.
+    let amd_ok = (report_all || !intel_ok.iter().all(|&ok| ok))
+        .then(|| PROFILES.map(|profile| probe(&exe, &amd, profile)));
+    let verdict = Verdict { platform_default, intel, amd, intel_ok, amd_ok };
+    let reason = match verdict.choice() {
+        Some(pf_gpu::VENDOR_INTEL) => "intel-preferred-healthy",
+        Some(pf_gpu::VENDOR_AMD) => "intel-failed-amd-healthy",
+        _ => "neither-fully-healthy-preserve-default",
     };
-    tracing::info!(default = %verdict.baseline.display(), alternate = %verdict.alternate.display(),
-        default_health = ?verdict.baseline_ok, alternate_health = ?verdict.alternate_ok,
+    tracing::info!(platform_default = %verdict.platform_default.display(),
+        intel = %verdict.intel.display(), amd = %verdict.amd.display(),
+        intel_health = ?verdict.intel_ok, amd_health = ?verdict.amd_ok,
         selected = %verdict.selected().display(), reason, "PF05 GPU health decision");
     Ok(verdict)
 }
 
 /// Read-only diagnostic. Does not register a pin or start the host.
 pub(crate) fn report() -> anyhow::Result<()> {
-    let verdict = evaluate()?;
+    let verdict = evaluate(true)?;
     println!("PF05-GPU-HEALTH selected={} complete={} fallback={}",
-        verdict.selected().display(), verdict.complete(), verdict.fallback());
-    anyhow::ensure!(verdict.complete(), "neither GPU passed all three native profiles");
+        verdict.selected().display(), verdict.choice().is_some(), verdict.choice() == Some(pf_gpu::VENDOR_AMD));
+    anyhow::ensure!(verdict.choice().is_some(), "neither GPU passed all three native profiles");
     Ok(())
 }
 
@@ -140,11 +136,11 @@ pub(crate) fn on_startup() {
     if std::env::var("PUNKTFUNK_KAIT2EN_GPU_HEALTH").ok().as_deref() != Some("1") {
         return;
     }
-    match evaluate() {
-        Ok(verdict) if verdict.fallback() => {
+    match evaluate(false) {
+        Ok(verdict) if verdict.choice().is_some() => {
             // SAFETY: real_main runs this before startup or background workers.
             unsafe { std::env::set_var("PUNKTFUNK_RENDER_NODE", verdict.selected()) };
-            tracing::info!(node = %verdict.selected().display(), "PF05 startup GPU health fallback applied");
+            tracing::info!(node = %verdict.selected().display(), "PF05 startup GPU health selection applied");
         }
         Ok(_) => {}
         Err(e) => tracing::info!(reason = %e, "PF05 startup GPU health policy skipped"),

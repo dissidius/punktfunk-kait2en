@@ -676,11 +676,17 @@ pub fn linux_render_node() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/dev/dri/renderD128"))
 }
 
-/// Conservative native H.26x startup policy. Health means all three bounded
-/// smoke tests produced 60 AUs, not benchmark superiority. Retain the display
-/// GPU when it passed or when no fully healthy alternate exists.
-pub fn kait2en_render_node_health_fallback(default: [bool; 3], alternate: [bool; 3]) -> bool {
-    !default.into_iter().all(|ok| ok) && alternate.into_iter().all(|ok| ok)
+/// KaiT2en native H.26x health priority: Intel first, AMD only when Intel
+/// fails at least one of the three profiles and AMD passes all three.
+/// None deliberately preserves the ordinary platform selection.
+pub fn kait2en_render_node_health_choice(intel: [bool; 3], amd: [bool; 3]) -> Option<u32> {
+    if intel.into_iter().all(|ok| ok) {
+        Some(VENDOR_INTEL)
+    } else if amd.into_iter().all(|ok| ok) {
+        Some(VENDOR_AMD)
+    } else {
+        None
+    }
 }
 
 /// The render node of the GPU the firmware booted on, unless it is NVIDIA's: Mesa ranks it first,
@@ -875,16 +881,20 @@ mod tests {
     }
 
     #[test]
-    fn kait2en_render_node_health_fallback_requires_a_fully_healthy_alternate() {
+    fn kait2en_render_node_health_choice_prefers_intel_and_only_falls_back_to_a_healthy_amd() {
         let all = [true; 3];
-        for default_mask in 0..8 {
-            for alternate_mask in 0..8 {
-                let default = std::array::from_fn(|i| default_mask & (1 << i) != 0);
-                let alternate = std::array::from_fn(|i| alternate_mask & (1 << i) != 0);
-                assert_eq!(
-                    kait2en_render_node_health_fallback(default, alternate),
-                    default != all && alternate == all
-                );
+        for intel_mask in 0..8 {
+            for amd_mask in 0..8 {
+                let intel = std::array::from_fn(|i| intel_mask & (1 << i) != 0);
+                let amd = std::array::from_fn(|i| amd_mask & (1 << i) != 0);
+                let expected = if intel == all {
+                    Some(VENDOR_INTEL)
+                } else if amd == all {
+                    Some(VENDOR_AMD)
+                } else {
+                    None
+                };
+                assert_eq!(kait2en_render_node_health_choice(intel, amd), expected);
             }
         }
     }
