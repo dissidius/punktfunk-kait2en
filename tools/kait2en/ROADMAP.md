@@ -12,8 +12,8 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-03 | Per-device and resolution scale, restore local HiDPI | 1x phone virtual displays and 2x 3072×1920 physical layout validated |
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
-| PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 17: Intel-first happy path hardware-validated; AMD native H.26x verified, physical failover untested; persistent activation pending; true HDR/4:4:4 not negotiated |
-| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1: explicit-device standalone V4L2 encode/decode probe ready; hardware test pending; not a Punktfunk encoder yet |
+| PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 17: Intel-first happy path hardware-validated; AMD native H.26x verified, physical failover untested; persistent activation confirmed; true HDR/4:4:4 not negotiated |
+| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1: actual Sidecar H.264 opens, unpaced B1 loses capture buffers; paced B2 prepared, hardware validation pending |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
 
@@ -516,3 +516,52 @@ hardware result pending. No production encoder integration yet.
 Intel-first policy remains in effect; AMD only on startup Intel
 health failure. Do not introduce Sidecar into automatic routing until
 its stability and capture/encode interoperability are demonstrated.
+
+## PF-05 persistent activation confirmed / PF-06 B1 hardware result (2026-12-22 13:50 CET)
+
+User ran activation helper from 1618d49 on installed Build 17. Archive
+PF05-INTEL-FIRST-PERSIST-20261222-134943-TwbR4g.tar.gz confirms
+PUNKTFUNK_KAIT2EN_GPU_HEALTH=1 in the new process, selected Intel
+renderD128, intel_health=[true,true,true], amd_health=None,
+intel-preferred-healthy, PERSISTED=yes, EXIT=0. No further GPU policy
+change. Physical Intel failure and runtime failover remain untested.
+
+PF06-SIDECAR-PROBE-20261222-135007-6tUBXR.tar.gz: kernel 7.3.9;
+t2-sidecar v0.03, srcversion 126C975CE87957D83360B91, explicitly
+identified /dev/video3 with driver t2-sidecar and card Apple T2 Sidecar
+Encoder (not apple-ave-enc /dev/video0). H.264/HEVC advertised, NV12 only,
+VBR only, zero B frames, HEVC Main only; no Main10 or 4:4:4 claim.
+720p H.264 accepted 60fps, 3428000 bit/s, GOP120; 4 raw/8 capture
+buffers. Sent/reclaimed 60, only 25 packet timestamps, 301566 bytes,
+1 key, LAST and clean session close, 528 ms loop. User-side Fedora
+ffmpeg-free OpenH264 decoded eight pictures then failed; independent
+FFmpeg decoder recovered 25 from the archived elementary stream.
+This is incomplete, not proof of 60fps or clean visual quality.
+Kernel explicitly logged no CAPTURE buffer queued, dropping frames
+8–17 (ratelimited); no device detach observed. No further cases ran.
+
+Reviewed upstream KaiT2en-Fedora checkout 1cda9f9dd576accd71a20a077f04daf7d9f30f8b:
+t2-services/t2-ave/kernel/t2-sidecar/video.c: source consumption
+returns independently of asynchronous encoded result, 16 pending
+frame limit and ratelimited drop on overflow, CAPTURE QBUF flushes
+pending output. B1 incorrectly used raw reclamation as permission to
+keep feeding and delayed capture dequeue; this can overrun even when
+the device is working. No kernel changes required for B2 exploration.
+
+B2 standalone scripts pf06-sidecar-paced.sh and
+pf06-v4l2-sidecar-paced.c: 120 synthetic frames per case, target 60
+fps monotonic start-to-start no catch-up, one prequeued raw frame,
+4 raw and 16 requested capture buffers, max four not-yet-correlated
+input timestamps, capture dequeued before raw, copy each packet and
+return capture buffer before file I/O/reporting, STOP only after raw
+reclaim plus output match or bounded delayed-output timeout.
+Require exact 120 unique input timestamp matches plus clean LAST,
+and independent decode of 120 pictures at requested dimensions and
+8-bit 4:2:0. Stop on incomplete native/decode result, detach or
+identity change, do not reset hardware. If no software decoder is
+installed, archive the stream for independent decode and label
+pending (not pass). 720p then 1080p H.264, then HEVC; no host change,
+no RPM build, preserve B1 for reproducibility. C strict compile,
+negative device rejection, bash syntax validated; hardware B2 pending.
+The test intentionally trades unrestricted throughput for bounded
+latency; cadence and end-to-end real streaming remain to be measured.
