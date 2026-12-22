@@ -13,7 +13,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 17: Intel-first happy path hardware-validated; AMD native H.26x verified, physical failover untested; persistent activation confirmed; true HDR/4:4:4 not negotiated |
-| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1: H.264 B2 eliminates observed capture starvation, deterministic missing pictures remain; B3 bitrate/content/cadence A/B pending |
+| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1: B3 all six native and independently decoded tests pass (720p/1080p H.264+HEVC); B4 sustained/forced-keyframe validation pending; not integrated yet |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
 
@@ -613,3 +613,59 @@ journal and summary in one tar.gz. No driver/host changes or new
 RPM needed. Compile warnings and negative device test plus shell
 syntax validated; actual B3 hardware pending. Intel-first Build 17
 remains the production baseline.
+
+## PF-06 B3 hardware breakthrough — 2026-12-23 00:49 CET
+
+PF06-SIDECAR-B3-RC-20261223-004835-RIcaKF.tar.gz on Build 17,
+kernel 7.3.9 and Sidecar v0.03: all six cases submitted/reclaimed/matched
+180/180, no duplicate/unknown timestamps, no ERROR buffers, clean LAST.
+Four H.264 cases decoded locally. Fedora ffmpeg-free lacks a HEVC
+software decoder; both HEVC files were independently decoded with
+ffprobe count_frames plus ffmpeg -xerror software decode. All six
+files independently confirmed exact 180 pictures, expected dimensions,
+H.264 High / HEVC Main, yuv420p 8-bit. No reported color metadata.
+Exactly 1080 submitted and decoded pictures total; all six Sidecar
+sessions opened/closed without reported detach or capture starvation.
+EXIT=2 solely indicated missing local HEVC decoder, now independently
+resolved, not failed hardware.
+
+| Codec | Resolution/fps requested | Bitrate (Mbit/s) | Pattern | Actual submit FPS | Mean packet ms | Max packet ms |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| H.264 | 720p60 | 10 | heavy | 58.04 | 16.299 | 66.690 |
+| H.264 | 720p60 | 3.428 | light | 58.29 | 14.359 | 64.627 |
+| H.264 | 720p30 | 3.428 | heavy | 29.51 | 15.942 | 70.732 |
+| H.264 | 1080p60 | 20 | heavy | 58.01 | 24.213 | 78.275 |
+| HEVC | 720p60 | 10 | heavy | 57.80 | 19.952 | 77.344 |
+| HEVC | 1080p60 | 20 | heavy | 57.79 | 26.176 | 85.572 |
+
+B3 results strongly support bitrate/content/cadence pressure as a
+deterministic frame-drop factor at B2's 720p60 heavy 3.428 Mbit/s case.
+They do not identify the precise internal firmware mechanism. These
+short synthetic encode latency samples include input preparation,
+kernel/USB pipeline and capture dequeue; not client end-to-end or
+strictly comparable to earlier VAAPI host/isolated-throughput metrics.
+Approx 58 actual submissions/s, not a sustained 60fps guarantee.
+Open issue: H.264/HEVC only SDR 8-bit 4:2:0; no Main10/HDR/444
+capability claimed. No change to production Intel-first policy.
+
+B4 standalone sustained/recovery test: 1200 frames per codec at
+1920x1080, 60 fps target, 20 Mbit/s; alternate original heavy and
+light patterns every five seconds. Preserve four-credit cap, 16
+CAPTURE buffers, immediate packet copy/requeue, timestamp matching,
+bounded drain and explicit Sidecar identity. Use ppoll microsecond
+timeout near the no-catch-up submission deadline (rather than 1 ms
+rounded poll); measure actual cadence, steady-state packet p50/p95/p99,
+first-frame latency, max submit gap and >2-period gaps. Force keyframes
+on input frames 173,503,833,1163 via V4L2 button immediately before
+queueing; require exact matched output keyflags plus independent
+decoded keyframe validation. Return rc4 for otherwise complete
+clean stream with missing recovery keyflag, rc3 for clean missing
+output; stop on I/O, detach, kernel-reported error or complete-stream
+decode failure. Preserve full encoded streams, detailed logs and
+summary in one .tar.gz, HEVC decoder absence remains independent
+decode pending. Compile and negative-device test, shell syntax
+verified; actual hardware pending. Keep Build 17 intact. Before
+production integration validate sustained cadence, recovery and
+reconnect, then add an explicit opt-in native Sidecar encoder with
+SDR-only negotiation, bounded queue ownership and documented
+fallback; do not add automatic GPU routing until user authorizes it.
