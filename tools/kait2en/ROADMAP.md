@@ -13,7 +13,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 17: Intel-first happy path hardware-validated; AMD native H.26x verified, physical failover untested; persistent activation confirmed; true HDR/4:4:4 not negotiated |
-| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1: actual Sidecar H.264 opens, unpaced B1 loses capture buffers; paced B2 prepared, hardware validation pending |
+| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1: H.264 B2 eliminates observed capture starvation, deterministic missing pictures remain; B3 bitrate/content/cadence A/B pending |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
 
@@ -565,3 +565,51 @@ no RPM build, preserve B1 for reproducibility. C strict compile,
 negative device rejection, bash syntax validated; hardware B2 pending.
 The test intentionally trades unrestricted throughput for bounded
 latency; cadence and end-to-end real streaming remain to be measured.
+
+## PF-06 B2 hardware result and B3 controlled rate-control matrix (2026-12-23)
+
+PF06-SIDECAR-B2-PACED-20261223-004330-VXI5Bw.tar.gz:
+720p60 H.264, 3,428,000 bit/s, GOP120, 4 raw/16 capture, max 4
+unmatched input timestamps. 35 submitted/reclaimed, 31 packets and
+31 matched, zero unknown/duplicate/error buffers. Missing indexes
+26, 29, 31, 34; clean STOP/LAST, stalled after bounded progress wait.
+Submit span 590.501 ms, measured 57.58 submissions/s, mean packet
+20.174 ms, max 71.619 ms (probe timing, not network/player latency).
+Fedora OpenH264 decoded all 31 outputs, independently decoded 31
+without error in another FFmpeg build. 337344 encoded bytes. Native
+test incomplete and stopped further cases. Kernel session open/close
+only; no capture starvation logs, detach or encoder error status.
+The identical missing indexes 26,29,31,34 appear in B1; all 12
+common B1/B2 timestamp packets have exactly equal sizes. This is
+strong evidence of deterministic behavior beyond B1 queue starvation,
+not proof of a particular firmware mechanism.
+
+Upstream KaiT2en-Fedora 1cda9f9 session.c sets RealTime=true,
+AllowFrameReordering=false, ExpectedFrameRate and AverageBitRate.
+video.c discards status-nonzero or zero-length frames (only nonzero
+status emits a warning); an acknowledged input is not proof of output.
+B2's 337344 bytes over nominal 35/60 s is ~4.63 Mbit/s, above 3.428
+requested, suggesting bitrate/content-dependent frame dropping as
+one testable hypothesis. Cannot yet distinguish firmware rate control,
+silent empty replies or another internal path. No kernel patch yet.
+
+B3 standalone controlled matrix: retain B2 four-credit cap and 16
+capture buffers, prompt packet detachment, exact timestamp correlation
+and clean STOP/LAST; increase to 180 synthetic frames. Verify FPS and
+bitrate control readback. First run H.264 720p60 original heavy
+pattern at 10 Mbit/s, then 20 only if clean missing-output persists.
+Compare original baseline against 720p60 at 3.428 with simpler
+moving-square content and 720p30 at 3.428 with original heavy input.
+Probe H.264 1080p60 at 20 only after 720p60 heavy native pass. HEVC
+720p60 at 10, 20 only if needed, then HEVC 1080p60 at 20 following
+720p native pass. Controlled cases continue only after a verified
+clean drain with missing outputs (native rc=3) or complete
+native pass; all other I/O, timeout, unexpected identity, decode
+failure on complete stream, or reported kernel transport/queue
+errors stop the matrix. Missing-output cases are not passes; absent
+software decoder is pending independent decode, not a pass. Archive
+synthetic streams, full frame correlation logs, filtered kernel
+journal and summary in one tar.gz. No driver/host changes or new
+RPM needed. Compile warnings and negative device test plus shell
+syntax validated; actual B3 hardware pending. Intel-first Build 17
+remains the production baseline.
