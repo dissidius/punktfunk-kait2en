@@ -1,6 +1,6 @@
 # KaiT2en Punktfunk development
 
-Checkpoint: 2026-12-21. Target: Fedora 45, GNOME Wayland on the T2 Intel
+Checkpoint: 2026-12-22. Target: Fedora 45, GNOME Wayland on the T2 Intel
 MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 
 ## Workstreams
@@ -12,7 +12,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-03 | Per-device and resolution scale, restore local HiDPI | 1x phone virtual displays and 2x 3072×1920 physical layout validated |
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
-| PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 14: Intel Main/Main10 synthetic alignment pass and live Intel Main at 900p/1080p/1440p verified; Build 15 default-path regression pending, then GPU routing |
+| PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 15: six native default cases pass; Intel live Main and SDR Main10 validated, true HDR not negotiated; health-aware GPU selection in progress |
 | PF-06 | Apple T2 Sidecar H.264/HEVC integration | Open: separate Zenith/T2 experiments established a direction; not a Punktfunk encoder yet |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
@@ -372,12 +372,68 @@ recovery. All results and host journal are emitted as one .tar.gz;
 restore original service variables. Build 15 is not installed until
 user confirms. Keep Build 14 rollback.
 
+## PF-05 Build 15 hardware acceptance (2026-12-22)
+
+Build 15 362e8d1 installed, pinned artifact 17484232693, SHA256
+38d8309608b5195c81c06f501d4cd26888bd6bca6a6e8a7273568c54b44f7e81;
+Build 14 rollback verified; all services ready. User delivered the
+validator archive and additional diagnostics/logs. Six 1920x1080@60
+native default cases passed 60 AUs, no diagnostic or preset override:
+
+| GPU | H.264 elapsed | HEVC Main elapsed | HEVC Main10 elapsed |
+| --- | ---: | ---: | ---: |
+| AMD | 478.05 ms | 435.18 ms | 456.23 ms |
+| Intel | 431.49 ms | 299.65 ms | 352.56 ms |
+
+Both Intel HEVC profiles logged exact_size=false and guessed_capabilities=true,
+automatic preset 7 and one-frame VBV. AMD Main/Main10 output was much
+smaller than Intel on this synthetic striped input, so AU throughput alone
+does not compare compression quality or real gameplay performance.
+
+Ten distinct live sessions (deduplicated across exported logs) opened
+native Intel VAAPI, including 1080p, 900p and 1440p at 60 fps requested.
+Eight Main/8-bit, two Main10/10-bit SDR, all with the default alignment
+policy and no error entries. The first 1080p session lasted 109 s and
+one subsequent 30 s capture window produced 1780 frames (~59.3 fps);
+900p had 1709 frames over ~30 s (~57 fps). These are capture measurements,
+not client presentation FPS. Some network loss/recovery occurred,
+especially at 1440p (6 loss windows, max 7.46%, 4 unrecovered), and
+GSO was disabled adaptively; not evidence of encoder failure.
+All ten virtual displays were torn down and local mic restored.
+A stale EIS connection reopened at 900p; retain PF-04 regression.
+Temporary Intel pin was removed (RESTORED=yes EXIT=0).
+The user also attempted HDR10: at 12:45:53 client_wants_hdr=true,
+host_wants_10bit=true, gpu_can_10bit=true but capture_supports_hdr=false,
+display_hdr=false, session_hdr=false. Both live 10-bit sessions used
+BT.709 [1,1,1] SDR, widening BGRx capture. The 12:41 HDR request fell
+back to 8-bit with host_wants_10bit=false. True HDR capture and
+metadata remain a separate follow-up, not a failure of Main10 encoding.
+
+## PF-05 Phase 2: conservative hardware health selection (Build 16)
+
+Opt-in startup policy PUNKTFUNK_KAIT2EN_GPU_HEALTH=1 for the AMD/Intel
+two-render-GPU Auto path only. Read-only command
+`punktfunk-host gpu-health` reports both candidates. Bounded isolated
+native 60-AU probes for H.264, HEVC Main and Main10, no preset or
+geometry diagnostic overrides. Prefer the ordinary display/boot GPU
+when all three pass; fallback only if it does not pass all three and
+the alternate does; if neither passes all three retain the original
+route and report the failure. No timing-based ranking. Manual GPU or
+render-node pin and non-Auto encoder, NVIDIA or other inventories are
+not overridden. Startup selection is process-local; workers inherit
+a derived pin only for actual fallback. No live rerouting, no config
+writes, no default-enable. Unit-test all 64 profile-health combinations.
+This covers native H.26x health, not HDR capture, AV1/PyroWave,
+decoder quality, realtime load or hotplug recovery.
+
 ## Next
 
-Verify Build 15 default-path regression on hardware, including live
-HEVC, before implementing capability/health-aware automatic GPU choice.
-Retain PF-04 and PF-04b docked/multi-client/missing-source regression
-checks; do not route into a known failing HEVC encoder by default.
+Validate the opt-in policy in Build 16, confirm actual live Auto GPU
+and AMD Main/Main10 streaming under the same workload. Compare real
+cadence, encoder time, bitrate and capture-copy cost before designing
+a more aggressive GPU offload preference. Retain PF-04 and PF-04b
+docked/multi-client/missing-source regression checks; no default
+routing change yet. Track native HDR capture separately.
 PF-06 needs a separate probe and integration plan for the Sidecar
 device, including its supported formats and failure recovery. Tune
 PyroWave only against a stable hardware-encoding baseline. Preserve

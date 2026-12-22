@@ -676,6 +676,13 @@ pub fn linux_render_node() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/dev/dri/renderD128"))
 }
 
+/// Conservative native H.26x startup policy. Health means all three bounded
+/// smoke tests produced 60 AUs, not benchmark superiority. Retain the display
+/// GPU when it passed or when no fully healthy alternate exists.
+pub fn kait2en_render_node_health_fallback(default: [bool; 3], alternate: [bool; 3]) -> bool {
+    !default.into_iter().all(|ok| ok) && alternate.into_iter().all(|ok| ok)
+}
+
 /// The render node of the GPU the firmware booted on, unless it is NVIDIA's: Mesa ranks it first,
 /// so a desktop compositor and a gamescope with no preference render there. Render minors follow
 /// driver bind order, which on two GPUs can name the idle one.
@@ -864,6 +871,21 @@ mod tests {
                 occurrence,
                 name: name.into(),
             }),
+        }
+    }
+
+    #[test]
+    fn kait2en_render_node_health_fallback_requires_a_fully_healthy_alternate() {
+        let all = [true; 3];
+        for default_mask in 0..8 {
+            for alternate_mask in 0..8 {
+                let default = std::array::from_fn(|i| default_mask & (1 << i) != 0);
+                let alternate = std::array::from_fn(|i| alternate_mask & (1 << i) != 0);
+                assert_eq!(
+                    kait2en_render_node_health_fallback(default, alternate),
+                    default != all && alternate == all
+                );
+            }
         }
     }
 

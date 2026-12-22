@@ -118,6 +118,8 @@ mod gamestream;
 #[cfg(target_os = "linux")]
 #[path = "linux/gpuclocks.rs"]
 mod gpuclocks;
+#[cfg(target_os = "linux")]
+mod kait2en_gpu_health;
 mod hooks;
 // What every plane shares: host facts, session state, `serve`.
 mod host;
@@ -521,6 +523,25 @@ fn real_main() -> Result<()> {
     }
     take_env_credentials();
     let args = launch_args();
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some("gpu-health") {
+        anyhow::ensure!(args.len() == 1, "usage: punktfunk-host gpu-health");
+        return kait2en_gpu_health::report();
+    }
+    // Before `startup`: it skips the display and GPU work for the door.
+    if args.first().map(String::as_str) == Some("serve") {
+        let door_flag = args.iter().any(|a| a == "--door");
+        pf_paths::seat::resolve(door_flag);
+        for (setting, reason) in pf_paths::seat::ignored(door_flag) {
+            tracing::warn!(setting, reason, "seat-contract setting ignored");
+        }
+    }
+    // Select once before capture, codec advertisement and worker launch. No
+    // live GPU changes, and the door never probes graphics hardware.
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some("serve") && !pf_paths::seat::role().is_door() {
+        kait2en_gpu_health::on_startup();
+    }
     // `play`'s environment is the game's: no encoder opt-in of the host's in it.
     #[cfg(target_os = "linux")]
     let play = args.first().is_some_and(|a| a == "play");
@@ -540,14 +561,6 @@ fn real_main() -> Result<()> {
         return Ok(());
     }
 
-    // Before `startup`: it skips the display and GPU work for the door.
-    if args.first().map(String::as_str) == Some("serve") {
-        let door_flag = args.iter().any(|a| a == "--door");
-        pf_paths::seat::resolve(door_flag);
-        for (setting, reason) in pf_paths::seat::ignored(door_flag) {
-            tracing::warn!(setting, reason, "seat-contract setting ignored");
-        }
-    }
     startup(&args);
 
     match args.first().map(String::as_str) {
@@ -801,6 +814,7 @@ USAGE:
                                               every cover the host fetched and cached on disk
     punktfunk-host punktfunk1-host [OPTIONS]  native punktfunk host alone (tests and benches)
     punktfunk-host vaapi-selftest NODE PROFILE  Linux native encoder diagnostic (h264/hevc/hevc10)
+  punktfunk-host gpu-health                 Read-only AMD/Intel native GPU health decision
     punktfunk-host probe-compositor           exit 0 iff the compositor is up + ready (bringup gate)
     punktfunk-host list-monitors              list the host's physical monitors (Linux, macOS) — the
                                               connector names PUNKTFUNK_CAPTURE_MONITOR takes
