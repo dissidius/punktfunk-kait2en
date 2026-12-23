@@ -520,6 +520,14 @@ fn real_main() -> Result<()> {
             );
             return pf_encode::kait2en_vaapi_selftest(&args[1], &args[2]);
         }
+        #[cfg(target_arch = "x86_64")]
+        if args.first().map(String::as_str) == Some("sidecar-selftest") {
+            anyhow::ensure!(
+                args.len() == 3,
+                "usage: punktfunk-host sidecar-selftest h264|hevc OUTPUT"
+            );
+            return pf_encode::kait2en_sidecar_selftest(&args[1], &args[2]);
+        }
     }
     take_env_credentials();
     let args = launch_args();
@@ -814,6 +822,7 @@ USAGE:
                                               every cover the host fetched and cached on disk
     punktfunk-host punktfunk1-host [OPTIONS]  native punktfunk host alone (tests and benches)
     punktfunk-host vaapi-selftest NODE PROFILE  Linux native encoder diagnostic (h264/hevc/hevc10)
+    punktfunk-host sidecar-selftest PROFILE FILE  Isolated Linux x86_64 T2 Sidecar diagnostic (h264/hevc)
   punktfunk-host gpu-health                 Read-only AMD/Intel native GPU health decision
     punktfunk-host probe-compositor           exit 0 iff the compositor is up + ready (bringup gate)
     punktfunk-host list-monitors              list the host's physical monitors (Linux, macOS) — the

@@ -3882,6 +3882,7 @@ version = "0.49.0"
 dependencies = [
  "anyhow",
  "ash",
+ "cc",
  "cros-codecs",
  "libc",
  "libloading 0.9.1",

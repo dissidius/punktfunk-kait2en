@@ -1,6 +1,6 @@
 # KaiT2en Punktfunk development
 
-Checkpoint: 2026-12-22. Target: Fedora 45, GNOME Wayland on the T2 Intel
+Checkpoint: 2026-12-23. Target: Fedora 45, GNOME Wayland on the T2 Intel
 MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 
 ## Workstreams
@@ -13,7 +13,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 17: Intel-first happy path hardware-validated; AMD native H.26x verified, physical failover untested; persistent activation confirmed; true HDR/4:4:4 not negotiated |
-| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1: B3 all six native and independently decoded tests pass (720p/1080p H.264+HEVC); B4 sustained/forced-keyframe validation pending; not integrated yet |
+| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1 validated: B3/B4 H.264+HEVC synthetic bitstreams and forced-keyframe recovery; Stage 2 B5 native package transport implemented, CI/hardware pending; live resolver unchanged |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
 
@@ -669,3 +669,45 @@ production integration validate sustained cadence, recovery and
 reconnect, then add an explicit opt-in native Sidecar encoder with
 SDR-only negotiation, bounded queue ownership and documented
 fallback; do not add automatic GPU routing until user authorizes it.
+
+## PF-06 B4 hardware and independent decode pass / B5 package transport (2026-12-23)
+
+B4 archive PF06-SIDECAR-B4-SUSTAINED-20261223-005436-lzXLwY.tar.gz:
+1080p60 at 20 Mbit/s, alternate heavy/light, 1200 frames each codec.
+Both submitted/reclaimed/matched 1200/1200, zero missing, duplicates,
+unknown timestamps or ERROR buffers, clean STOP/LAST and session close.
+Independent software decode with ffmpeg -xerror plus ffprobe frame
+metadata confirms all 2400 decoded pictures at 1920x1080 yuv420p,
+H.264 High and HEVC Main. Both bitstreams contain keyframes at
+0,120,173,293,413,503,623,743,833,953,1073,1163. All eight forced
+keyframes present. Fedora OpenH264's frame metadata did not expose
+key_frame/pict_type correctly; absent HEVC decoder was the other local
+validation gap. B4 EXIT=2 is resolved by independent decode, not an
+encoder failure.
+
+| Codec | Actual submit FPS | Startup packet ms | Steady p50 ms | p95 ms | p99 ms | Max submit gap ms | Forced keyflags |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| H.264 | 59.71 | 80.372 | 21.330 | 25.594 | 26.683 | 29.617 | 4/4 |
+| HEVC | 59.72 | 77.935 | 21.522 | 26.679 | 27.860 | 28.381 | 4/4 |
+
+Neither case had a gap exceeding two 60fps periods. These are 20-second
+synthetic tests, not live capture/transport latency, reconnect or thermal
+validation. Sidecar remains experimental, 8-bit NV12 only. Intel-first
+Build 17 remains the installed production policy; AMD startup fallback.
+
+B5 adds an isolated native Linux x86_64 V4L2 UAPI bridge in pf-encode,
+with exact Sidecar identity/format/control checks, four outstanding
+outputs, MMAP queue ownership, detached packets, timestamp correlation,
+force-keyframe button, explicit STOP/LAST, fail-closed error handling and
+RAII cleanup. Rust self-test opens the discovered Sidecar directly;
+180 heavy NV12 pictures per codec at 1080p60/20 Mbit/s, checks all
+ordered timestamps and forced keyframe 73, creates a new elementary
+stream. No resolver, codec advertisement, capture or service changes.
+C bridge compiled with strict warnings; invalid device/argument tests
+and collector bash syntax pass. Rust compile/unit tests and RPM build
+pending Fedora CI; Mac hardware result pending. B5 collector creates
+one tar.gz containing native logs, synthetic streams and kernel logs.
+Next gate: package self-test then live Encoder integration with explicit
+opt-in, bounded async pacing and correct fallback, followed by actual
+streaming/reconnect/thermal/comparative power tests. No automatic
+Sidecar selection or production priority change.
