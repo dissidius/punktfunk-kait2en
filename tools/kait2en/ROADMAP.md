@@ -819,3 +819,51 @@ HiSilicon AVC decoder reports ~191 ms across both GPU encoders vs
 Do not interpret decoder timing as whole-stream input latency.
 The tests do not require a new RPM, retain normal configuration,
 and bundle logs in one tar.gz per diagnostic.
+
+
+## PF-05 H.264 A/B outcome / PF-06 B7 720p outcome (2026-12-23)
+
+Build 20 actual hardware validation:
+PF05-INTEL-H264-AB-20261223-143743-DX83UY.tar.gz confirms both Intel
+entrypoints, each tested with both Huawei P40 Pro and Honor Magic 6 Pro.
+Both remain blurry/foggy. Honor screenshots at 47–51 received fps,
+46–48 presented fps, 8.9–9.6% reported loss, 3.2–4.8 ms decoder
+timing. Huawei at 60 fps reports about 189–193 ms H.264 decoding,
+zero loss in gameplay; desktop samples 327–342 ms at 27–28 fps.
+AMD H.264 also reports ~191 ms on Huawei but user sees clearer image.
+Intel H.264 image quality is not isolated to LP or Huawei; loss may
+compound Honor symptoms but cannot account for zero-loss Huawei blur.
+A/B restored original flags. All four sessions opened at 16.946 Mbps
+actual encoder budget, 1080p60, 8-bit YUV420, full-range SDR.
+
+PF06-SIDECAR-B7-720P-20261223-155404-7ECpBT.tar.gz confirms nine
+actual Sidecar 720p60 sessions at 16.946 Mbps: six H.264, three HEVC.
+Ordered-AU counts by session: 2122, 0, 2472, 1963, 1019, 456, 5463,
+3141, 1798. Sessions 1, 8, 9 had no resets; session 7 recovered once;
+sessions 3–6 reached the five-reset lifetime cap and ended in error.
+Session 2 had a kernel SideCar AVE detach and queue close error,
+followed by device reappearance. Missing expected timestamps often
+differ from returned tags by about one 60 Hz frame interval.
+B7 preserves ordered accounting but does not cure output loss.
+The host restored successfully; Intel healthy on all three checks,
+AMD not probed, Intel selected despite AMD platform default.
+No production Sidecar selection, no relaxed timestamp matching.
+Next Sidecar investigation: isolate device-side queue credit, irregular
+source cadence, bitrate and driver transport errors in a standalone
+paced test instead of another blind live soak. Do not conflate
+transport detachment with a codec quality problem.
+
+Build 22 adds a diagnostic-only native VAAPI H.264 offline probe.
+Build 21 was superseded before distribution to add explicit range.
+Feed the same fixed-seed 120 packed BGRx frames to Intel LP/full
+at 1 and 4 VBV frames, AMD full at 1; compare full-range and studio
+controls. Budget 16.946 Mbps, 1080p60, 8-bit YUV420, explicit nodes;
+independently decode exactly 120 pictures, check color range, record
+per-picture PSNR/SSIM, coded sizes and actual average bitrate.
+Optional FFmpeg VAAPI references use corresponding full-range inputs.
+This is CPU RGB staging, not capture DMA-BUF/zero-copy, client decode,
+network or gameplay; metrics compare within the same range. The
+synthetic raw file is removed before archiving. No host configuration
+changes, no new client test, no production VBV or GPU policy change.
+Test harness syntax and software decoding/metrics in both ranges
+validated locally; Fedora CI and hardware results still pending.
