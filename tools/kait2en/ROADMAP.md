@@ -887,3 +887,17 @@ default yet. Validate Fedora CI first, repeat the identical H.264
 quality matrix (SPS range check when ffprobe omits metadata), then
 A/B at 20 Mbps on both phones; regress headless, multi-client, HDR,
 audio/mic and GPU fallback. No hardware acceptance claimed for sync.
+
+### Build 23 CI acceptance
+
+CI run `51379444146` succeeded for source
+`7385c69ccb24e1794a30bfb612cd7cd6d14bdd61`.
+Fedora 45 package `0.49.0-1.kait2en.23.g7385c69.fc45.x86_64`;
+884 targeted tests passed, zero failed (14 ignored).
+Artifact `17685219174` contains the RPM set.
+The version-pinned upgrade helper verifies the new ZIP and Build 22
+rollback ZIP against their recorded SHA256 digests before installing
+local RPMs, preserves existing configuration, checks readiness and
+packages the installer transcript as a tar.gz (no configuration files).
+Next: install, run the upstream H.264 quality probe, then 20 Mbps live
+A/B and regression validation. Sidecar remains explicit opt-in.
