@@ -1,4 +1,4 @@
-//! Experimental Apple T2 Sidecar V4L2 M2M session. Never selected by the live resolver.
+//! Apple T2 Sidecar V4L2 M2M session: isolated self-test and opt-in live transport.
 //! The C bridge uses the target kernel UAPI. Rust owns the handle and detached packets.
 
 use anyhow::{Context, Result, bail, ensure};
@@ -56,7 +56,7 @@ fn sidecar_identity(name: &str, driver: Option<&str>) -> bool {
         && driver.is_none_or(|d| d == "t2-sidecar")
 }
 
-fn discover() -> Result<PathBuf> {
+pub(crate) fn discover() -> Result<PathBuf> {
     let mut candidates = Vec::new();
     for entry in fs::read_dir("/sys/class/video4linux").context("enumerate V4L2 devices")? {
         let entry = entry?;
@@ -326,5 +326,376 @@ mod tests {
         assert_eq!(&input[..48], &[48u8; 48]);
         assert_eq!(input[48], 188);
         assert_eq!(&input[WIDTH * HEIGHT..WIDTH * HEIGHT + 6], &[80, 176, 80, 176, 80, 175]);
+    }
+}
+
+// Live Sidecar encoder: CPU RGB -> studio-range BT.709 NV12, then V4L2.
+use crate::{Codec, EncodedFrame, Encoder, OpenParams};
+use pf_frame::{CapturedFrame, FramePayload, PixelFormat};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+// SAFETY: Sidecar owns one fd, its MMAPs and queue state. All calls take exclusive
+// ownership or &mut self; the bridge starts no threads and has no thread-local state.
+unsafe impl Send for Sidecar {}
+
+static LIVE_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct LiveLease;
+impl LiveLease {
+    fn acquire() -> Result<Self> {
+        ensure!(
+            LIVE_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok(),
+            "another live Sidecar encoder is active"
+        );
+        Ok(Self)
+    }
+}
+impl Drop for LiveLease {
+    fn drop(&mut self) {
+        LIVE_BUSY.store(false, Ordering::Release);
+    }
+}
+
+// Validated B3/B4 modes and bitrate floors. The wire budget also covers FEC/audio,
+// so the client's configured bitrate must be higher than the encoder floor.
+pub(crate) fn live_eligible(p: &OpenParams) -> bool {
+    let floor = match (p.width, p.height, p.fps) {
+        (1280, 720, 60) => 10_000_000,
+        (1920, 1080, 60) => 20_000_000,
+        _ => return false,
+    };
+    matches!(p.codec, Codec::H264 | Codec::H265)
+        && p.bit_depth == 8 && !p.hdr && !p.chroma.is_444() && !p.full_range
+        && !p.cuda && !p.cursor_blend && p.bitrate_bps >= floor
+        && p.bitrate_bps <= 100_000_000 && rgb_layout(p.format).is_some()
+}
+
+fn rgb_layout(format: PixelFormat) -> Option<(usize, usize, usize)> {
+    match format {
+        PixelFormat::Rgb => Some((3, 0, 2)),
+        PixelFormat::Bgr => Some((3, 2, 0)),
+        PixelFormat::Rgba | PixelFormat::Rgbx => Some((4, 0, 2)),
+        PixelFormat::Bgra | PixelFormat::Bgrx => Some((4, 2, 0)),
+        _ => None,
+    }
+}
+
+// Integer BT.709 studio-range CSC, 2x2 chroma box filter. Coefficients are
+// scaled by 256; rounding differs by at most one code from the float CSC.
+fn rgb_nv12(input: &[u8], output: &mut [u8], w: usize, h: usize, format: PixelFormat) -> Result<()> {
+    let (bpp, ri, bi) = rgb_layout(format).context("Sidecar requires packed RGB")?;
+    ensure!(w > 0 && h > 0 && w % 2 == 0 && h % 2 == 0, "invalid Sidecar RGB geometry");
+    let pixels = w.checked_mul(h).context("Sidecar RGB geometry overflow")?;
+    ensure!(
+        input.len() == pixels.checked_mul(bpp).context("Sidecar RGB size overflow")?
+            && output.len() == pixels + pixels / 2,
+        "invalid Sidecar RGB/NV12 payload size"
+    );
+    let (y, uv) = output.split_at_mut(pixels);
+    let row_size = w * bpp;
+    for (by, rows) in input.chunks_exact(row_size * 2).enumerate() {
+        let (top, bottom) = rows.split_at(row_size);
+        let (y0, y1) = y[by * w * 2..(by + 1) * w * 2].split_at_mut(w);
+        let chroma = &mut uv[by * w..(by + 1) * w];
+        for (bx, (a, b)) in top.chunks_exact(bpp * 2).zip(bottom.chunks_exact(bpp * 2)).enumerate() {
+            let mut rs = 0;
+            let mut gs = 0;
+            let mut bs = 0;
+            let mut lumas = [0u8; 4];
+            for (i, pixel) in [a, &a[bpp..], b, &b[bpp..]].iter().enumerate() {
+                let r = i32::from(pixel[ri]);
+                let g = i32::from(pixel[1]);
+                let b = i32::from(pixel[bi]);
+                lumas[i] = (16 + ((47*r + 157*g + 16*b + 128) >> 8)).clamp(16,235) as u8;
+                rs += r; gs += g; bs += b;
+            }
+            let x = bx * 2;
+            y0[x..x+2].copy_from_slice(&lumas[..2]);
+            y1[x..x+2].copy_from_slice(&lumas[2..]);
+            chroma[x] = (128 + ((-26*rs - 86*gs + 112*bs + 512) >> 10)).clamp(16,240) as u8;
+            chroma[x+1] = (128 + ((112*rs - 102*gs - 10*bs + 512) >> 10)).clamp(16,240) as u8;
+        }
+    }
+    Ok(())
+}
+
+const LIVE_WAIT: Duration = Duration::from_millis(300);
+const LIVE_READY_MAX: usize = 8;
+
+pub(crate) struct SidecarEncoder {
+    session: Option<Sidecar>,
+    node: PathBuf,
+    params: OpenParams,
+    nv12: Vec<u8>,
+    ready: VecDeque<EncodedFrame>,
+    forced: BTreeSet<u64>,
+    submitted: u64,
+    collected: u64,
+    force_next: bool,
+    block_poll: bool,
+    next_submit: Option<Instant>,
+    draining: bool,
+    _lease: LiveLease,
+}
+
+impl SidecarEncoder {
+    pub(crate) fn open(p: &OpenParams) -> Result<Self> {
+        ensure!(live_eligible(p), "Sidecar mode outside validated SDR envelope");
+        let lease = LiveLease::acquire()?;
+        let node = discover()?;
+        let session = Self::open_session(&node, p)?;
+        tracing::info!(
+            node = %node.display(), codec = ?p.codec, width = p.width, height = p.height,
+            fps = p.fps, bitrate_bps = p.bitrate_bps,
+            "PF06 Sidecar live encoder opened"
+        );
+        Ok(Self {
+            session: Some(session),
+            node,
+            params: *p,
+            nv12: vec![0; p.width as usize * p.height as usize * 3 / 2],
+            ready: VecDeque::new(),
+            forced: BTreeSet::new(),
+            submitted: 0,
+            collected: 0,
+            force_next: false,
+            block_poll: false,
+            next_submit: None,
+            draining: false,
+            _lease: lease,
+        })
+    }
+
+    fn open_session(node: &Path, p: &OpenParams) -> Result<Sidecar> {
+        Sidecar::open_node(node, if p.codec == Codec::H264 { 1 } else { 2 },
+            p.width, p.height, p.fps, p.bitrate_bps as u32)
+    }
+
+    fn session(&mut self) -> Result<&mut Sidecar> {
+        self.session.as_mut().context("Sidecar session closed")
+    }
+
+    // Capture PTS can repeat; V4L2 needs one strictly increasing tag per submit.
+    fn timestamp(&self, index: u64) -> u64 {
+        1_000_000_000 + index * 1_000_000_000 / u64::from(self.params.fps)
+    }
+
+    fn collect_one(&mut self) -> Result<bool> {
+        let Some(packet) = self.session()?.poll()? else { return Ok(false) };
+        ensure!(self.ready.len() < LIVE_READY_MAX, "Sidecar detached AU queue full");
+        ensure!(packet.pts_ns == self.timestamp(self.collected), "Sidecar output order mismatch");
+        let forced = self.forced.remove(&packet.pts_ns);
+        ensure!(!forced || packet.keyframe, "Sidecar forced keyframe missing");
+        if forced {
+            tracing::debug!(frame = self.collected, "PF06 Sidecar keyframe confirmed");
+        }
+        self.collected += 1;
+        self.ready.push_back(EncodedFrame {
+            data: packet.data,
+            pts_ns: packet.pts_ns - 1_000_000_000,
+            keyframe: packet.keyframe,
+            recovery_anchor: false,
+            recovery_point: false,
+            recovery_close: false,
+            chunk_aligned: false,
+        });
+        Ok(true)
+    }
+
+    fn stop_session(&mut self) -> Result<()> {
+        if self.submitted == 0 { return Ok(()) }
+        let deadline = Instant::now() + LIVE_WAIT;
+        while self.collected < self.submitted {
+            ensure!(Instant::now() < deadline, "Sidecar drain output timeout");
+            if !self.collect_one()? { std::thread::sleep(Duration::from_micros(200)); }
+        }
+        loop {
+            ensure!(Instant::now() < deadline, "Sidecar STOP timeout");
+            if self.session()?.stop()? { break }
+            ensure!(!self.collect_one()?, "unexpected Sidecar output during STOP");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        while !self.session()?.eos {
+            ensure!(Instant::now() < deadline, "Sidecar LAST timeout");
+            ensure!(!self.collect_one()?, "unexpected Sidecar output during drain");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        Ok(())
+    }
+}
+
+impl Encoder for SidecarEncoder {
+    fn submit(&mut self, frame: &CapturedFrame) -> Result<()> {
+        ensure!(!self.draining, "Sidecar session is draining");
+        ensure!((frame.width,frame.height) == (self.params.width,self.params.height),
+            "Sidecar capture dimensions changed");
+        // Any metadata cursor belongs to the host/client; this backend never blends.
+        ensure!(self.ready.len() + ((self.submitted - self.collected) as usize) < LIVE_READY_MAX,
+            "Sidecar caller did not drain output");
+        let FramePayload::Cpu(input) = &frame.payload else {
+            anyhow::bail!("Sidecar requires CPU RGB capture");
+        };
+        // Prepare before the cadence deadline; no catch-up burst into the T2.
+        rgb_nv12(input, &mut self.nv12, frame.width as usize, frame.height as usize, frame.format)?;
+        if let Some(next) = self.next_submit {
+            if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+        }
+        let deadline = Instant::now() + LIVE_WAIT;
+        let stamp = self.timestamp(self.submitted);
+        let need_key = self.submitted == 0 || self.force_next;
+        loop {
+            ensure!(Instant::now() < deadline, "Sidecar output credit timeout");
+            let now = Instant::now();
+            let session = self.session.as_mut().context("Sidecar session closed")?;
+            // The first input is an automatic IDR; request only subsequent recovery IDRs.
+            if session.submit(&self.nv12, stamp, self.force_next && self.submitted != 0)? {
+                self.next_submit = Some(now + Duration::from_nanos(1_000_000_000 / u64::from(self.params.fps)));
+                if need_key { self.forced.insert(stamp); }
+                self.force_next = false;
+                self.submitted += 1;
+                return Ok(());
+            }
+            // Raw-buffer reclaim is not an output credit. Detach the oldest AU
+            // into a bounded queue rather than drop a chain member or burst input.
+            ensure!(self.ready.len() < LIVE_READY_MAX, "Sidecar caller did not drain output");
+            if !self.collect_one()? {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    }
+
+    fn request_keyframe(&mut self) { self.force_next = true; }
+
+    fn poll(&mut self) -> Result<Option<EncodedFrame>> {
+        if let Some(au) = self.ready.pop_front() { return Ok(Some(au)) }
+        if self.collected == self.submitted { return Ok(None) }
+        let deadline = Instant::now() + LIVE_WAIT;
+        loop {
+            if self.collect_one()? { return Ok(self.ready.pop_front()) }
+            if !self.block_poll { return Ok(None) }
+            ensure!(Instant::now() < deadline, "Sidecar pending AU timeout");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    fn set_pipelined(&mut self, on: bool) -> bool {
+        self.block_poll = !on;
+        on
+    }
+
+    fn hold_to_one(&mut self, on: bool) { self.block_poll = on; }
+
+    fn applied_bitrate_bps(&self) -> Option<u64> { Some(self.params.bitrate_bps) }
+
+    fn reconfigure_bitrate(&mut self, bps: u64) -> bool {
+        // No tested in-place bitrate updates. Let the caller rebuild on change.
+        bps == self.params.bitrate_bps
+    }
+
+    fn reset(&mut self) -> bool {
+        if let Some(old) = self.session.take() {
+            if let Err(e) = old.close() {
+                tracing::warn!(error = %e, "PF06 Sidecar reset close");
+                return false;
+            }
+        }
+        match Self::open_session(&self.node, &self.params) {
+            Ok(session) => {
+                self.session = Some(session);
+                self.ready.clear(); self.forced.clear();
+                self.submitted = 0; self.collected = 0;
+                self.force_next = false; self.next_submit = None;
+                self.draining = false;
+                tracing::info!("PF06 Sidecar live encoder reset");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "PF06 Sidecar reset open");
+                false
+            }
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if self.draining { return Ok(()) }
+        self.draining = true;
+        self.stop_session()
+    }
+}
+
+impl Drop for SidecarEncoder {
+    fn drop(&mut self) {
+        // No receiver remains for outstanding AUs. Drain only if everything is
+        // already collected; a failed/abandoned session closes without waiting.
+        if self.session.is_some() && !self.draining && self.submitted == self.collected {
+            if let Err(e) = self.stop_session() {
+                tracing::debug!(error = %e, "PF06 Sidecar teardown drain");
+            }
+        }
+        if let Some(session) = self.session.take() {
+            if let Err(e) = session.close() {
+                tracing::warn!(error = %e, "PF06 Sidecar teardown close");
+            }
+        }
+        tracing::info!(submitted = self.submitted, collected = self.collected,
+            "PF06 Sidecar live encoder closed");
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::ChromaFormat;
+
+    #[test]
+    fn kait2en_selftest_sidecar_live_csc() {
+        let mut dst = [0u8; 6];
+        for (rgb, expected) in [
+            ([0,0,0], [16,128,128]), ([255,255,255],[235,128,128]),
+            ([255,0,0],[63,102,240]), ([0,255,0],[172,42,26]),
+            ([0,0,255],[32,240,118]),
+        ] {
+            let src = rgb.repeat(4);
+            rgb_nv12(&src,&mut dst,2,2,PixelFormat::Rgb).unwrap();
+            assert_eq!(dst,[expected[0],expected[0],expected[0],expected[0],expected[1],expected[2]]);
+            let bgrx = [rgb[2],rgb[1],rgb[0],255].repeat(4);
+            rgb_nv12(&bgrx,&mut dst,2,2,PixelFormat::Bgrx).unwrap();
+            assert_eq!(dst,[expected[0],expected[0],expected[0],expected[0],expected[1],expected[2]]);
+        }
+        // 2 black + 2 white pixels: neutral chroma, luma not averaged.
+        rgb_nv12(&[0,0,0,255,255,255,0,0,0,255,255,255],&mut dst,2,2,PixelFormat::Rgb).unwrap();
+        assert_eq!(dst,[16,235,16,235,128,128]);
+        assert!(rgb_nv12(&[0;11],&mut dst,2,2,PixelFormat::Rgb).is_err());
+    }
+
+    #[test]
+    fn kait2en_selftest_sidecar_live_gate() {
+        let p = OpenParams { codec: Codec::H265, format: PixelFormat::Bgrx,
+            width: 1920,height:1080,fps:60,bitrate_bps:20_000_000,cuda:false,
+            bit_depth:8,hdr:false,chroma:ChromaFormat::Yuv420,cursor_blend:false,
+            slices:1,full_range:false };
+        assert!(live_eligible(&p));
+        assert!(live_eligible(&OpenParams { codec: Codec::H264, width:1280,height:720,bitrate_bps:10_000_000,..p }));
+        for unsupported in [
+            OpenParams { bit_depth:10,..p }, OpenParams { hdr:true,..p },
+            OpenParams { chroma:ChromaFormat::Yuv444,..p },
+            OpenParams { full_range:true,..p },OpenParams { fps:120,..p },
+            OpenParams { width:2560,height:1440,..p },
+            OpenParams { bitrate_bps:19_999_999,..p },OpenParams { codec:Codec::Av1,..p },
+            OpenParams { cuda:true,..p },OpenParams { cursor_blend:true,..p },
+        ] { assert!(!live_eligible(&unsupported)); }
+    }
+
+    #[test]
+    fn kait2en_selftest_sidecar_single_live_lease() {
+        let one = LiveLease::acquire().unwrap();
+        assert!(LiveLease::acquire().is_err());
+        drop(one);
+        assert!(LiveLease::acquire().is_ok());
     }
 }

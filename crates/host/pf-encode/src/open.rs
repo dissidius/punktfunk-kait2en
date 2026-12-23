@@ -48,6 +48,13 @@ pub fn track_session(inner: Box<dyn Encoder>, backend: &'static str) -> Box<dyn 
             vendor_id: 0,
             backend,
         }
+    } else if backend == "t2-sidecar" {
+        pf_gpu::ActiveGpu {
+            id: "t2-sidecar".into(),
+            name: "Apple T2 Sidecar".into(),
+            vendor_id: 0x106b,
+            backend,
+        }
     } else {
         match pf_gpu::selected_gpu() {
             Some(sel) => pf_gpu::ActiveGpu {

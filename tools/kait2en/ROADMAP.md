@@ -13,7 +13,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 17: Intel-first happy path hardware-validated; AMD native H.26x verified, physical failover untested; persistent activation confirmed; true HDR/4:4:4 not negotiated |
-| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1 validated: B3/B4 H.264+HEVC synthetic bitstreams and forced-keyframe recovery; Stage 2 B5 native package transport implemented, CI/hardware pending; live resolver unchanged |
+| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1 B3/B4 and Stage 2 B5 native package H.264+HEVC validated; Stage 3 B6 opt-in live CPU-capture Sidecar route implemented, CI and live client validation pending |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
 
@@ -711,3 +711,41 @@ Next gate: package self-test then live Encoder integration with explicit
 opt-in, bounded async pacing and correct fallback, followed by actual
 streaming/reconnect/thermal/comparative power tests. No automatic
 Sidecar selection or production priority change.
+
+## PF-06 B5 package transport validated / B6 live integration (2026-12-23)
+
+Build 18 5198aaa: Fedora CI success, exact RPM set installed and
+Build 17/official rollback verified. Host ready after two transient
+startup connection refusals, headless and Intel-first flags present.
+PF06-SIDECAR-B5-NATIVE-20261223-013017-t32nnN.tar.gz: 180/180 matched
+pictures on both H.264 and HEVC at 1920x1080@60, 20 Mbps, native exit 0.
+Independent software decode (ffmpeg -xerror) passes for all 360
+pictures; ffprobe frame metadata shows keyframes at 0 and 73 in each
+stream. H.264 High and HEVC Main, yuv420p 8-bit; colour metadata not
+established by the synthetic test. H.264 4429065 bytes / 3085.779 ms;
+HEVC 3741164 bytes / 3081.530 ms. Both kernel sessions open and close
+without reported detach or queue error. B5 complete, not yet live.
+
+B6: optional host-only PUNKTFUNK_KAIT2EN_SIDECAR=1, Linux x86_64,
+Auto preference only plus exact sysfs discovery; unrequested Auto
+remains Intel-first with AMD startup fallback. Resolve Sidecar before
+Welcome: H.264/HEVC only, no PyroWave/AV1, 8-bit studio BT.709 SDR,
+4:2:0, CPU RGB capture, no encoder cursor overlay or GPU import.
+Explicit other encoder preferences are honoured. The live adapter
+uses bounded 4 unmatched hardware frames, max 8 owed/detached AUs,
+monotonic distinct V4L2 tags irrespective of repeated source PTS,
+RGB to NV12 2x2 box CSC, paced inputs, no in-place rate adjustment
+unless unchanged, checked force-keyframe output, bounded drain and
+reset; one live Sidecar session per host process. Actual backend
+telemetry reports Apple T2 Sidecar. For now eligible modes are
+720p60 >=10Mbps and 1080p60 >=20Mbps actual encoder bitrate, up to
+the driver's 100Mbps control limit. Above the B3/B4 tested rates
+requires live validation. The client wire budget includes FEC/audio,
+so use 15Mbps and 30Mbps respectively in the client. Other modes,
+busy device or open error fall back to selected native VAAPI on CPU
+capture with the already-negotiated stream format. No in-session
+transparent switch claimed. On an encode stall, existing host reset
+ladder applies; no hardware reset. Colour and live cadence unproven.
+Unit tests cover CSC, explicit mode gate, lease and resolver caps;
+Fedora CI compile and hardware tests pending. B6 is a temporary live
+experiment; no client UI settings and no change to normal selection.

@@ -119,7 +119,7 @@ mod sw;
 mod vaapi_native;
 #[cfg(target_os = "linux")]
 pub use vaapi_native::kait2en_vaapi_selftest;
-// Isolated T2 Sidecar transport diagnostic; not a live resolver backend.
+// Opt-in T2 Sidecar transport, using CPU RGB capture.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "enc/linux/t2_sidecar.rs"]
 mod t2_sidecar;
