@@ -901,3 +901,56 @@ local RPMs, preserves existing configuration, checks readiness and
 packages the installer transcript as a tar.gz (no configuration files).
 Next: install, run the upstream H.264 quality probe, then 20 Mbps live
 A/B and regression validation. Sidecar remains explicit opt-in.
+
+### Build 23 hardware acceptance — 2026-12-24
+
+Installation transcript verifies both ZIPs and package manifests; five installed
+RPMs upgraded, host ready, original signed RPMs and Build 22 rollback preserved.
+Startup probes H.264, HEVC and HEVC Main10 all passed on Intel; AMD not probed.
+The live export (00:27–00:44 local) records 11 negotiated/finished sessions:
+2 H.264, 6 HEVC 8-bit, 3 PyroWave. All session GPU decisions selected Intel
+renderD128; PyroWave workers also logged Intel UHD 630. No host ERROR lines.
+31,293 units sent, zero recorded stream-side drops (not a client packet-loss
+measurement). Six exclusive group departures were pre-blanked, repaired and
+global power restored; five power-cycle events (four eDP-1, one eDP-1 + DP-10).
+Five final idle transitions closed Mutter EIS, restored the local RawMic default
+and restored the speaker sink. 7,058 input datagrams, zero reported invalid,
+undecoded or dropped at ingress. Nine libei capability warnings and five portal
+proxy-cache warnings occurred during input setup/topology changes; no user
+reported functional impact. Mic datagram count zero: live microphone uplink
+not validated by this export. User reports docked/undocked headless, scaling,
+input/audio, H.264, HEVC and PyroWave working; no visible H.264 degradation.
+All logged resolutions 1920x1080@60, scale 1.0; exhaustive fractional scaling,
+live HDR/Main10/4:4:4 and actual AMD automatic failover remain follow-ups.
+Most first packet bringups 0.4–1.4 s; one 3.632 s (display acquisition dominated).
+PyroWave fixed 0.5 bpp resolved at the 60 Mbps cap despite client requesting
+20 Mbps; 20 all-intra recovery requests were ignored as designed. Not a
+verified 20 Mbps transport test. H.264/HEVC negotiated 20 Mbps, native 16.946 Mbps.
+
+Seven native 120-frame offline quality cases passed. The optional FFmpeg Intel
+reference passed; AMD reference decoded 120 pictures but Fedora trace_headers
+failed after showing the expected full-range SPS. Independent decoding of all
+18 archived B22/B23 streams reproduced the same 120 source pictures; source
+SHA256 0aae97d23f80759fd51e04ae01dedd73f7f24656011b67f57345fce885e413fd.
+Both FFmpeg reference bitstreams were byte-identical between builds. Fedora
+FFmpeg 9's reported ~20 dB metrics are not comparable; independently recomputed
+with FFmpeg 7.1.6, explicit 1/60 time base, frame-index timestamps, same source
+and range. Figures below are objective synthetic metrics, not gameplay PSNR.
+
+| Native case | B22 PSNR | B23 PSNR | B22 Mbps | B23 Mbps | B23 SSIM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Intel LP VBV1 full | 33.552 | 40.518 | 16.928 | 13.814 | 0.968197 |
+| Intel full VBV1 full | 33.216 | 36.626 | 16.947 | 4.398 | 0.955933 |
+| Intel LP VBV4 full | 41.335 | 41.393 | 16.950 | 15.248 | 0.969724 |
+| Intel full VBV4 full | 42.134 | 42.619 | 17.046 | 16.922 | 0.972193 |
+| AMD full VBV1 full | 39.100 | 39.541 | 14.689 | 14.815 | 0.968156 |
+| Intel LP VBV1 studio | 34.272 | 41.741 | 16.926 | 14.008 | 0.974521 |
+| AMD full VBV1 studio | 40.202 | 40.655 | 14.644 | 14.671 | 0.973935 |
+
+Intel default LP VBR quality +6.966 dB at 18.4% lower average bitrate; no
+reason to force VBV4 or change Intel-first policy. Full VBR VBV1 undershot
+the synthetic budget; investigate if it becomes a live quality problem.
+Accept Build 23 as the current tested working baseline for this hardware
+and coverage; retain rollback. Do not claim universal validation.
+PF-06 Sidecar remains experimental; resume isolated driver/transport
+investigation separately, not by changing stable GPU routing.
