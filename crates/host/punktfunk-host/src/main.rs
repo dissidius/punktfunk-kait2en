@@ -509,7 +509,7 @@ fn startup(args: &[String]) {
 }
 
 fn real_main() -> Result<()> {
-    // The isolated hardware diagnostic does not initialize the serving host.
+    // Isolated hardware diagnostics do not initialize the serving host.
     #[cfg(target_os = "linux")]
     {
         let args = launch_args();
@@ -519,6 +519,13 @@ fn real_main() -> Result<()> {
                 "usage: punktfunk-host vaapi-selftest RENDER_NODE h264|hevc|hevc10"
             );
             return pf_encode::kait2en_vaapi_selftest(&args[1], &args[2]);
+        }
+        if args.first().map(String::as_str) == Some("vaapi-quality-probe") {
+            anyhow::ensure!(
+                args.len() == 4,
+                "usage: punktfunk-host vaapi-quality-probe RENDER_NODE BGRX_INPUT H264_OUTPUT"
+            );
+            return pf_encode::kait2en_vaapi_quality_probe(&args[1], &args[2], &args[3]);
         }
         #[cfg(target_arch = "x86_64")]
         if args.first().map(String::as_str) == Some("sidecar-selftest") {
@@ -977,3 +984,4 @@ mod tests {
         );
     }
 }
+

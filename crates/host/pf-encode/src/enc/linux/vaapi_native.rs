@@ -399,6 +399,95 @@ pub fn kait2en_vaapi_selftest(node: &str, profile: &str) -> Result<()> {
     Ok(())
 }
 
+/// Encode a fixed synthetic BGRx sequence on an explicit render node.
+pub fn kait2en_vaapi_quality_probe(node: &str, input: &str, output: &str) -> Result<()> {
+    use std::io::{Read, Write};
+
+    const WIDTH: u32 = 1920;
+    const HEIGHT: u32 = 1080;
+    const FPS: u32 = 60;
+    const FRAMES: u32 = 120;
+    const BITRATE: u64 = 16_946_000;
+    const FRAME_BYTES: usize = (WIDTH * HEIGHT * 4) as usize;
+
+    let node = std::fs::canonicalize(node).context("resolve explicit render node")?;
+    ensure!(
+        pf_gpu::enumerate()
+            .iter()
+            .any(|g| g.handle.render_node.as_deref() == Some(node.as_path())),
+        "{} is not an enumerated DRM render node",
+        node.display()
+    );
+    let mut input = std::fs::File::open(input).context("open synthetic input")?;
+    let meta = input.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() == FRAME_BYTES as u64 * u64::from(FRAMES),
+        "input must be exactly {FRAMES} tightly packed {WIDTH}x{HEIGHT} BGRx frames"
+    );
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .context("create new diagnostic bitstream")?;
+    let mut knobs = Knobs::from_env();
+    knobs.vaapi_dump = None;
+    let mut enc = NativeVaapiEncoder::open_on_node(
+        node,
+        Codec::H264,
+        WIDTH,
+        HEIGHT,
+        FPS,
+        BITRATE,
+        8,
+        ChromaFormat::Yuv420,
+        false,
+        false,
+        &knobs,
+    )?;
+    println!(
+        "PF05 QUALITY path={} low_power={} vbv_frames={} bitrate_bps={BITRATE}",
+        enc.node.display(),
+        enc.session.as_ref().is_some_and(|s| s.low_power()),
+        enc.params.vbv_frames
+    );
+    let mut frame = CapturedFrame {
+        provenance: Default::default(),
+        width: WIDTH,
+        height: HEIGHT,
+        pts_ns: 0,
+        format: PixelFormat::Bgrx,
+        payload: FramePayload::Cpu(vec![0; FRAME_BYTES]),
+        cursor: None,
+    };
+    let mut bytes = 0usize;
+    let start = std::time::Instant::now();
+    for i in 0..FRAMES {
+        frame.pts_ns = u64::from(i) * 1_000_000_000 / u64::from(FPS);
+        if let FramePayload::Cpu(buf) = &mut frame.payload {
+            input.read_exact(buf)?;
+        }
+        if i == FPS {
+            enc.request_keyframe();
+        }
+        enc.submit(&frame).with_context(|| format!("submit frame {i}"))?;
+        let au = enc
+            .poll()
+            .with_context(|| format!("collect frame {i}"))?
+            .with_context(|| format!("no AU for frame {i}"))?;
+        ensure!(!au.data.is_empty(), "empty AU for frame {i}");
+        ensure!(i != 0 && i != FPS || au.keyframe, "missing keyframe at {i}");
+        output.write_all(&au.data)?;
+        bytes += au.data.len();
+    }
+    output.flush()?;
+    drop(enc);
+    println!(
+        "PF05 QUALITY PASS frames={FRAMES} bytes={bytes} elapsed={:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
 fn kait2en_selftest_profile(profile: &str) -> Result<(Codec, u8)> {
     match profile {
         "h264" => Ok((Codec::H264, 8)),
@@ -2058,3 +2147,4 @@ mod tests {
         assert_ne!(edge, Some(w as usize / 2), "the driver reads it right now");
     }
 }
+
