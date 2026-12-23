@@ -24,6 +24,9 @@ pf-zerocopy = { path = "../pf-zerocopy" }
 anyhow = "1"
 tracing = "0.1"
 
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 # A test writer for the VAAPI and Windows live tests (`with_test_writer().try_init()`).
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -254,6 +254,10 @@ impl InputInjector for MouseLayer {
     fn clear_locks(&mut self, locks: u32) -> Result<()> {
         self.inner.clear_locks(locks)
     }
+
+    fn is_direct_mutter(&self) -> bool {
+        self.inner.is_direct_mutter()
+    }
 }
 
 #[cfg(test)]

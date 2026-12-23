@@ -1,0 +1,134 @@
+name: KaiT2en Fedora 45 validation
+on:
+  push:
+    branches:
+      - kait2en
+      - 'fix/mutter-*'
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'ci/**'
+      - 'packaging/**'
+      - 'scripts/**'
+      - 'web/**'
+      - 'sdk/**'
+      - '.github/workflows/kait2en-fedora45.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: kait2en-fedora45-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  fedora:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compute cache keys after checkout
+        id: cache-keys
+        env:
+          BUILDER_CACHE_KEY: fedora45-x86_64-v1-${{ hashFiles('ci/fedora-rpm.Dockerfile', 'ci/bun.env', 'ci/install-bun.sh', 'ci/rustup.env', 'ci/install-rustup.sh', 'ci/cargo-config-mold.toml', 'rust-toolchain.toml') }}
+          DEPS_CACHE_KEY: fedora45-x86_64-v1-${{ hashFiles('ci/fedora-rpm.Dockerfile', 'ci/bun.env', 'ci/install-bun.sh', 'ci/rustup.env', 'ci/install-rustup.sh', 'ci/cargo-config-mold.toml', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'web/bun.lock', 'sdk/bun.lock') }}
+        run: |
+          echo "builder=$BUILDER_CACHE_KEY" >> "$GITHUB_OUTPUT"
+          echo "deps=$DEPS_CACHE_KEY" >> "$GITHUB_OUTPUT"
+      - name: Restore Fedora builder image
+        id: builder-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ runner.temp }}/pf-builder.tar.zst
+          key: pf-builder-${{ steps.cache-keys.outputs.builder }}
+      - name: Load cached Fedora toolchain
+        if: steps.builder-cache.outputs.cache-hit == 'true'
+        run: zstd -dc "$RUNNER_TEMP/pf-builder.tar.zst" | docker load
+      - name: Build Fedora 45 toolchain
+        if: steps.builder-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          context="$(mktemp -d)"
+          cp -a ci/. "$context/"
+          # Upstream CI's package mirror is private to its LAN.
+          printf '#!/bin/sh\nexit 0\n' > "$context/pkg-mirror.sh"
+          toolchain="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          test -n "$toolchain"
+          docker build --build-arg FEDORA_VERSION=45 \
+            --build-arg RUST_TOOLCHAIN="$toolchain" \
+            -f "$context/fedora-rpm.Dockerfile" -t kait2en-pf-rpm "$context"
+          rm -rf "$context"
+          docker save kait2en-pf-rpm | zstd -T0 -3 -o "$RUNNER_TEMP/pf-builder.tar.zst"
+      - name: Save Fedora builder image
+        if: steps.builder-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ runner.temp }}/pf-builder.tar.zst
+          key: pf-builder-${{ steps.cache-keys.outputs.builder }}
+      - name: Remove temporary image archive
+        run: rm -f "$RUNNER_TEMP/pf-builder.tar.zst"
+      - name: Restore Cargo, Bun and compiler caches
+        id: deps-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ runner.temp }}/pf-cache
+          key: pf-deps-${{ steps.cache-keys.outputs.deps }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            pf-deps-${{ steps.cache-keys.outputs.deps }}-
+            pf-deps-${{ steps.cache-keys.outputs.builder }}-
+      - name: Prepare cache directories
+        run: mkdir -p "$RUNNER_TEMP/pf-cache/"{cargo-registry,cargo-git,bun,sccache}
+      - name: Check Mutter code and run host tests
+        run: |
+          docker run --rm \
+            -v "$RUNNER_TEMP/pf-cache/cargo-registry:/usr/local/cargo/registry" \
+            -v "$RUNNER_TEMP/pf-cache/cargo-git:/usr/local/cargo/git" \
+            -v "$RUNNER_TEMP/pf-cache/bun:/cache/bun" \
+            -v "$RUNNER_TEMP/pf-cache/sccache:/cache/sccache" \
+            -e BUN_INSTALL_CACHE_DIR=/cache/bun -e SCCACHE_DIR=/cache/sccache \
+            -e SCCACHE_CACHE_SIZE=2G -e RUSTC_WRAPPER=sccache -e CARGO_INCREMENTAL=0 \
+            -v "$GITHUB_WORKSPACE:/src" -w /src kait2en-pf-rpm \
+            bash -ec 'git config --global --add safe.directory /src
+            rustfmt --edition 2024 --check crates/host/pf-vdisplay/src/vdisplay/linux/mutter.rs
+            cargo test --locked -p pf-vdisplay --lib
+            cargo test --locked -p pf-inject --lib service::tests
+            cargo test --locked -p pf-audio --lib linux::stream_sink::tests
+            cargo test --locked -p pf-gpu --lib kait2en_render_node
+            cargo test --locked -p pf-encode --lib kait2en_selftest
+            cargo test --locked -p pf-libva --lib'
+      - name: Build experimental RPM set
+        run: |
+          docker run --rm -e GITHUB_RUN_NUMBER \
+            -v "$RUNNER_TEMP/pf-cache/cargo-registry:/usr/local/cargo/registry" \
+            -v "$RUNNER_TEMP/pf-cache/cargo-git:/usr/local/cargo/git" \
+            -v "$RUNNER_TEMP/pf-cache/bun:/cache/bun" \
+            -v "$RUNNER_TEMP/pf-cache/sccache:/cache/sccache" \
+            -e BUN_INSTALL_CACHE_DIR=/cache/bun -e SCCACHE_DIR=/cache/sccache \
+            -e SCCACHE_CACHE_SIZE=2G -e RUSTC_WRAPPER=sccache -e CARGO_INCREMENTAL=0 \
+            -v "$GITHUB_WORKSPACE:/src" -w /src kait2en-pf-rpm \
+            bash ci/kait2en-rpm.sh
+      - name: Prepare dependency cache for saving
+        if: always() && !cancelled() && steps.deps-cache.outcome == 'success'
+        run: |
+          mkdir -p "$RUNNER_TEMP/pf-cache"
+          sudo chmod -R a+rX "$RUNNER_TEMP/pf-cache"
+          du -sh "$RUNNER_TEMP/pf-cache/"* || true
+      - name: Save dependency cache
+        if: always() && !cancelled() && steps.deps-cache.outcome == 'success'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ runner.temp }}/pf-cache
+          key: pf-deps-${{ steps.cache-keys.outputs.deps }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Upload experimental RPMs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: punktfunk-kait2en-fedora45-${{ github.sha }}
+          path: |
+            dist/*.rpm
+            dist/SHA256SUMS
+            dist/PACKAGES.txt
+          if-no-files-found: error
+          retention-days: 14

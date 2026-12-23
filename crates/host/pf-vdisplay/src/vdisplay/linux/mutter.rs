@@ -63,6 +63,55 @@ const CURSOR_EMBEDDED: u32 = 1;
 /// `RecordVirtual` take the lock while the doomed session still stands.
 static TOPOLOGY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+// The opt-in exclusive layout belongs to the group, not its first session.
+// Membership changes and repairs are serialized by TOPOLOGY_LOCK.
+#[derive(Default)]
+struct HeadlessGroup {
+    members: Vec<String>,
+    repair: bool,
+    power: Option<TransitionPower>,
+}
+
+impl HeadlessGroup {
+    fn join(&mut self, connector: &str) {
+        if !self.members.iter().any(|c| c == connector) {
+            self.members.push(connector.to_owned());
+        }
+    }
+
+    fn can_preblank(&self, connector: &str) -> bool {
+        self.power.is_none()
+            && !self.repair
+            && self.members.len() > 1
+            && self.members.iter().any(|c| c == connector)
+    }
+
+    fn leave(&mut self, connector: &str) {
+        let before = self.members.len();
+        self.members.retain(|c| c != connector);
+        if self.members.len() != before {
+            self.repair = !self.members.is_empty();
+        }
+    }
+}
+
+static HEADLESS_GROUP: std::sync::Mutex<HeadlessGroup> = std::sync::Mutex::new(HeadlessGroup {
+    members: Vec::new(),
+    repair: false,
+    power: None,
+});
+
+fn headless_group() -> std::sync::MutexGuard<'static, HeadlessGroup> {
+    HEADLESS_GROUP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn headless_opt_in() -> bool {
+    matches!(
+        std::env::var("PUNKTFUNK_MUTTER_HEADLESS_POWER_CYCLE").as_deref(),
+        Ok("1")
+    )
+}
+
 /// The connector of the first session's virtual monitor, once identified. `None` while a new
 /// first session brings its monitor up. A tablet pin ([`map_tablet`]) maps onto it.
 static STREAMED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -421,7 +470,8 @@ fn session_thread(
         // Only the first display of the group applies the topology. Mutter lays a new set of
         // monitors out from scratch, lighting monitors the topology turned off, so a later
         // display re-applies the layout from before its RecordVirtual, itself at the row's end.
-        let want_config = first_in_group && topo_policy;
+        let inherited_headless = headless_opt_in() && !headless_group().members.is_empty();
+        let want_config = first_in_group && topo_policy && !inherited_headless;
         let exclusive = matches!(topo, Topology::Exclusive);
         // Pre-virtual snapshot: the new connector is "present now, absent
         // then". Taken even when we will not touch topology (scale
@@ -514,7 +564,7 @@ fn session_thread(
                                 "mutter: virtual output not made primary — streaming continues, but the desktop may render on the physical monitor"
                             ),
                         }
-                    } else if topo_policy {
+                    } else if topo_policy || inherited_headless {
                         let build = |vmode: &str, size, scale| {
                             beside_config(&pre, &state, &vconn, vmode, size, scale)
                         };
@@ -548,6 +598,26 @@ fn session_thread(
         // auto-revert of a sibling's temporary config) must finish before
         // the lock drops. Cheap when already quiet: one read + 150 ms.
         settle_topology(tracked.as_ref().map(|(dc, _, _)| dc), None).await;
+        if let Some((dc, _, vconn)) = &tracked {
+            if headless_opt_in() && !dark && (inherited_headless || (want_config && exclusive)) {
+                if let Ok(state) = get_state(dc).await {
+                    let mut expected = headless_group().members.clone();
+                    expected.push(vconn.clone());
+                    if group_owns_virtuals(&state, &expected)
+                        && (inherited_headless || virtual_only(&state))
+                    {
+                        headless_group().join(vconn);
+                        if inherited_headless {
+                            if let Err(e) = repair_headless_group(dc, &expected, &stop).await {
+                                tracing::warn!(error = %format!("{e:#}"), "mutter: headless group join repair failed");
+                            }
+                        } else if let Err(e) = cycle_headless_power(dc, &stop).await {
+                            tracing::warn!(error = %format!("{e:#}"), "mutter: headless power cycle failed");
+                        }
+                    }
+                }
+            }
+        }
         drop(topology_guard);
 
         // Keep `session` (and its zbus connection) alive. Every ~5 s
@@ -565,6 +635,31 @@ fn session_thread(
         while !stop.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(200)).await;
             ticks = ticks.wrapping_add(1);
+            // The leaver has completed Stop, closed its connection and settled the topology.
+            // A survivor owns the proxy that applies the replacement temporary config.
+            if let Some((dc, _, vconn)) = &tracked {
+                if headless_group().repair {
+                    if let Ok(_guard) = TOPOLOGY_LOCK.try_lock() {
+                        let members = {
+                            let mut group = headless_group();
+                            if !stop.load(Ordering::Relaxed)
+                                && group.repair
+                                && group.members.contains(vconn)
+                            {
+                                group.repair = false;
+                                Some(group.members.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(members) = members {
+                            if let Err(e) = repair_headless_group(dc, &members, &stop).await {
+                                tracing::warn!(error = %format!("{e:#}"), "mutter: headless group leave repair failed");
+                            }
+                        }
+                    }
+                }
+            }
             if ticks % 25 == 0 {
                 if let Some((dc, _, vconn)) = &tracked {
                     persist_scale_change(dc, vconn, &screen, mode, &mut known).await;
@@ -581,6 +676,24 @@ fn session_thread(
         // reverts once the output and our DisplayConfig proxy close.
         // Hold TOPOLOGY_LOCK until settle: the next create often follows.
         let _topology_guard = TOPOLOGY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Blank before Stop, not during the compositor's rebuild. Keep the lease
+        // until a survivor has restored the exclusive layout (or the group is empty).
+        if let Some((dc, _, vconn)) = &tracked {
+            let members = {
+                let group = headless_group();
+                group.can_preblank(vconn).then(|| group.members.clone())
+            };
+            if let Some(members) = members {
+                match TransitionPower::begin(dc, &members).await {
+                    Ok(Some(power)) => headless_group().power = Some(power),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "mutter: pre-blank unavailable; using existing headless repair"
+                    ),
+                }
+            }
+        }
         let _ = session.rd_session.call_method("Stop", &()).await;
         let vconn = tracked.as_ref().map(|(_, _, v)| v.clone());
         let mut current = streamed();
@@ -593,6 +706,31 @@ fn session_thread(
         drop(tracked);
         drop(session);
         settle_topology(None, vconn.as_deref()).await;
+        if let Some(vconn) = &vconn {
+            let last_power = {
+                let mut group = headless_group();
+                group.leave(vconn);
+                if group.members.is_empty() {
+                    group.power.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(power) = last_power {
+                // A rapid second disconnect can leave no thread to repair the group.
+                match display_config().await {
+                    Ok(dc) => {
+                        if let Err(e) = power.finish(&dc).await {
+                            tracing::warn!(error = %format!("{e:#}"), "mutter: last-client power restore failed");
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "mutter: last-client power restore deferred to watchdog"
+                    ),
+                }
+            }
+        }
         if let Some((seq, names)) = asleep {
             // Off this thread: the sleep and its wake watch build runtimes of their own.
             crate::topology_journal::sleep_later(crate::Compositor::Mutter.id(), names);
@@ -641,6 +779,280 @@ fn set_power_save(mode: i32) -> Result<()> {
             .await
             .context("set PowerSaveMode")
     })
+}
+
+// The workaround is opt-in: PowerSaveMode affects the entire Mutter desktop.
+async fn cycle_headless_power(dc: &zbus::Proxy<'_>, stop: &AtomicBool) -> Result<()> {
+    if !headless_opt_in() {
+        return Ok(());
+    }
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let state = get_state(dc).await?;
+    let Some(connectors) = exclusive_physical_connectors(&state) else {
+        tracing::debug!("mutter: headless power cycle skipped (layout not virtual-only)");
+        return Ok(());
+    };
+    let root = std::path::Path::new("/sys/class/drm");
+    if !physical_outputs_still_on(root, &connectors)
+        || dc.get_property::<i32>("PowerSaveMode").await? != POWER_SAVE_ON
+        || stop.load(Ordering::Relaxed)
+    {
+        return Ok(());
+    }
+
+    tracing::info!(
+        ?connectors,
+        "mutter: cycling power for exclusive virtual layout"
+    );
+    let off = dc.set_property("PowerSaveMode", POWER_SAVE_OFF).await;
+    if off.is_ok() {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    // Restore the global power state even if the off request fails or Stop arrives.
+    dc.set_property("PowerSaveMode", POWER_SAVE_ON)
+        .await
+        .context("restore PowerSaveMode")?;
+    off.context("set PowerSaveMode off")?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if physical_outputs_still_on(root, &connectors) {
+        tracing::warn!("mutter: physical outputs still on after headless power cycle");
+    }
+    Ok(())
+}
+
+fn virtual_only(state: &CurrentState) -> bool {
+    !state.2.is_empty()
+        && state
+            .2
+            .iter()
+            .all(|l| !l.5.is_empty() && l.5.iter().all(|spec| is_virtual_connector(&spec.0)))
+}
+
+// Never omit a live virtual output, or take over a virtual output from another application.
+fn group_owns_virtuals(state: &CurrentState, members: &[String]) -> bool {
+    let live: HashSet<&str> = state
+        .1
+        .iter()
+        .filter(|m| is_virtual_connector(&m.0 .0))
+        .map(|m| m.0 .0.as_str())
+        .collect();
+    !members.is_empty() && live == members.iter().map(String::as_str).collect()
+}
+
+// The user-systemd watchdog is independent of the host process and restores global
+// power if the host dies or loses its D-Bus connection during the transition.
+// No shell hooks or persistent units: only one transient timer per guarded departure.
+struct TransitionPower {
+    unit: String,
+}
+
+impl TransitionPower {
+    async fn begin(dc: &zbus::Proxy<'_>, members: &[String]) -> Result<Option<Self>> {
+        let state = get_state(dc).await?;
+        let Some(connectors) = exclusive_physical_connectors(&state) else {
+            return Ok(None);
+        };
+        if !group_owns_virtuals(&state, members)
+            || physical_output_power(std::path::Path::new("/sys/class/drm"), &connectors)
+                != Some(false)
+            || dc.get_property::<i32>("PowerSaveMode").await? != POWER_SAVE_ON
+        {
+            return Ok(None);
+        }
+
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unit = format!(
+            "punktfunk-headless-recovery-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let status = std::process::Command::new("/usr/bin/timeout")
+            .args([
+                "4s",
+                "/usr/bin/systemd-run",
+                "--user",
+                "--collect",
+                "--on-active=22s",
+                "--unit",
+                &unit,
+                "/usr/bin/busctl",
+                "--user",
+                "--timeout=5s",
+                "set-property",
+                BUS_DC,
+                "/org/gnome/Mutter/DisplayConfig",
+                BUS_DC,
+                "PowerSaveMode",
+                "i",
+                "0",
+            ])
+            .output()
+            .context("arm headless transition recovery timer")?;
+        if !status.status.success() {
+            bail!(
+                "headless recovery timer failed: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        let power = Self { unit };
+        if let Err(e) = dc.set_property("PowerSaveMode", POWER_SAVE_OFF).await {
+            let _ = power.finish(dc).await;
+            return Err(e).context("pre-blank headless transition");
+        }
+        tracing::info!(
+            ?members,
+            "mutter: pre-blanked exclusive group before departure"
+        );
+        Ok(Some(power))
+    }
+
+    async fn finish(self, dc: &zbus::Proxy<'_>) -> Result<()> {
+        // Leave the independent recovery timer armed on any failed restore.
+        dc.set_property("PowerSaveMode", POWER_SAVE_ON)
+            .await
+            .context("restore headless transition power")?;
+        let timer = format!("{}.timer", self.unit);
+        let cancelled = std::process::Command::new("/usr/bin/timeout")
+            .args(["4s", "/usr/bin/systemctl", "--user", "stop", &timer])
+            .output();
+        if !cancelled.is_ok_and(|o| o.status.success()) {
+            tracing::warn!("mutter: headless recovery timer could not be cancelled");
+        }
+        tracing::info!("mutter: restored global power after exclusive group transition");
+        Ok(())
+    }
+}
+
+// A survivor owns the configuration proxy. Always release our temporary global
+// blank, even if the layout repair failed or this survivor is stopping.
+async fn repair_headless_group(
+    dc: &zbus::Proxy<'_>,
+    members: &[String],
+    stop: &AtomicBool,
+) -> Result<()> {
+    let result = restore_group_layout(dc, members, stop).await;
+    let power = headless_group().power.take();
+    if let Some(power) = power {
+        power.finish(dc).await?;
+    }
+    result?;
+    cycle_headless_power(dc, stop).await
+}
+
+// Apply only after a settled join or leave, using a surviving session's own proxy.
+async fn restore_group_layout(
+    dc: &zbus::Proxy<'_>,
+    members: &[String],
+    stop: &AtomicBool,
+) -> Result<()> {
+    let state = get_state(dc).await?;
+    if stop.load(Ordering::Relaxed) || !group_owns_virtuals(&state, members) {
+        return Ok(());
+    }
+    if !virtual_only(&state) {
+        let primary = state
+            .2
+            .iter()
+            .filter(|l| l.4)
+            .flat_map(|l| l.5.iter())
+            .find(|spec| members.contains(&spec.0))
+            .map(|spec| spec.0.as_str())
+            .unwrap_or(&members[0]);
+        let (mode, width, _) =
+            current_mode(&state, primary).context("headless survivor has no mode")?;
+        let scale = logical_scale(&state, primary).unwrap_or(1.0);
+        let config = build_exclusive_config(&state, primary, &mode, width, scale);
+        if config.iter().map(|l| l.5.len()).sum::<usize>() != members.len() {
+            bail!("headless group has an unconfigured virtual monitor");
+        }
+        let _: () = dc
+            .call(
+                "ApplyMonitorsConfig",
+                &(
+                    state.0,
+                    APPLY_TEMPORARY,
+                    config,
+                    HashMap::<String, Value<'static>>::new(),
+                ),
+            )
+            .await
+            .context("restore exclusive virtual group")?;
+        tracing::info!(
+            ?members,
+            "mutter: restored exclusive virtual group after topology change"
+        );
+        settle_topology(Some(dc), None).await;
+    }
+    Ok(())
+}
+
+// Only a virtual-only desktop with at least one known physical output may be cycled.
+fn exclusive_physical_connectors(state: &CurrentState) -> Option<Vec<&str>> {
+    if !virtual_only(state) {
+        return None;
+    }
+    let physicals: Vec<_> = state
+        .1
+        .iter()
+        .filter(|m| !is_virtual_connector(&m.0 .0))
+        .map(|m| m.0 .0.as_str())
+        .collect();
+    (!physicals.is_empty()).then_some(physicals)
+}
+
+// Match all physical heads against Mutter's snapshot; refuse an unknown connected
+// connector, duplicate names, or an untested driver. The T2 Touch Bar is not a desktop head.
+fn physical_outputs_still_on(root: &std::path::Path, connectors: &[&str]) -> bool {
+    physical_output_power(root, connectors) == Some(true)
+}
+
+// None means the physical state could not be verified, not that the heads are off.
+fn physical_output_power(root: &std::path::Path, connectors: &[&str]) -> Option<bool> {
+    use std::fs;
+    let inspect = || -> Option<bool> {
+        let mut seen = Vec::new();
+        let mut any_on = false;
+        for entry in fs::read_dir(root).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let Some((card, output)) = name.to_str()?.split_once('-') else {
+                continue;
+            };
+            if !card.starts_with("card") || !entry.path().join("status").is_file() {
+                continue;
+            }
+            if fs::read_to_string(entry.path().join("status")).ok()?.trim() != "connected" {
+                continue;
+            }
+            let driver = fs::canonicalize(root.join(card).join("device/driver")).ok()?;
+            let driver = driver.file_name()?.to_str()?;
+            if driver == "t2bdrm" {
+                continue;
+            }
+            if !matches!(driver, "i915" | "amdgpu")
+                || !connectors.contains(&output)
+                || seen.iter().any(|s: &String| s == output)
+            {
+                return None;
+            }
+            seen.push(output.to_owned());
+            let enabled = fs::read_to_string(entry.path().join("enabled")).ok()?;
+            let dpms = fs::read_to_string(entry.path().join("dpms")).ok()?;
+            match (enabled.trim(), dpms.trim()) {
+                ("disabled", "Off") => {}
+                ("enabled" | "disabled", "On" | "Standby" | "Suspend" | "Off") => {
+                    any_on = true;
+                }
+                _ => return None,
+            }
+        }
+        (seen.len() == connectors.len()).then_some(any_on)
+    };
+    inspect()
 }
 
 const BUS_IDLE: &str = "org.gnome.Mutter.IdleMonitor";
@@ -1071,11 +1483,8 @@ fn shell_pins_modes(version: &str) -> bool {
     major.is_some_and(|major| major >= MODES_SINCE)
 }
 
-/// Four-step handshake (module docs). `preferred_scale` is the client's
-/// remembered desktop scale, passed as the virtual mode's
-/// `preferred-scale` so Mutter creates the monitor already scaled
-/// (Mutter ≥ 48; older ignores unknown keys). Covers `extend`, where we
-/// never ApplyMonitorsConfig ourselves.
+/// RecordVirtual needs a usable scale before Mutter exposes the mode list.
+/// In extend mode this can be the only chance to set the scale.
 async fn connect(
     mode: Mode,
     hw_cursor: bool,
@@ -1106,7 +1515,15 @@ async fn connect(
                 Value::from(f64::from(mode.millihz()) / 1000.0),
             );
         }
-        if let Some(scale) = preferred_scale {
+        if let Some(want) = preferred_scale {
+            let scale = virtual_scale(want, mode.width, mode.height, &[]);
+            if (scale - want).abs() > 1e-3 {
+                tracing::info!(
+                    want,
+                    scale,
+                    "mutter: adjusted the virtual mode's preferred scale"
+                );
+            }
             vmode.insert("preferred-scale", Value::from(scale));
         }
         vmode.insert("is-preferred", Value::from(true));
@@ -1367,10 +1784,8 @@ async fn make_virtual_primary(
     apply_virtual(dc, mode, state, vconn, remembered_scale, what, build).await
 }
 
-/// Apply `build`'s config, given the new virtual monitor `vconn`'s mode id, its size and its
-/// scale. The scale is `remembered_scale` snapped to whole pixels, else the one Mutter derived
-/// from RecordVirtual's preferred scale; older Mutter stays at 1.0. A remembered scale Mutter
-/// refuses is retried at the derived one.
+/// Choose the scale against the selected mode, which can differ from the request.
+/// Keep a usable fallback for a compositor that rejects the first configuration.
 async fn apply_virtual(
     dc: &zbus::Proxy<'_>,
     mode: Mode,
@@ -1383,15 +1798,32 @@ async fn apply_virtual(
     let Some((vmode, w, h)) = virtual_mode(state, vconn, mode) else {
         bail!("virtual monitor {vconn} has no usable mode yet");
     };
-    let derived = logical_scale(state, vconn)
-        .filter(|s| s.is_finite() && *s > 0.0)
-        .unwrap_or(1.0);
-    let mut scale = match remembered_scale {
-        Some(want) if (want - derived).abs() > 1e-3 => {
-            snap_integral_scale(want, mode.width, mode.height)
-        }
-        _ => derived,
-    };
+    if w <= 0 || h <= 0 {
+        bail!("virtual monitor {vconn} has invalid dimensions {w}x{h}");
+    }
+    let supported = state
+        .1
+        .iter()
+        .find(|m| m.0 .0 == vconn)
+        .and_then(|m| m.1.iter().find(|md| md.0 == vmode))
+        .map(|md| md.5.as_slice())
+        .unwrap_or_default();
+    let choose = |want| virtual_scale(want, w as u32, h as u32, supported);
+    let shown = logical_scale(state, vconn).unwrap_or(1.0);
+    let want = remembered_scale.unwrap_or(shown);
+    let mut scale = choose(want);
+    let mut derived = choose(shown);
+    if (scale - derived).abs() <= 1e-3 {
+        derived = choose(1.0);
+    }
+    tracing::info!(
+        vconn,
+        w,
+        h,
+        want,
+        scale,
+        "mutter: selected virtual display scale"
+    );
     loop {
         let config = build(&vmode, (w, h), scale);
         let res: zbus::Result<()> = dc
@@ -1412,7 +1844,7 @@ async fn apply_virtual(
                     scale,
                     derived,
                     error = %format!("{e:#}"),
-                    "mutter: ApplyMonitorsConfig at the remembered scale failed — retrying at the derived scale"
+                    "mutter: ApplyMonitorsConfig failed — retrying with a fallback scale"
                 );
                 scale = derived;
             }
@@ -1578,17 +2010,49 @@ fn on_own_runtime<T: Send>(work: impl std::future::Future<Output = Result<T>> + 
     })
 }
 
-/// Snap `want` to a scale that gives the mode an integral logical size.
-/// Mutter rejects fractional scales where `width/scale` or `height/scale`
-/// is not an integer, and virtual monitors report no `supported-scales`.
-/// Searches nearby logical widths that keep the aspect; falls back to
-/// `want` (caller retries at derived). Pure, unit-tested.
-pub(crate) fn snap_integral_scale(want: f64, width: u32, height: u32) -> f64 {
-    if !want.is_finite() || want <= 0.0 {
+/// Prefer the selected mode's advertised scales. Without a list, keep a
+/// valid exact scale or step down by quarters until both axes divide evenly.
+fn virtual_scale(want: f64, width: u32, height: u32, supported: &[f64]) -> f64 {
+    if width == 0 || height == 0 || !want.is_finite() || want <= 0.0 {
         return 1.0;
     }
-    let (w, h) = (width as i64, height as i64);
-    let target = (w as f64 / want).round() as i64;
+    let integral = |scale: f64| {
+        [width, height].into_iter().all(|px| {
+            let logical = f64::from(px) / scale;
+            logical >= 1.0 && (logical - logical.round()).abs() < 1e-3
+        })
+    };
+    if let Some(scale) = supported
+        .iter()
+        .copied()
+        .filter(|s| s.is_finite() && *s > 0.0 && integral(*s))
+        .min_by(|a, b| {
+            (a - want)
+                .abs()
+                .total_cmp(&(b - want).abs())
+                .then(a.total_cmp(b))
+        })
+    {
+        return scale;
+    }
+    let exact = snap_integral_scale(want, width, height);
+    if (exact - want).abs() < 1e-6 && integral(exact) {
+        return exact;
+    }
+    (4..=16)
+        .rev()
+        .map(|q| f64::from(q) / 4.0)
+        .find(|&s| s <= want && integral(s))
+        .unwrap_or(1.0)
+}
+
+/// Recover an exact ratio from a rounded desktop scale.
+pub(crate) fn snap_integral_scale(want: f64, width: u32, height: u32) -> f64 {
+    if width == 0 || height == 0 || !want.is_finite() || want < 0.5 {
+        return 1.0;
+    }
+    let (w, h) = (i128::from(width), i128::from(height));
+    let target = (w as f64 / want).round() as i128;
     (target - 8..=target + 8)
         .filter(|lw| *lw >= 1 && (h * lw) % w == 0)
         .map(|lw| w as f64 / lw as f64)
@@ -2090,6 +2554,29 @@ mod tests {
     }
 
     #[test]
+    fn virtual_scale_checks_both_axes_before_recording() {
+        use super::virtual_scale;
+        assert_eq!(virtual_scale(2.25, 1920, 1080, &[]), 2.0);
+        assert_eq!(virtual_scale(2.25, 1080, 1920, &[]), 2.0);
+        assert_eq!(virtual_scale(2.25, 2160, 1080, &[]), 2.25);
+        assert_eq!(virtual_scale(1.5, 1366, 768, &[]), 1.0);
+        assert_eq!(virtual_scale(1.0, 1920, 1080, &[]), 1.0);
+        assert_eq!(virtual_scale(1.666_666_6, 3840, 2400, &[]), 3840.0 / 2304.0);
+    }
+
+    #[test]
+    fn virtual_scale_uses_the_selected_modes_list() {
+        use super::virtual_scale;
+        let scales = [f64::NAN, 0.0, 2.25, 2.0, 1.5, 1.0];
+        assert_eq!(virtual_scale(2.25, 1920, 1080, &scales), 2.0);
+        assert_eq!(virtual_scale(1.75, 1920, 1080, &scales), 1.5);
+        assert_eq!(virtual_scale(1.5, 1920, 1080, &[1.0]), 1.0);
+        assert_eq!(virtual_scale(1.5, 1920, 1080, &scales), 1.5);
+        assert_eq!(virtual_scale(f64::NAN, 1920, 1080, &[]), 1.0);
+        assert_eq!(virtual_scale(2.0, 0, 1080, &[]), 1.0);
+    }
+
+    #[test]
     fn snap_integral_scale_keeps_valid_scales_and_snaps_odd_ones() {
         // 1920/1.5 = 1280, 1080/1.5 = 720.
         assert_eq!(snap_integral_scale(1.5, 1920, 1080), 1.5);
@@ -2204,6 +2691,84 @@ mod tests {
         assert!(!cfg[1].4 && cfg[1].0 == 1246 && cfg[1].5[0].0 == "Meta-0");
         assert_eq!(cfg[1].5[0].1, "5120x1440");
         assert!(cfg.iter().all(|l| l.5.iter().all(|m| m.0 != "eDP-1")));
+    }
+
+    #[test]
+    fn headless_group_survives_either_disconnect_order() {
+        for first in ["Meta-0", "Meta-1"] {
+            let mut group = super::HeadlessGroup::default();
+            group.join("Meta-0");
+            group.join("Meta-1");
+            group.leave(first);
+            assert_eq!(group.members.len(), 1);
+            assert!(group.repair);
+            let last = group.members[0].clone();
+            group.leave(&last);
+            assert!(group.members.is_empty());
+            assert!(!group.repair);
+        }
+    }
+
+    #[test]
+    fn preblank_only_guards_a_departure_with_survivors() {
+        let mut group = super::HeadlessGroup::default();
+        group.join("Meta-0");
+        assert!(!group.can_preblank("Meta-0"));
+        group.join("Meta-1");
+        assert!(group.can_preblank("Meta-0"));
+        assert!(group.can_preblank("Meta-1"));
+        assert!(!group.can_preblank("Meta-2"));
+        group.repair = true;
+        assert!(!group.can_preblank("Meta-0"));
+        group.leave("Meta-0");
+        assert!(!group.can_preblank("Meta-1"));
+    }
+
+    #[test]
+    fn headless_group_requires_every_virtual_output_to_be_owned() {
+        let state = (
+            1u32,
+            vec![
+                mon("Meta-0", &[(1920, 1080)]),
+                mon("Meta-1", &[(1920, 1080)]),
+                mon("DP-8", &[(1920, 1080)]),
+            ],
+            vec![logical(0, &["Meta-0"]), logical(1920, &["Meta-1"])],
+            HashMap::new(),
+        );
+        assert!(super::group_owns_virtuals(
+            &state,
+            &["Meta-0".into(), "Meta-1".into()]
+        ));
+        assert!(!super::group_owns_virtuals(&state, &["Meta-0".into()]));
+        assert!(!super::group_owns_virtuals(&state, &[]));
+    }
+
+    #[test]
+    fn headless_power_cycle_requires_a_virtual_only_layout() {
+        let mut state = (
+            1u32,
+            vec![
+                mon("Meta-0", &[(1920, 1080)]),
+                mon("eDP-1", &[(3072, 1920)]),
+            ],
+            vec![logical(0, &["Meta-0"])],
+            HashMap::new(),
+        );
+        assert_eq!(
+            super::exclusive_physical_connectors(&state),
+            Some(vec!["eDP-1"])
+        );
+        state.1.push(mon("DP-8", &[(1920, 1080)]));
+        state.1.push(mon("DP-9", &[(1920, 1080)]));
+        assert_eq!(
+            super::exclusive_physical_connectors(&state),
+            Some(vec!["eDP-1", "DP-8", "DP-9"])
+        );
+        state.2.push(logical(1920, &["DP-8"]));
+        assert_eq!(super::exclusive_physical_connectors(&state), None);
+        state.2.clear();
+        assert_eq!(super::exclusive_physical_connectors(&state), None);
     }
 
     /// A further screen keeps every monitor the layout before it showed (one that was off stays

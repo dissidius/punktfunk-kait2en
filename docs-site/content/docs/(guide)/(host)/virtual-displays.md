@@ -162,6 +162,28 @@ host** or an answer for this device only:
 
 **Follow the host in everything** removes all of the device's own answers.
 
+### Experimental KaiT2en headless power cycle
+
+On an Intel Apple T2 Mac running GNOME, physical outputs can retain their last image
+after an exclusive virtual layout removes them from the desktop. The fork's experimental
+`PUNKTFUNK_MUTTER_HEADLESS_POWER_CYCLE=1` host environment variable requests a temporary
+Mutter power-off/on cycle after the initial exclusive configuration. Both undocked and
+docked Intel/AMD layouts are eligible: all logical monitors must be virtual, all connected
+desktop DRM outputs must match Mutter's snapshot and use i915 or amdgpu, and at least one
+must still be on. The Touch Bar's t2bdrm connector is ignored. Unknown connectors or drivers
+prevent the cycle. Disable the existing shell hook when testing this option.
+The manual power cycle was verified with eDP and two DisplayPort heads; this native
+implementation still requires hardware validation. The experimental exclusive layout now belongs to the virtual-display group: a surviving
+session reapplies a temporary virtual-only configuration after the departing session has
+closed and the compositor has settled. The last session releases the group; the normal
+Mutter restoration remains responsible for the physical desktop. On a supported, already-dark physical layout, the host attempts to blank the desktop
+before a non-final client departs, and restores global power after a surviving session
+has repaired the layout. A transient user-systemd recovery timer restores global power
+if the host fails during the transition. If the guard cannot be armed, the existing
+post-departure repair is used. Global power can be affected by local input or compositor
+changes, so this remains experimental, not a privacy guarantee. A repair may reflow
+remaining virtual heads. Automatic pre-blank hardware validation is pending.
+
 ## Two devices at once
 
 The first device to stream decides what your monitors do. A device that connects while another

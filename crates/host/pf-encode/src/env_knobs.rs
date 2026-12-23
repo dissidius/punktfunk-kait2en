@@ -79,6 +79,12 @@ impl Knobs {
         }
     }
 
+    /// Experimental Sidecar routing; only an explicit opt-in changes Auto.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn sidecar_requested() -> bool {
+        std::env::var("PUNKTFUNK_KAIT2EN_SIDECAR").as_deref() == Ok("1")
+    }
+
     /// `ANV_DEBUG`, Mesa's Intel driver flags, which the host extends at startup. Read alone:
     /// [`Self::from_env`] reads the host config, which does not exist yet there.
     pub(crate) fn anv_debug() -> Option<String> {

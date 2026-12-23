@@ -117,6 +117,14 @@ mod sw;
 #[cfg(target_os = "linux")]
 #[path = "enc/linux/vaapi_native.rs"]
 mod vaapi_native;
+#[cfg(target_os = "linux")]
+pub use vaapi_native::{kait2en_vaapi_quality_probe, kait2en_vaapi_selftest};
+// Opt-in T2 Sidecar transport, using CPU RGB capture.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "enc/linux/t2_sidecar.rs"]
+mod t2_sidecar;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use t2_sidecar::kait2en_sidecar_selftest;
 // Vulkan Video on Linux (AMD/Intel). App-owned DPB (real RFI); on-GPU RGB→NV12
 // CSC. Needs `--features vulkan-encode`. See `design/linux-vulkan-video-encode.md`.
 #[cfg(all(target_os = "linux", feature = "vulkan-encode"))]
@@ -301,3 +309,4 @@ mod tests {
         assert!(format!("{bubbled:#}").contains("not an Intel VPL implementation"));
     }
 }
+

@@ -8,6 +8,7 @@ use super::*;
 use punktfunk_core::input::KEY_BY_CHARACTER;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// One event on its way to the injector, with the end flag of the session that sent it. Once
 /// that session has ended, only its releases (key, button and touch ups) and scroll stops still
@@ -40,8 +41,13 @@ impl Queued {
             InputKind::KeyUp | InputKind::MouseButtonUp | InputKind::TouchUp
         ) || punktfunk_core::input::scroll::ScrollEvent::from_event(&self.ev)
             .is_some_and(|s| s.is_stop());
-        let live = (self.ended.as_ref()).is_none_or(|e| !e.load(Ordering::SeqCst));
-        release || live
+        release || self.live()
+    }
+
+    fn live(&self) -> bool {
+        self.ended
+            .as_ref()
+            .is_none_or(|e| !e.load(Ordering::SeqCst))
     }
 }
 
@@ -61,7 +67,14 @@ impl InjectorService {
         #[cfg(target_os = "windows")]
         super::mouse_windows::ensure_resident();
 
-        Self::start_inner(None)
+        Self::start_inner(None, None)
+    }
+
+    /// Like start, but retire the direct Mutter EIS session after the host has no streams.
+    /// The host supplies its live-session count; the injector never depends on the host crate.
+    #[cfg(target_os = "linux")]
+    pub fn start_with_mutter_idle_cleanup(count: fn() -> usize) -> InjectorService {
+        Self::start_inner(None, Some(count))
     }
 
     /// Session-lifetime injector pinned to one gamescope EIS relay (`design/gamescope-multiuser.md`).
@@ -69,14 +82,17 @@ impl InjectorService {
     /// ends the thread and closes the EIS connection.
     #[cfg(target_os = "linux")]
     pub fn start_at(relay: std::path::PathBuf) -> InjectorService {
-        Self::start_inner(Some(relay))
+        Self::start_inner(Some(relay), None)
     }
 
-    fn start_inner(pin: Option<std::path::PathBuf>) -> InjectorService {
+    fn start_inner(
+        pin: Option<std::path::PathBuf>,
+        session_count: Option<fn() -> usize>,
+    ) -> InjectorService {
         let (tx, rx) = std::sync::mpsc::channel::<Queued>();
         if let Err(e) = std::thread::Builder::new()
             .name("punktfunk-injector".into())
-            .spawn(move || injector_service_thread(rx, pin))
+            .spawn(move || injector_service_thread(rx, pin, session_count))
         {
             tracing::error!(error = %e, "injector service thread spawn failed — pointer/keyboard input disabled");
         }
@@ -96,6 +112,52 @@ const INJECTOR_REOPEN_BACKOFF: std::time::Duration = std::time::Duration::from_s
 /// Local typing can carry the lock for that long. With no such lock on, the service never
 /// wakes for it.
 const LOCK_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
+
+const MUTTER_IDLE_POLL: Duration = Duration::from_millis(250);
+const MUTTER_IDLE_GRACE: Duration = Duration::from_secs(2);
+
+/// Poll only while a direct Mutter injector is open.
+struct MutterIdle {
+    count: fn() -> usize,
+    next_poll: Option<Instant>,
+    zero_since: Option<Instant>,
+}
+
+impl MutterIdle {
+    fn new(count: fn() -> usize) -> Self {
+        Self {
+            count,
+            next_poll: None,
+            zero_since: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.next_poll = None;
+        self.zero_since = None;
+    }
+
+    fn poll(&mut self, now: Instant, open: bool) -> bool {
+        if !open {
+            self.reset();
+            return false;
+        }
+        if self.next_poll.is_some_and(|due| now < due) {
+            return false;
+        }
+        self.next_poll = Some(now + MUTTER_IDLE_POLL);
+        let count = (self.count)();
+        self.observe(now, count)
+    }
+
+    fn observe(&mut self, now: Instant, count: usize) -> bool {
+        if count != 0 {
+            self.zero_since = None;
+            return false;
+        }
+        now.duration_since(*self.zero_since.get_or_insert(now)) >= MUTTER_IDLE_GRACE
+    }
+}
 
 /// The service thread's injector and its reopen policy.
 #[derive(Default)]
@@ -147,12 +209,28 @@ impl InjectorSlot {
         &mut self,
         rx: &std::sync::mpsc::Receiver<Queued>,
         batch: &mut Vec<Queued>,
+        idle: &mut Option<MutterIdle>,
     ) -> bool {
         use std::sync::mpsc::RecvTimeoutError;
         let first = loop {
-            let due = self.injector.as_ref().and_then(|i| i.deadline());
-            let check = (!self.locks.is_empty()).then(|| std::time::Instant::now() + LOCK_CHECK);
-            let Some(due) = due.into_iter().chain(check).min() else {
+            let now = Instant::now();
+            if let Some(idle) = idle.as_mut() {
+                let mutter = self.injector.as_ref().is_some_and(|i| i.is_direct_mutter());
+                if idle.poll(now, mutter) {
+                    // The last registered stream is gone. Releases already queued on the EIS
+                    // worker drain before it closes its own session.
+                    tracing::info!("input: closing idle Mutter EIS after the last stream");
+                    self.clear_ended_locks();
+                    self.injector = None;
+                    self.open_backend = None;
+                    self.last_failed = None;
+                    idle.reset();
+                }
+            }
+            let backend_due = self.injector.as_ref().and_then(|i| i.deadline());
+            let idle_due = idle.as_ref().and_then(|idle| idle.next_poll);
+            let check = (!self.locks.is_empty()).then(|| now + LOCK_CHECK);
+            let Some(due) = backend_due.into_iter().chain(idle_due).chain(check).min() else {
                 match rx.recv() {
                     Ok(ev) => break ev,
                     Err(_) => return false,
@@ -161,7 +239,9 @@ impl InjectorSlot {
             match rx.recv_timeout(due.saturating_duration_since(std::time::Instant::now())) {
                 Ok(ev) => break ev,
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Some(Err(e)) = self.injector.as_mut().map(|i| i.on_deadline()) {
+                    if backend_due.is_some_and(|due| due <= Instant::now())
+                        && let Some(Err(e)) = self.injector.as_mut().map(|i| i.on_deadline())
+                    {
                         self.fail(&e);
                     }
                     self.clear_ended_locks();
@@ -285,17 +365,41 @@ impl InjectorSlot {
 /// through [`coalesce`], so a slow backend cannot queue stale relative-mouse/scroll; buttons,
 /// keys, and absolute moves stay ordered. A wake allocates nothing: both batch buffers live as
 /// long as the thread.
-fn injector_service_thread(rx: std::sync::mpsc::Receiver<Queued>, pin: Option<std::path::PathBuf>) {
+fn injector_service_thread(
+    rx: std::sync::mpsc::Receiver<Queued>,
+    pin: Option<std::path::PathBuf>,
+    session_count: Option<fn() -> usize>,
+) {
     crate::boost_this_thread();
     let mut slot = InjectorSlot::default();
     let mut warped_gen = crate::aim_head().0;
     let (mut batch, mut out) = (Vec::new(), Vec::new());
-    while slot.next_batch(&rx, &mut batch) {
+    let mut idle = session_count.map(MutterIdle::new);
+    while slot.next_batch(&rx, &mut batch, &mut idle) {
+        if batch.is_empty() {
+            continue;
+        }
+        let live = batch.iter().any(Queued::live);
+        // Input can arrive before its video-loop registration; give it a fresh grace.
+        if live && let Some(idle) = idle.as_mut() {
+            idle.zero_since = None;
+        }
         // `default_backend` reads the published backend from its `RwLock`, not `getenv`
         // (`SESSION_BACKEND` says why). A pin never follows; its target can only die.
         let want = pin.is_none().then(default_backend);
         if let Some(want) = want {
             slot.follow(want);
+        }
+        // A late release from a retired stream must not reopen a just-closed Mutter session.
+        // Releases still reach an existing injector; its worker also releases held state on exit.
+        #[cfg(target_os = "linux")]
+        if idle.is_some()
+            && slot.injector.is_none()
+            && !live
+            && want == Some(Backend::Libei)
+            && matches!(crate::libei_ei_source(), crate::libei::EiSource::MutterEis)
+        {
+            continue;
         }
         // Lazy open also covers pin ordering: the service is created before gamescope, and the
         // relay exists by the first event (the libei worker polls it).
@@ -758,7 +862,7 @@ mod tests {
             std::thread::sleep(LOCK_CHECK * 3);
             tx.send(keys(&[1]).remove(0)).unwrap();
         });
-        assert!(slot.next_batch(&rx, &mut Vec::new()));
+        assert!(slot.next_batch(&rx, &mut Vec::new(), &mut None));
         assert_eq!(locks.get(), 0);
         late.join().unwrap();
     }
@@ -852,7 +956,7 @@ mod tests {
         }
         let mut slot = InjectorSlot::default();
         let mut batch = Vec::new();
-        assert!(slot.next_batch(&rx, &mut batch));
+        assert!(slot.next_batch(&rx, &mut batch, &mut None));
         let got: Vec<_> = batch.iter().map(|q| (q.ev.kind, q.ev.x)).collect();
         assert_eq!(got, [(InputKind::KeyUp, 0), (InputKind::MouseMove, 1)]);
     }
@@ -872,6 +976,52 @@ mod tests {
         assert_eq!((out[0].ev.x, out[0].ev.y), (4, 1));
         ended.store(true, Ordering::SeqCst);
         assert!(!out[0].admitted());
+    }
+
+    #[test]
+    fn mutter_idle_waits_for_the_last_stream_and_reconnect_grace() {
+        let start = Instant::now();
+        let mut idle = MutterIdle::new(|| 0);
+        assert!(!idle.observe(start, 2));
+        assert!(!idle.observe(start + Duration::from_secs(10), 1));
+        let gone = start + Duration::from_secs(20);
+        assert!(!idle.observe(gone, 0));
+        assert!(!idle.observe(gone + MUTTER_IDLE_GRACE - MUTTER_IDLE_POLL, 0));
+        assert!(!idle.observe(gone + MUTTER_IDLE_GRACE, 1));
+        let gone_again = gone + Duration::from_secs(4);
+        assert!(!idle.observe(gone_again, 0));
+        assert!(idle.observe(gone_again + MUTTER_IDLE_GRACE, 0));
+    }
+
+    #[test]
+    fn mutter_idle_does_not_poll_a_closed_or_other_backend() {
+        let start = Instant::now();
+        let mut idle = MutterIdle::new(|| panic!("closed backend must not poll"));
+        idle.zero_since = Some(start);
+        assert!(!idle.poll(start + MUTTER_IDLE_GRACE, false));
+        assert!(idle.next_poll.is_none() && idle.zero_since.is_none());
+    }
+
+    #[test]
+    fn mutter_idle_rechecks_the_count_before_closing() {
+        let start = Instant::now();
+        let mut idle = MutterIdle::new(|| 1);
+        idle.zero_since = Some(start);
+        assert!(!idle.poll(start + MUTTER_IDLE_GRACE, true));
+        assert!(idle.zero_since.is_none());
+        assert_eq!(
+            idle.next_poll,
+            Some(start + MUTTER_IDLE_GRACE + MUTTER_IDLE_POLL)
+        );
+    }
+
+    #[test]
+    fn retired_releases_do_not_have_a_live_owner() {
+        let end = Arc::new(AtomicBool::new(true));
+        let release = Queued::of_session(mk(InputKind::KeyUp, 30, 0, 0), &end);
+        assert!(release.admitted());
+        assert!(!release.live());
+        assert!(Queued::without_session(release.ev).live());
     }
 
     /// A dead portal is retried once per backoff, not once per event.
@@ -933,9 +1083,9 @@ mod tests {
         drop(tx);
         let mut slot = InjectorSlot::default();
         let mut batch = Vec::new();
-        assert!(slot.next_batch(&rx, &mut batch));
+        assert!(slot.next_batch(&rx, &mut batch, &mut None));
         assert_eq!(batch.len(), 3);
-        assert!(!slot.next_batch(&rx, &mut batch));
+        assert!(!slot.next_batch(&rx, &mut batch, &mut None));
     }
 
     /// A summed backlog of a mouse's counts is stamped where its last move was captured, and

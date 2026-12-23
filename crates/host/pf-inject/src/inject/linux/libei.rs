@@ -60,6 +60,7 @@ pub enum EiSource {
 pub struct LibeiInjector {
     tx: UnboundedSender<Queued>,
     typed: TypedKeys,
+    direct_mutter: bool,
 }
 
 /// [`InputInjector::typed_keys`] of the keymap in force, which the worker writes when the
@@ -75,6 +76,7 @@ impl LibeiInjector {
         let (tx, rx) = unbounded_channel::<Queued>();
         let typed = TypedKeys::default();
         let publish = typed.clone();
+        let direct_mutter = matches!(source, EiSource::MutterEis);
         std::thread::Builder::new()
             .name("punktfunk-libei".into())
             .spawn(move || worker(rx, source, publish))
@@ -82,13 +84,17 @@ impl LibeiInjector {
         // Handshake stays off the caller's thread (the injector service's): a slow or denied
         // portal would hold up every input event. Events enqueue until a device resumes; a few
         // early ones drop.
-        Ok(Self { tx, typed })
+        Ok(Self { tx, typed, direct_mutter })
     }
 }
 
 impl InputInjector for LibeiInjector {
     fn typed_keys(&mut self) -> Vec<(u8, char)> {
         self.typed.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn is_direct_mutter(&self) -> bool {
+        self.direct_mutter
     }
 
     fn inject(&mut self, event: &InputEvent) -> Result<()> {
@@ -159,7 +165,11 @@ async fn session_main(mut rx: UnboundedReceiver<Queued>, source: EiSource, typed
     } else {
         ScrollBackend::Libei
     });
-    state.mutter_axis = mutter.map(mutter_axis_sender);
+    let mutter_axis_task = mutter.map(|session| {
+        let (tx, task) = mutter_axis_sender(session);
+        state.mutter_axis = Some(tx);
+        task
+    });
     // 5s: a live EIS resumes a device right after handshake. Past that the socket
     // was stale — exit so InjectorService reopens instead of swallowing every event.
     let resume_deadline = tokio::time::sleep(Duration::from_secs(5));
@@ -202,27 +212,47 @@ async fn session_main(mut rx: UnboundedReceiver<Queued>, source: EiSource, typed
     // Mutter keeps the implicit grab of a destroyed device's held button until the
     // focused app restarts. Release before the EIS connection (and its devices) go.
     state.release_all(&context);
+    // Drain ordered axis calls (including the final stop) before stopping their session.
+    drop(state.mutter_axis.take());
+    if let Some(mut task) = mutter_axis_task
+        && tokio::time::timeout(pf_portal::CAST_CLOSE_BUDGET, &mut task)
+            .await
+            .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
     keepalive.close().await;
 }
 
 /// What holds the EIS server's session open, and how it ends. The portal session, Mutter's
 /// and KWin's each ride a private connection that ends with the value; the portal one is
-/// closed with `Session.Close` first, KWin's context with `disconnect(cookie)`. The relayed
-/// socket has nothing to close.
+/// closed with `Session.Close` first, Mutter's with `Stop`, KWin's with
+/// `disconnect(cookie)`. The relayed socket has nothing to close.
 enum Keepalive {
     Portal(ashpd::desktop::Session<RemoteDesktop>),
-    Mutter(Box<dyn Send>),
+    Mutter(zbus::Proxy<'static>),
     Kwin(zbus::Connection, i32),
     Socket,
 }
 
 impl Keepalive {
-    /// Ends the session. The portal's `Session.Close` and KWin's `disconnect` are bounded so a
-    /// wedged compositor cannot hang the worker's exit.
+    /// Ends the session. Bound compositor calls so a wedged compositor cannot hang worker exit.
     async fn close(self) {
         match self {
             Keepalive::Portal(session) => pf_portal::close_session(session.close()).await,
-            Keepalive::Mutter(conn) => drop(conn),
+            Keepalive::Mutter(session) => {
+                let call = session.call_method("Stop", &());
+                match tokio::time::timeout(pf_portal::CAST_CLOSE_BUDGET, call).await {
+                    Ok(Ok(_)) => tracing::info!("libei: Mutter RemoteDesktop session stopped"),
+                    Ok(Err(e)) => {
+                        tracing::debug!(error = %e, "libei: Mutter session Stop failed (dropping connection)")
+                    }
+                    Err(_) => {
+                        tracing::warn!("libei: timed out stopping Mutter session (dropping connection)")
+                    }
+                }
+            }
             Keepalive::Kwin(conn, cookie) => {
                 let body = (cookie,);
                 let call = conn.call_method(
@@ -263,9 +293,14 @@ async fn connect(source: EiSource) -> Result<Connected> {
             (Keepalive::Portal(session), UnixStream::from(fd), None, None)
         }
         EiSource::MutterEis => {
-            let (keepalive, session, fd) = connect_mutter().await?;
+            let (session, fd) = connect_mutter().await?;
             let stream = UnixStream::from(fd);
-            (Keepalive::Mutter(keepalive), stream, None, Some(session))
+            (
+                Keepalive::Mutter(session.clone()),
+                stream,
+                None,
+                Some(session),
+            )
         }
         EiSource::KwinEis => match connect_kwin().await {
             Ok((conn, cookie, fd)) => (
@@ -305,9 +340,11 @@ async fn connect(source: EiSource) -> Result<Connected> {
 /// One task sends every `NotifyPointerAxis` in order: a stop must not pass the
 /// deltas before it. Mutter accepts the call only from the session's own
 /// connection, which `session` rides. Ends when the sender drops.
-fn mutter_axis_sender(session: zbus::Proxy<'static>) -> UnboundedSender<(f64, f64, u32)> {
+fn mutter_axis_sender(
+    session: zbus::Proxy<'static>,
+) -> (UnboundedSender<(f64, f64, u32)>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = unbounded_channel::<(f64, f64, u32)>();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         // Mutter makes the session's pointer on first use and re-enters the focused
         // surface while it does; a scroll in that gap is lost. Make it now.
         let _ = session
@@ -322,7 +359,7 @@ fn mutter_axis_sender(session: zbus::Proxy<'static>) -> UnboundedSender<(f64, f6
             }
         }
     });
-    tx
+    (tx, task)
 }
 
 async fn connect_portal() -> Result<(
@@ -418,10 +455,9 @@ fn kwin_lacks_eis(error: &zbus::Error) -> bool {
 }
 
 /// EIS fd from Mutter's direct `org.gnome.Mutter.RemoteDesktop` (`CreateSession` →
-/// `Start` → `ConnectToEIS`). No portal approval. Keep-alive owns the D-Bus
-/// connection + session; dropping it, and the session proxy returned beside it,
-/// tears the Mutter session down and closes EIS.
-async fn connect_mutter() -> Result<(Box<dyn Send>, zbus::Proxy<'static>, std::os::fd::OwnedFd)> {
+/// `Start` → `ConnectToEIS`). No portal approval. The session proxy owns its
+/// private connection and is used to stop exactly the session created here.
+async fn connect_mutter() -> Result<(zbus::Proxy<'static>, std::os::fd::OwnedFd)> {
     use zbus::zvariant::{OwnedObjectPath, Value};
     let conn = pf_portal::session_bus()
         .await
@@ -456,12 +492,7 @@ async fn connect_mutter() -> Result<(Box<dyn Send>, zbus::Proxy<'static>, std::o
         .await
         .map_err(|e| anyhow!("Mutter RemoteDesktop.Session.ConnectToEIS: {e}"))?;
     tracing::info!("libei: connected to Mutter's direct RemoteDesktop EIS (no portal approval)");
-    let axis = session.clone();
-    Ok((
-        Box::new((conn, session)),
-        axis,
-        std::os::fd::OwnedFd::from(fd),
-    ))
+    Ok((session, std::os::fd::OwnedFd::from(fd)))
 }
 
 /// Poll `file` for the EIS socket path (gamescope relays `LIBEI_SOCKET` there), then

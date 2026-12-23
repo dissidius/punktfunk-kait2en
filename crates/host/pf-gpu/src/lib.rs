@@ -626,6 +626,15 @@ pub fn manual_selection() -> Option<GpuInfo> {
     gpus.into_iter().nth(i)
 }
 
+/// Normalize a live render-node symlink (e.g. /dev/dri/by-path/pci-*-render)
+/// before matching against the inventory or deriving the sysfs device name.
+/// Keep a missing explicit path intact: an unavailable pin must not silently
+/// switch GPUs.
+#[cfg(target_os = "linux")]
+fn normalize_render_node(node: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&node).unwrap_or(node)
+}
+
 /// Trimmed `PUNKTFUNK_RENDER_NODE`; empty = unset. It names a GPU as the console pick does.
 #[cfg(target_os = "linux")]
 pub fn render_node_env() -> Option<PathBuf> {
@@ -634,6 +643,20 @@ pub fn render_node_env() -> Option<PathBuf> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .map(normalize_render_node)
+}
+
+/// KaiT2en native H.26x health priority: Intel first, AMD only when Intel
+/// fails at least one of the three profiles and AMD passes all three.
+/// None deliberately preserves the ordinary platform selection.
+pub fn kait2en_render_node_health_choice(intel: [bool; 3], amd: [bool; 3]) -> Option<u32> {
+    if intel.into_iter().all(|ok| ok) {
+        Some(VENDOR_INTEL)
+    } else if amd.into_iter().all(|ok| ok) {
+        Some(VENDOR_AMD)
+    } else {
+        None
+    }
 }
 
 /// The GPU an operator named, by the console pick or `PUNKTFUNK_RENDER_NODE`; `None` on auto.
@@ -814,6 +837,43 @@ mod tests {
                 name: name.into(),
             }),
         }
+    }
+
+    #[test]
+    fn kait2en_render_node_health_choice_prefers_intel_and_only_falls_back_to_a_healthy_amd() {
+        let all = [true; 3];
+        for intel_mask in 0..8 {
+            for amd_mask in 0..8 {
+                let intel = std::array::from_fn(|i| intel_mask & (1 << i) != 0);
+                let amd = std::array::from_fn(|i| amd_mask & (1 << i) != 0);
+                let expected = if intel == all {
+                    Some(VENDOR_INTEL)
+                } else if amd == all {
+                    Some(VENDOR_AMD)
+                } else {
+                    None
+                };
+                assert_eq!(kait2en_render_node_health_choice(intel, amd), expected);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kait2en_render_node_normalizes_pci_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let by_path = dir.path().join("by-path");
+        std::fs::create_dir(&by_path).unwrap();
+        let intel = dir.path().join("renderD128");
+        let amd = dir.path().join("renderD129");
+        std::fs::write(&intel, "").unwrap();
+        std::fs::write(&amd, "").unwrap();
+        let pin = by_path.join("pci-0000:03:00.0-render");
+        std::os::unix::fs::symlink("../renderD129", &pin).unwrap();
+        assert_eq!(normalize_render_node(pin.clone()), amd.canonicalize().unwrap());
+        assert_ne!(normalize_render_node(pin.clone()), intel.canonicalize().unwrap());
+        std::fs::remove_file(&amd).unwrap();
+        assert_eq!(normalize_render_node(pin.clone()), pin);
     }
 
     /// A VM's virtio adapter beside a passed-through card is not a second GPU; alone it stays.

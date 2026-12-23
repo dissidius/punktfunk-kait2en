@@ -67,6 +67,11 @@ pub trait InputInjector {
         Ok(())
     }
 
+    /// Whether this injector owns a direct Mutter RemoteDesktop session.
+    fn is_direct_mutter(&self) -> bool {
+        false
+    }
+
     /// How many moves a backlog of adjacent relative motion stays. 1 sums it into one. A
     /// backend whose OS reads each report's size for its pointer curve keeps them apart.
     fn motion_reports(&self) -> usize {

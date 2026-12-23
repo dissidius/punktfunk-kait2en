@@ -184,8 +184,18 @@ impl ResolveInputs {
     #[cfg(target_os = "linux")]
     fn on(gpu: Option<&pf_gpu::session::SessionGpu>) -> ResolveInputs {
         let vendor = gpu.map_or(0, |g| g.info.vendor_id);
+        let pref = pf_host_config::config().encoder_pref.clone();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let pref = if matches!(pref.as_str(), "auto" | "")
+            && crate::env_knobs::Knobs::sidecar_requested()
+            && crate::t2_sidecar::discover().is_ok()
+        {
+            "t2-sidecar".into()
+        } else {
+            pref
+        };
         ResolveInputs {
-            pref: pin_on(&pf_host_config::config().encoder_pref, vendor).to_string(),
+            pref: pin_on(&pref, vendor).to_string(),
             gpu: gpu.map(|g| g.info.id.clone()).unwrap_or_default(),
             node: gpu.map(|g| g.node().to_path_buf()).unwrap_or_default(),
             vulkan_row: pf_host_config::row_bool("PUNKTFUNK_VULKAN_ENCODE"),
@@ -353,8 +363,12 @@ impl Resolved {
         })
     }
 
-    /// GPU-resident frames (software is the only CPU path). Single source for
-    /// [`pf_frame::OutputFormat`]'s `gpu` bit — capture must not re-derive it.
+    /// Sidecar uses hardware encode with CPU-staged frames, unlike the normal GPU lanes.
+    pub fn is_sidecar(&self) -> bool {
+        cfg!(all(target_os = "linux", target_arch = "x86_64")) && self.inputs.pref == "t2-sidecar"
+    }
+
+    /// GPU-resident frames. Single source for the capture output's `gpu` bit.
     pub fn is_gpu(&self) -> bool {
         imp::is_gpu(self)
     }

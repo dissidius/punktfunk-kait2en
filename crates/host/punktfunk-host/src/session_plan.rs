@@ -310,6 +310,9 @@ impl SessionPlan {
     /// native-NV12 gates from `encoder`, the session's resolution.
     pub fn output_format(&self, encoder: &crate::encode::Resolved) -> crate::capture::OutputFormat {
         let gpu = self.encoder.is_gpu();
+        // Sidecar is a hardware encoder with CPU capture, so PlatformAuto alone is not enough.
+        #[cfg(target_os = "linux")]
+        let gpu = gpu && !encoder.is_sidecar();
         #[cfg(not(target_os = "linux"))]
         let _ = encoder;
         // Linux NVENC 4:4:4: zero-copy hands the encoder a GPU surface, planar YUV444 at
@@ -981,7 +984,7 @@ fn resolve_encoder(encoder: &crate::encode::Resolved) -> EncoderBackend {
 /// `encode::open_video`).
 #[cfg(not(target_os = "windows"))]
 fn resolve_encoder(encoder: &crate::encode::Resolved) -> EncoderBackend {
-    if encoder.is_gpu() {
+    if encoder.is_gpu() || encoder.is_sidecar() {
         EncoderBackend::PlatformAuto
     } else {
         EncoderBackend::Software

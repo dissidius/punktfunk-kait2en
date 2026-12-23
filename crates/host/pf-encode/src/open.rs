@@ -50,6 +50,13 @@ fn track_on(
             vendor_id: 0,
             backend,
         }
+    } else if backend == "t2-sidecar" {
+        pf_gpu::ActiveGpu {
+            id: "t2-sidecar".into(),
+            name: "Apple T2 Sidecar".into(),
+            vendor_id: 0x106b,
+            backend,
+        }
     } else {
         match gpu {
             Some(info) => pf_gpu::ActiveGpu {

@@ -118,6 +118,8 @@ mod gamestream;
 #[cfg(target_os = "linux")]
 #[path = "linux/gpuclocks.rs"]
 mod gpuclocks;
+#[cfg(target_os = "linux")]
+mod kait2en_gpu_health;
 mod hooks;
 #[cfg(target_os = "linux")]
 #[path = "linux/session_gpu.rs"]
@@ -528,8 +530,54 @@ fn startup(args: &[String]) {
 }
 
 fn real_main() -> Result<()> {
+    // Isolated hardware diagnostics do not initialize the serving host.
+    #[cfg(target_os = "linux")]
+    {
+        let args = launch_args();
+        if args.first().map(String::as_str) == Some("vaapi-selftest") {
+            anyhow::ensure!(
+                args.len() == 3,
+                "usage: punktfunk-host vaapi-selftest RENDER_NODE h264|hevc|hevc10"
+            );
+            return pf_encode::kait2en_vaapi_selftest(&args[1], &args[2]);
+        }
+        if args.first().map(String::as_str) == Some("vaapi-quality-probe") {
+            anyhow::ensure!(
+                args.len() == 5,
+                "usage: punktfunk-host vaapi-quality-probe RENDER_NODE BGRX_INPUT H264_OUTPUT full|studio"
+            );
+            return pf_encode::kait2en_vaapi_quality_probe(&args[1], &args[2], &args[3], &args[4]);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if args.first().map(String::as_str) == Some("sidecar-selftest") {
+            anyhow::ensure!(
+                args.len() == 3,
+                "usage: punktfunk-host sidecar-selftest h264|hevc OUTPUT"
+            );
+            return pf_encode::kait2en_sidecar_selftest(&args[1], &args[2]);
+        }
+    }
     take_env_credentials();
     let args = launch_args();
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some("gpu-health") {
+        anyhow::ensure!(args.len() == 1, "usage: punktfunk-host gpu-health");
+        return kait2en_gpu_health::report();
+    }
+    // Before `startup`: it skips the display and GPU work for the door.
+    if args.first().map(String::as_str) == Some("serve") {
+        let door_flag = args.iter().any(|a| a == "--door");
+        pf_paths::seat::resolve(door_flag);
+        for (setting, reason) in pf_paths::seat::ignored(door_flag) {
+            tracing::warn!(setting, reason, "seat-contract setting ignored");
+        }
+    }
+    // Select once before capture, codec advertisement and worker launch. No
+    // live GPU changes, and the door never probes graphics hardware.
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some("serve") && !pf_paths::seat::role().is_door() {
+        kait2en_gpu_health::on_startup();
+    }
     // `play`'s environment is the game's: no encoder opt-in of the host's in it.
     #[cfg(target_os = "linux")]
     let play = args.first().is_some_and(|a| a == "play");
@@ -549,14 +597,6 @@ fn real_main() -> Result<()> {
         return Ok(());
     }
 
-    // Before `startup`: it skips the display and GPU work for the door.
-    if args.first().map(String::as_str) == Some("serve") {
-        let door_flag = args.iter().any(|a| a == "--door");
-        pf_paths::seat::resolve(door_flag);
-        for (setting, reason) in pf_paths::seat::ignored(door_flag) {
-            tracing::warn!(setting, reason, "seat-contract setting ignored");
-        }
-    }
     startup(&args);
 
     match args.first().map(String::as_str) {
@@ -812,6 +852,9 @@ USAGE:
     punktfunk-host library [art --clear]      print the game catalog as JSON; `art --clear` drops
                                               every cover the host fetched and cached on disk
     punktfunk-host punktfunk1-host [OPTIONS]  native punktfunk host alone (tests and benches)
+    punktfunk-host vaapi-selftest NODE PROFILE  Linux native encoder diagnostic (h264/hevc/hevc10)
+    punktfunk-host sidecar-selftest PROFILE FILE  Isolated Linux x86_64 T2 Sidecar diagnostic (h264/hevc)
+  punktfunk-host gpu-health                 Read-only AMD/Intel native GPU health decision
     punktfunk-host probe-compositor           exit 0 iff the compositor is up + ready (bringup gate)
     punktfunk-host list-monitors              list the host's physical monitors (Linux, macOS) — the
                                               connector names PUNKTFUNK_CAPTURE_MONITOR takes
@@ -969,3 +1012,4 @@ mod tests {
         );
     }
 }
+

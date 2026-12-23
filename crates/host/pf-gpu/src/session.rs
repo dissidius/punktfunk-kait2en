@@ -13,7 +13,7 @@
 
 use crate::{enumerate, linux_named_gpu, nvidia_present, GpuInfo, VENDOR_NVIDIA};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// Why a GPU is a session's GPU. Logged with it, and shown by the console.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,11 +110,29 @@ pub fn box_gpu() -> Option<SessionGpu> {
     session_gpu(false)
 }
 
+// The opt-in KaiT2en startup policy may deliberately encode away from the compositor.
+static KAIT2EN_HEALTH_NODE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Register the healthy Intel/AMD node once, before advertising or serving sessions.
+pub fn set_kait2en_health_node(node: PathBuf) {
+    let _ = KAIT2EN_HEALTH_NODE.set(node);
+}
+
 /// The GPU of a session that starts its own gamescope (`starts_gamescope`) or captures the box's
 /// running compositor: [`choose`] over the box's facts as they are now.
 pub fn session_gpu(starts_gamescope: bool) -> Option<SessionGpu> {
     let named = linux_named_gpu();
     let gpus = enumerate();
+    // Keep Auto Intel-first, including on a compositor on AMD. The capture path
+    // already stages cross-GPU frames through the CPU. Explicit manual selections
+    // retain upstream routing; the health result never changes during a session.
+    if crate::prefs().get().mode == crate::GpuMode::Auto
+        && let Some(node) = KAIT2EN_HEALTH_NODE.get()
+        && crate::render_node_env().as_ref() == Some(node)
+        && let Some(info) = gpus.iter().find(|g| g.handle.render_node.as_ref() == Some(node))
+    {
+        return Some(SessionGpu { info: info.clone(), why: GpuWhy::Named });
+    }
     let dev = *COMPOSITOR_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let compositor = dev.and_then(|d| gpu_of_device(&gpus, d));
     let nvidia = gpus

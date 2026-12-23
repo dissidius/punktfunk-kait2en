@@ -56,7 +56,7 @@ pub(crate) struct VulkanFacts {
 /// two cannot drift. PyroWave ORs onto the H.26x set whenever a GPU backend could open its
 /// Vulkan device; `resolve_codec` ignores the bit unless the client prefers it.
 pub(crate) fn wire_caps(r: &Resolved) -> u8 {
-    let pyro = if r.inputs.features.pyrowave && r.backend() != LinuxBackend::Software {
+    let pyro = if r.inputs.features.pyrowave && !matches!(r.backend(), LinuxBackend::Software | LinuxBackend::Sidecar) {
         punktfunk_core::quic::CODEC_PYROWAVE
     } else {
         0
@@ -72,7 +72,7 @@ pub(crate) fn advertised(r: &Resolved) -> Option<CodecSupport> {
 /// HEVC 4:4:4 on the resolved backend: the direct SDK's `YUV444_ENCODE` cap. The native VAAPI
 /// session is 4:2:0 only. `None` while the probe has not been answered.
 pub(crate) fn hevc_444(r: &Resolved) -> Option<bool> {
-    if !r.inputs.features.nvenc || r.zero_copy_is_vaapi() {
+    if r.is_sidecar() || !r.inputs.features.nvenc || r.zero_copy_is_vaapi() {
         return Some(false);
     }
     r.nvenc().map(|f| f.hevc_444)
@@ -82,6 +82,7 @@ pub(crate) fn hevc_444(r: &Resolved) -> Option<bool> {
 /// VAAPI, so 10-bit is there if either says yes; NVIDIA asks the driver's `10BIT_ENCODE` cap.
 /// `None` while a probe the answer needs has not been answered; a yes never waits for one.
 pub(crate) fn ten_bit(r: &Resolved, codec: Codec) -> Option<bool> {
+    if r.is_sidecar() { return Some(false); }
     if r.zero_copy_is_vaapi() {
         if r.vulkan_10bit_available(codec) {
             return Some(true);
@@ -104,7 +105,7 @@ pub(crate) fn ten_bit(r: &Resolved, codec: Codec) -> Option<bool> {
 
 /// [`Resolved::is_gpu`] on Linux.
 pub(crate) fn is_gpu(r: &Resolved) -> bool {
-    r.backend() != LinuxBackend::Software
+    !matches!(r.backend(), LinuxBackend::Software | LinuxBackend::Sidecar)
 }
 
 /// Linux 4:4:4 is capture-side (portal RGB → `yuv444p`); no encoder ingests RGB for it.
@@ -116,6 +117,7 @@ pub(crate) fn ingests_rgb_444(_: &Resolved) -> bool {
 /// only on a two-pair VCN; an SDR session there is planned narrow so the chip still converts.
 /// `PUNKTFUNK_VULKAN_RGB_DIRECT=0` takes the EFC out, and the range goes back to the ask.
 pub(crate) fn rgb_full_range(r: &Resolved, codec: Codec) -> RgbFullRange {
+    if r.is_sidecar() { return RgbFullRange { sdr: false, hdr: false }; }
     let two_pairs = r.vulkan_encodes(codec)
         && r.vulkan(codec).efc == Some(crate::vcn_firmware::EfcPairs::TwoPairs)
         && Knobs::from_env().vulkan_rgb_direct != Some(false);
@@ -134,6 +136,7 @@ pub(crate) fn vcn_firmware(r: &Resolved) -> Option<VcnFirmware> {
 
 /// [`Resolved::carries_sdr10`] on Linux.
 pub(crate) fn sdr10(r: &Resolved, codec: Codec) -> bool {
+    if r.is_sidecar() { return false; }
     // PyroWave's own CSC widens packed RGB to 10-bit (`rgb2yuv10_709.comp` / the 4:4:4
     // twin) on its private Vulkan device — the resolved H.26x backend is irrelevant.
     if codec == Codec::PyroWave {
@@ -181,6 +184,20 @@ pub(crate) fn open(
         full_range,
         ..
     } = *p;
+    // The temporary Sidecar experiment uses CPU RGB capture, studio-range SDR and H.26x.
+    // Unsupported/busy/unavailable Sidecar opens fall back to the startup-selected VAAPI node.
+    #[cfg(target_arch = "x86_64")]
+    if resolved.is_sidecar() {
+        anyhow::ensure!(matches!(codec, Codec::H264 | Codec::H265), "Sidecar experiment requires H.264 or HEVC");
+        match crate::t2_sidecar::SidecarEncoder::open(p) {
+            Ok(enc) => return Ok((Box::new(enc), "t2-sidecar")),
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), ?codec, width, height, fps, bitrate_bps,
+                "PF06 Sidecar open declined; using selected VAAPI encoder"),
+        }
+        return vaapi_native::NativeVaapiEncoder::open(
+            &resolved.inputs.node, codec, width, height, fps, bitrate_bps, bit_depth, chroma, hdr, full_range, p.slices, knobs,
+        ).map(|e| (Box::new(e) as Box<dyn Encoder>, "vaapi-native"));
+    }
     // Negotiated PyroWave bypasses `PUNKTFUNK_ENCODER` (that pref is a lab override).
     if codec == Codec::PyroWave {
         debug_assert!(full_range, "PyroWave converts at full range only");
@@ -271,6 +288,7 @@ pub(crate) fn open(
     let pref = resolved.inputs.pref.as_str();
     // Same resolver the capability answers consult, so the alias table exists once.
     match resolve_linux_backend(pref, || resolved.auto_is_vaapi(), cuda) {
+        Some(LinuxBackend::Sidecar) => anyhow::bail!("Sidecar encoder requires Linux x86_64"),
         Some(LinuxBackend::Nvenc) => open_nvidia(),
         Some(LinuxBackend::AmdIntel) => open_amd_intel(false),
         Some(LinuxBackend::Vulkan) => {
@@ -393,7 +411,7 @@ impl Resolved {
         cursor_blend: bool,
         sdr10_native: bool,
     ) -> bool {
-        if !native_planar_depth_matches(bit_depth, hdr, sdr10_native) {
+        if self.is_sidecar() || !native_planar_depth_matches(bit_depth, hdr, sdr10_native) {
             return false;
         }
         if !self.zero_copy_is_vaapi() {
@@ -421,7 +439,7 @@ impl Resolved {
     /// the AMD/Intel plane. pf-zerocopy keeps the box's answer, and holds off asking again
     /// while a worker has not answered, so this keeps no cell of its own.
     pub fn nvenc_raw_dmabuf_ok(&self) -> bool {
-        self.inputs.features.nvenc
+        !self.is_sidecar() && self.inputs.features.nvenc
             && !self.zero_copy_is_vaapi()
             && pf_zerocopy::nvenc_raw_enabled()
             && pf_zerocopy::fused_convert_available()
@@ -431,7 +449,7 @@ impl Resolved {
     /// direct-SDK NVENC can: it registers `ARGB10`/`ABGR10` and CSCs in the encoder. Without it
     /// the capturer must not build the HDR importer.
     pub fn hdr_cuda_ok(&self) -> bool {
-        self.inputs.features.nvenc && !self.zero_copy_is_vaapi()
+        !self.is_sidecar() && self.inputs.features.nvenc && !self.zero_copy_is_vaapi()
     }
 
     /// Whether the resolved backend composites [`CapturedFrame::cursor`]. Answered
@@ -452,6 +470,7 @@ impl Resolved {
         ten_bit: bool,
         hdr: bool,
     ) -> bool {
+        if self.is_sidecar() { return false; }
         // Negotiated PyroWave is selected before the pref; its CSC composites the cursor.
         if codec == Codec::PyroWave {
             return true;
@@ -483,6 +502,7 @@ impl Resolved {
         bit_depth: u8,
         hdr: bool,
     ) -> Vec<u64> {
+        if self.is_sidecar() { return Vec::new(); }
         #[cfg(feature = "pyrowave")]
         if codec == Codec::PyroWave {
             return pyrowave_capture_modifiers(&self.inputs.node, fourcc);
@@ -513,6 +533,7 @@ impl Resolved {
     /// offer, LINEAR (0) included, and empty when the encoder reads none of them. Intel's
     /// encoders take a tiled one, each by its own proof; every other lane keeps LINEAR.
     pub fn planar_capture_modifiers(&self, codec: Codec, bit_depth: u8, hdr: bool) -> Vec<u64> {
+        if self.is_sidecar() { return Vec::new(); }
         let ten_bit = bit_depth >= 10;
         #[cfg(feature = "vulkan-encode")]
         if self.amd_intel_opens_vulkan(codec, ten_bit, hdr) {
@@ -534,7 +555,7 @@ impl Resolved {
     /// passthrough vs EGL→CUDA. Mirrors [`crate::open_video`].
     pub fn zero_copy_is_vaapi(&self) -> bool {
         match self.backend() {
-            LinuxBackend::Nvenc => false,
+            LinuxBackend::Nvenc | LinuxBackend::Sidecar => false,
             LinuxBackend::AmdIntel => true,
             // Follows `auto`, not endorsed. Vulkan-on-NVIDIA is a known mismatch
             // (EGL→CUDA for a dmabuf importer); software is latent (H.264).
@@ -735,7 +756,7 @@ impl Resolved {
         let backend = self.backend();
         let probed = match backend {
             // openh264, and it never probes.
-            LinuxBackend::Software => None,
+            LinuxBackend::Software | LinuxBackend::Sidecar => None,
             _ if self.zero_copy_is_vaapi() => self.vaapi_codec_support(),
             // Driver GUID list, like the VAAPI arm.
             LinuxBackend::Nvenc if self.inputs.features.nvenc => self.nvenc().map(|f| f.codecs),
@@ -838,7 +859,7 @@ fn cursor_blend_capable_for(
         // / RGB-direct, so CSC eligibility (already carrying depth) is the answer.
         Some(LinuxBackend::AmdIntel) | Some(LinuxBackend::Vulkan) => vulkan_csc,
         // Capturer may composite inline; the encoder does not. Report encoder truth.
-        Some(LinuxBackend::Software) | None => false,
+        Some(LinuxBackend::Software) | Some(LinuxBackend::Sidecar) | None => false,
     }
 }
 
@@ -864,6 +885,7 @@ fn linux_auto_is_vaapi(nvidia: bool) -> bool {
 /// Labels come from the open sites — this picks which arm runs, not what actually opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinuxBackend {
+    Sidecar,
     Nvenc,
     AmdIntel,
     Vulkan,
@@ -879,6 +901,7 @@ fn resolve_linux_backend(
     cuda: bool,
 ) -> Option<LinuxBackend> {
     Some(match pref {
+        "t2-sidecar" if cfg!(target_arch = "x86_64") => LinuxBackend::Sidecar,
         "nvenc" | "nvidia" | "cuda" => LinuxBackend::Nvenc,
         "vaapi" | "amd" | "intel" | "vaapi-native" => LinuxBackend::AmdIntel,
         "vulkan" | "vulkan-video" => LinuxBackend::Vulkan,
@@ -915,6 +938,7 @@ fn narrow_to_openable(
     // HEVC/AV1 only (H.264 dies at open), and only in a build that has it.
     // A static HEVC|AV1 would add AV1 on GPUs whose probe withholds it.
     let ceiling = match backend {
+        LinuxBackend::Sidecar => CodecSupport { h264: true, h265: true, av1: false },
         LinuxBackend::Software => CodecSupport {
             h264: true,
             h265: false,
@@ -995,6 +1019,21 @@ mod tests {
             intel: false,
             features: Features::BUILT,
         })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn kait2en_selftest_sidecar_resolver_contract() {
+        let r = resolved("t2-sidecar");
+        assert_eq!(r.backend(), LinuxBackend::Sidecar);
+        assert!(!r.is_gpu() && !r.zero_copy_is_vaapi());
+        assert_eq!(r.wire_caps(), punktfunk_core::quic::CODEC_H264 | punktfunk_core::quic::CODEC_HEVC);
+        assert!(!r.can_encode_10bit(Codec::H265) && !r.can_encode_444(Codec::H265));
+        assert!(!r.carries_sdr10(Codec::H265) && !r.rgb_full_range(Codec::H265).sdr);
+        assert!(!r.native_nv12_ok(Codec::H265, 8, false, false, false));
+        assert!(!r.cursor_blend_capable(Codec::H265, false, false, false));
+        assert!(!r.hdr_cuda_ok() && !r.nvenc_raw_dmabuf_ok());
+        assert!(!resolved("auto").is_sidecar());
     }
 
     #[test]
