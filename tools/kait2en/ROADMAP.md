@@ -13,7 +13,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 17: Intel-first happy path hardware-validated; AMD native H.26x verified, physical failover untested; persistent activation confirmed; true HDR/4:4:4 not negotiated |
-| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1 B3/B4 and Stage 2 B5 native package H.264+HEVC validated; Stage 3 B6 live hardware confirmed, 22 resets; B7 elapsed timestamps and bounded recovery pending validation |
+| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1 B3/B4 and Stage 2 B5 native H.264+HEVC validated; B7 live gaps/one detach, no production promotion; B8 isolated native transport matrix pending hardware |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
 
@@ -954,3 +954,43 @@ Accept Build 23 as the current tested working baseline for this hardware
 and coverage; retain rollback. Do not claim universal validation.
 PF-06 Sidecar remains experimental; resume isolated driver/transport
 investigation separately, not by changing stable GPU routing.
+
+
+## PF-06 B8: isolated native transport matrix (2026-12-24)
+
+Keep Build 23 as the installed, Intel-first production baseline. The
+B7 720p logs show missing ordered AUs with a still-attached device and a
+separate SideCar AVE detach. No evidence yet shows which queue or device
+operation causes the missing picture. Do not relax timestamp matching.
+
+B8 compiles the exact Build 23 native C bridge into a standalone probe.
+At 720p60, 8-bit NV12, use the same 16.946 Mbps encoder budget as B7,
+900 pictures per arm, mixed heavy/light input, automatic initial IDR
+and forced keyframes at 173, 503 and 733. Compare fixed/irregular
+submission cadence against nominal/elapsed tags (all with credit 4);
+then compare credit 3, 10 Mbps and frame-period capture polling against
+the jitter/elapsed reference. Repeat for both H.264 and HEVC. Variable
+cadence intentionally reduces delivered FPS without catch-up bursts.
+
+Collect both V4L2 queue traces with actual QBUF/DQBUF timestamps, raw
+indices, capture flags, sequence, byte counts, return codes, and
+per-frame acceptance/receipt measurements. At the first order gap stop
+submitting and observe pending output for up to 500 ms. A later-arriving
+missing tag is distinguished from a tag not returned during observation;
+neither result qualifies as a pass. No automatic session reset.
+Stop the matrix on device identity change, kernel transport fault,
+native I/O/close error or external timeout. A clean gap/stall close can
+continue to a different diagnostic arm. The driver is never reloaded.
+
+Full native pass requires 900 exact ordered outputs, clean STOP/LAST,
+all requested key flags and clean close. Local decode checks include
+all pictures, geometry, pixel format and actual forced keyframes.
+Without a software decoder, archive the elementary stream for independent
+validation. The script records results, filtered kernel logs and traces
+in a single tar.gz; it does not alter host service/configuration.
+
+Local preparation: C warning-clean compile, shell syntax, built-in
+pattern/timestamp checks, nonexistent-device failure, and shortened
+mock ioctl cases for complete ordered output, missing output and delayed
+reordering passed. Mock output is not hardware/bitstream evidence.
+Actual hardware matrix pending. No new RPM or host setting changes.

@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Standalone timing/credit probe using the unmodified Build 23 native bridge.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <linux/videodev2.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+static FILE *trace;
+static volatile sig_atomic_t interrupted;
+static uint64_t now_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) abort();
+    return (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
+}
+static uint64_t timestamp(const struct v4l2_buffer *b) {
+    return (uint64_t)b->timestamp.tv_sec * 1000000 + (uint64_t)b->timestamp.tv_usec;
+}
+static int traced_ioctl(int fd, unsigned long request, void *arg) {
+    int queue = request == VIDIOC_QBUF || request == VIDIOC_DQBUF;
+    struct v4l2_buffer *b = queue ? arg : NULL;
+    uint64_t before = queue && request == VIDIOC_QBUF ? timestamp(b) : 0;
+    uint64_t start = now_us();
+    int rc = ioctl(fd, request, arg), saved = errno;
+    uint64_t end = now_us();
+    if (queue && (rc == 0 || saved != EAGAIN)) {
+        fprintf(trace, "%" PRIu64 "\t%" PRIu64 "\t%s\t%u\t%u\t%" PRIu64 "\t%" PRIu64 "\t%u\t%u\t0x%x\t%d\n",
+                start, end, request == VIDIOC_QBUF ? "Q" : "DQ", b->type,
+                b->index, before, timestamp(b), b->sequence,
+                b->length == 1 && b->m.planes ? b->m.planes[0].bytesused : 0,
+                b->flags, rc < 0 ? saved : 0);
+    } else if (!queue && rc < 0) {
+        fprintf(stderr, "PF06 ioctl request=0x%lx errno=%d (%s)\n", request, saved, strerror(saved));
+    }
+    errno = saved;
+    return rc;
+}
+#define ioctl traced_ioctl
+#include "t2_sidecar_native.c"
+#undef ioctl
+
+enum { WIDTH = 1280, HEIGHT = 720, FPS = 60, FRAMES = 900 };
+static void on_signal(int sig) { (void)sig; interrupted = 1; }
+static void nap(void) { struct timespec ts = {.tv_nsec = 200000}; nanosleep(&ts, NULL); }
+static int forced(unsigned i) { return i == 173 || i == 503 || i == 733; }
+static uint64_t interval(unsigned i, int jitter) {
+    if (!jitter) return 16667;
+    // Sparse gaps without a catch-up burst, as on a variable-cadence desktop.
+    if (i % 97 == 0) return 66667;
+    if (i % 17 == 0) return 33333;
+    if (i % 5 == 0) return 25000;
+    return 16667;
+}
+static uint64_t frame_tag(unsigned i, int elapsed, uint64_t since_start) {
+    return 1000000 + (elapsed ? since_start : (uint64_t)i * 1000000 / FPS);
+}
+static void fill(uint8_t *nv12, unsigned frame) {
+    uint8_t *uv = nv12 + WIDTH * HEIGHT;
+    int light = (frame / 300) % 2;
+    if (light) {
+        unsigned left = frame * 2 % (WIDTH - 96);
+        memset(nv12, 64, WIDTH * HEIGHT);
+        memset(uv, 128, WIDTH * HEIGHT / 2);
+        for (unsigned y = HEIGHT/3; y < HEIGHT/3 + 96; ++y)
+            memset(nv12 + y * WIDTH + left, 200, 96);
+    } else {
+        for (unsigned y = 0; y < HEIGHT; ++y) {
+            for (unsigned x = 0; x < WIDTH;) {
+                unsigned bx = x + frame * 7, n = 48 - bx % 48;
+                if (n > WIDTH - x) n = WIDTH - x;
+                memset(nv12 + y * WIDTH + x, ((bx / 48 + y / 32) & 1) ? 188 : 48, n);
+                x += n;
+            }
+        }
+        uint8_t row[WIDTH];
+        for (unsigned x = 0; x < WIDTH; x += 2) row[x+1] = 176 - (frame * 2 + x/4) % 80;
+        for (unsigned y = 0; y < HEIGHT/2; ++y) {
+            for (unsigned x = 0; x < WIDTH; x += 2) row[x] = 80 + (frame * 3 + y) % 80;
+            memcpy(uv + y * WIDTH, row, WIDTH);
+        }
+    }
+}
+struct record { uint64_t tag, accepted, received; int key; };
+static int locate(const struct record *r, unsigned n, uint64_t tag) {
+    for (unsigned i = 0; i < n; ++i) if (r[i].tag == tag) return (int)i;
+    return -1;
+}
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+static void stats(const struct record *r, unsigned sent) {
+    uint64_t delays[FRAMES], gaps[FRAMES]; unsigned n = 0, g = 0;
+    for (unsigned i = 0; i < sent; ++i) {
+        if (r[i].received && r[i].received >= r[i].accepted) delays[n++] = r[i].received - r[i].accepted;
+        if (i) gaps[g++] = r[i].accepted - r[i-1].accepted;
+    }
+    qsort(delays, n, sizeof(*delays), cmp_u64); qsort(gaps, g, sizeof(*gaps), cmp_u64);
+    if (n) printf("PF06 latency_us p50=%" PRIu64 " p95=%" PRIu64 " p99=%" PRIu64 " max=%" PRIu64 "\n", delays[(n-1)*50/100], delays[(n-1)*95/100], delays[(n-1)*99/100], delays[n-1]);
+    if (g) printf("PF06 submit_gap_us p50=%" PRIu64 " p95=%" PRIu64 " max=%" PRIu64 " actual_fps=%.2f\n", gaps[(g-1)*50/100], gaps[(g-1)*95/100], gaps[g-1], (double)(sent-1)*1000000/(r[sent-1].accepted-r[0].accepted));
+}
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc == 2 && !strcmp(argv[1], "--selftest")) {
+        if (frame_tag(123, 0, 567) != 3050000 || frame_tag(123, 1, 567) != 1000567 ||
+            interval(97,1) != 66667 || interval(97,0) != 16667 || interval(17,1) != 33333 || !forced(503) || forced(0)) return 1;
+        uint8_t *p = malloc(WIDTH*HEIGHT*3/2); if (!p) return 1;
+        fill(p, 0); if (p[0] != 48 || p[48] != 188 || p[WIDTH*HEIGHT] != 80) { free(p); return 1; }
+        fill(p, 300); if (p[0] != 64 || p[WIDTH*HEIGHT] != 128) { free(p); return 1; }
+        free(p); puts("PF06 B8 selftest pass"); return 0;
+    }
+    if (argc != 9) { fprintf(stderr,"Usage: %s DEVICE h264|hevc fixed|jitter nominal|elapsed 3|4 BITRATE fast|frame PREFIX\n",argv[0]); return 4; }
+    unsigned codec = !strcmp(argv[2], "h264") ? 1 : !strcmp(argv[2], "hevc") ? 2 : 0;
+    int jitter = !strcmp(argv[3],"jitter"), elapsed = !strcmp(argv[4],"elapsed");
+    unsigned credit = !strcmp(argv[5],"3") ? 3 : !strcmp(argv[5],"4") ? 4 : 0;
+    unsigned bitrate = !strcmp(argv[6],"16946000") ? 16946000 : !strcmp(argv[6],"10000000") ? 10000000 : 0;
+    int frame_poll = !strcmp(argv[7], "frame");
+    if ((!frame_poll && strcmp(argv[7], "fast")) || !codec || (!jitter && strcmp(argv[3],"fixed")) || (!elapsed && strcmp(argv[4],"nominal")) || !credit || !bitrate) return 4;
+    char name[4096];
+    if (snprintf(name,sizeof(name),"%s-ioctl.tsv",argv[8]) >= (int)sizeof(name)) return 4;
+    trace = fopen(name,"wx"); if (!trace) { perror("trace"); return 4; }
+    setvbuf(trace,NULL,_IOLBF,0);
+    fprintf(trace,"start_us\tend_us\top\tqueue\tindex\tq_tag\treturned_tag\tsequence\tbytesused\tflags\terrno\n");
+    if (snprintf(name,sizeof(name),"%s.%s",argv[8],argv[2]) >= (int)sizeof(name)) return 4;
+    FILE *stream = fopen(name,"wbx"); if (!stream) { perror("stream"); return 4; }
+    signal(SIGINT,on_signal); signal(SIGTERM,on_signal);
+    struct pf_t2 *s = NULL;
+    uint8_t *input = NULL, *packet = NULL;
+    struct record records[FRAMES] = {0};
+    unsigned sent=0, received=0, ordered=0, peak=0, recovery=0, keyfail=0;
+    unsigned gap=0, stall=0, drained=0, fatal=0;
+    size_t bytes=0;
+    int rc = pf_t2_open(argv[1],codec,WIDTH,HEIGHT,FPS,bitrate,&s), close_rc=0;
+    if (rc < 0) { printf("PF06 open rc=%d (%s)\n",rc,strerror(-rc)); fatal=1; goto done; }
+    if (pf_t2_credit(s) < credit) { puts("PF06 insufficient native queue credit"); fatal=1; goto done; }
+    // The only bridge state change: lower the output-credit limit for one A/B arm.
+    s->credit=credit;
+    printf("PF06 B8 codec=%s cadence=%s tag=%s credit=%u raw=%u cap=%u bitrate=%u poll=%s frames=%u\n",argv[2],argv[3],argv[4],credit,s->raw.count,s->cap.count,bitrate,argv[7],FRAMES);
+    input=malloc(s->input_size); packet=malloc(s->packet_capacity);
+    if(!input || !packet) { fatal=1; goto done; }
+    uint64_t start=now_us(), next=start, progress=start, observe_until=0, next_poll=start;
+    int prepared=0;
+    while(!interrupted && received < FRAMES) {
+        size_t len=0; uint64_t tag=0; int key=0;
+        rc=0;
+        if (!frame_poll || gap || now_us() >= next_poll) {
+            rc=pf_t2_poll(s,packet,s->packet_capacity,&len,&tag,&key);
+            if (rc==0) next_poll=now_us()+16667;
+        }
+        if(rc<0 || rc==2) { printf("PF06 poll rc=%d\n",rc); fatal=1; break; }
+        if(rc==1) {
+            uint64_t at=now_us(); int i=locate(records,sent,tag);
+            if(i<0 || records[i].received) { printf("PF06 unknown/duplicate tag=%" PRIu64 "\n",tag); fatal=1; break; }
+            if((unsigned)i!=received && !gap) {
+                gap=1; observe_until=at+500000;
+                printf("PF06 GAP expected=%u expected_tag=%" PRIu64 " actual=%d actual_tag=%" PRIu64 " sent=%u pending=%u\n",received,records[received].tag,i,tag,sent,s->pending);
+            }
+            records[i].received=at; records[i].key=key; ++received;
+            if(!gap) ++ordered;
+            if(i==0 || forced((unsigned)i)) {
+                printf("PF06 KEY frame=%d flag=%d latency_us=%" PRIu64 "\n",i,key,at-records[i].accepted);
+                if(!key) ++keyfail; else if(i) ++recovery;
+            }
+            if(fwrite(packet,1,len,stream)!=len) { perror("write stream"); fatal=1; break; }
+            bytes+=len; progress=at;
+            if(gap && received==sent) break;
+            continue;
+        }
+        uint64_t now=now_us();
+        if(gap) { if(now>=observe_until) break; nap(); continue; }
+        if(now-progress>1500000 || now-start>40000000) {
+            printf("PF06 STALL sent=%u received=%u pending=%u\n",sent,received,s->pending); stall=1; break;
+        }
+        if(sent<FRAMES && s->pending<credit && now>=next) {
+            if(!prepared) { fill(input,sent); prepared=1; }
+            now=now_us(); tag=frame_tag(sent,elapsed,now-start);
+            rc=pf_t2_submit(s,input,s->input_size,tag,forced(sent));
+            if(rc==0) {
+                records[sent]=(struct record){.tag=tag,.accepted=now}; ++sent;
+                next=now+interval(sent,jitter); prepared=0;
+                if(s->pending>peak) peak=s->pending;
+            } else if(rc!=-EAGAIN) { printf("PF06 submit rc=%d\n",rc); fatal=1; break; }
+        }
+        nap();
+    }
+    if(!interrupted && !fatal && !gap && !stall && sent==FRAMES && received==FRAMES) {
+        uint64_t deadline=now_us()+2000000;
+        while(!interrupted && now_us()<deadline) {
+            rc=pf_t2_stop(s);
+            if(!rc) break;
+            if(rc!=-EAGAIN) { fatal=1; break; }
+            nap();
+        }
+        if(!fatal && rc==0) while(!interrupted && now_us()<deadline) {
+            size_t len=0; uint64_t tag=0; int key=0;
+            rc=pf_t2_poll(s,packet,s->packet_capacity,&len,&tag,&key);
+            if(rc==2) { drained=1; break; }
+            if(rc!=0) { fatal=1; break; }
+            nap();
+        }
+        if(!drained) fatal=1;
+    }
+    stats(records,sent);
+    printf("PF06 missing indexes:");
+    for(unsigned i=0;i<sent;++i) if(!records[i].received) printf(" %u",i);
+    puts("");
+    if(gap) printf("PF06 post-gap received=%u of %u (no new inputs after first gap)\n",received,sent);
+    if (snprintf(name,sizeof(name),"%s-frames.tsv",argv[8]) >= (int)sizeof(name)) { fatal=1; goto done; }
+    FILE *frames=fopen(name,"wx");
+    if(!frames) { fatal=1; goto done; }
+    fprintf(frames,"frame\ttag_us\tsubmit_us\treceive_us\tkey\n");
+    for(unsigned i=0;i<sent;++i) fprintf(frames,"%u\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%d\n",i,records[i].tag,records[i].accepted,records[i].received,records[i].key);
+    if(fclose(frames)<0) fatal=1;
+done:
+    if(s) close_rc=pf_t2_close(s);
+    if(close_rc || ferror(trace) || ferror(stream)) fatal=1;
+    if(fclose(stream)<0) fatal=1;
+    if(fclose(trace)<0) fatal=1;
+    free(input); free(packet);
+    int result=interrupted ? 5 : fatal ? 4 : gap || stall || !drained ? 2 : keyfail || recovery!=3 ? 3 : 0;
+    printf("PF06 SUMMARY submitted=%u received=%u ordered=%u bytes=%zu peak=%u gap=%u stall=%u drain=%u forced=%u keyfail=%u close_rc=%d rc=%d\n",sent,received,ordered,bytes,peak,gap,stall,drained,recovery,keyfail,close_rc,result);
+    return result;
+}
