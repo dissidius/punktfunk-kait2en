@@ -33,7 +33,9 @@ trap 'exit 143' TERM
         printf '%s name=%s\n' "/dev/${dev##*/}" "$(cat "$dev/name")"
     done
 } | tee "$work/results.log"
-# Only run this script after installing the package containing sidecar-selftest.
+# Refuse older packages before invoking the new diagnostic.
+installed=$(rpm -q --qf '%{VERSION}-%{RELEASE}' punktfunk)
+[[ "$installed" == '0.49.0-1.kait2en.18.g5198aaa.fc45' ]] || { echo "ERROR: Build 18 required (installed: $installed)" >&2; exit 1; }
 for codec in h264 hevc; do
     echo "===== $codec 1920x1080@60 20Mbps =====" | tee -a "$work/results.log"
     timeout --signal=TERM --kill-after=5s 30s punktfunk-host sidecar-selftest "$codec" "$work/$codec.$codec" 2>&1 | tee "$work/$codec-native.log"
