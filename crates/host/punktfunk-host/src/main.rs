@@ -522,10 +522,10 @@ fn real_main() -> Result<()> {
         }
         if args.first().map(String::as_str) == Some("vaapi-quality-probe") {
             anyhow::ensure!(
-                args.len() == 4,
-                "usage: punktfunk-host vaapi-quality-probe RENDER_NODE BGRX_INPUT H264_OUTPUT"
+                args.len() == 5,
+                "usage: punktfunk-host vaapi-quality-probe RENDER_NODE BGRX_INPUT H264_OUTPUT full|studio"
             );
-            return pf_encode::kait2en_vaapi_quality_probe(&args[1], &args[2], &args[3]);
+            return pf_encode::kait2en_vaapi_quality_probe(&args[1], &args[2], &args[3], &args[4]);
         }
         #[cfg(target_arch = "x86_64")]
         if args.first().map(String::as_str) == Some("sidecar-selftest") {

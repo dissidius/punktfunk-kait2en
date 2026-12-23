@@ -400,7 +400,12 @@ pub fn kait2en_vaapi_selftest(node: &str, profile: &str) -> Result<()> {
 }
 
 /// Encode a fixed synthetic BGRx sequence on an explicit render node.
-pub fn kait2en_vaapi_quality_probe(node: &str, input: &str, output: &str) -> Result<()> {
+pub fn kait2en_vaapi_quality_probe(
+    node: &str,
+    input: &str,
+    output: &str,
+    range: &str,
+) -> Result<()> {
     use std::io::{Read, Write};
 
     const WIDTH: u32 = 1920;
@@ -410,6 +415,11 @@ pub fn kait2en_vaapi_quality_probe(node: &str, input: &str, output: &str) -> Res
     const BITRATE: u64 = 16_946_000;
     const FRAME_BYTES: usize = (WIDTH * HEIGHT * 4) as usize;
 
+    let full_range = match range {
+        "full" => true,
+        "studio" => false,
+        _ => bail!("range must be full or studio"),
+    };
     let node = std::fs::canonicalize(node).context("resolve explicit render node")?;
     ensure!(
         pf_gpu::enumerate()
@@ -441,11 +451,11 @@ pub fn kait2en_vaapi_quality_probe(node: &str, input: &str, output: &str) -> Res
         8,
         ChromaFormat::Yuv420,
         false,
-        false,
+        full_range,
         &knobs,
     )?;
     println!(
-        "PF05 QUALITY path={} low_power={} vbv_frames={} bitrate_bps={BITRATE}",
+        "PF05 QUALITY path={} low_power={} vbv_frames={} bitrate_bps={BITRATE} range={range}",
         enc.node.display(),
         enc.session.as_ref().is_some_and(|s| s.low_power()),
         enc.params.vbv_frames
