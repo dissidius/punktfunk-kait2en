@@ -424,6 +424,18 @@ fn rgb_nv12(input: &[u8], output: &mut [u8], w: usize, h: usize, format: PixelFo
 
 const LIVE_WAIT: Duration = Duration::from_millis(300);
 const LIVE_READY_MAX: usize = 8;
+// Limit the lifetime total, not just consecutive stalls after successful AUs.
+const LIVE_RESET_MAX: u32 = 5;
+
+fn live_stamp(elapsed: Duration) -> u64 {
+    1_000_000_000 + elapsed.as_nanos() as u64
+}
+
+fn check_live_order(expected: Option<u64>, actual: u64) -> Result<()> {
+    ensure!(expected == Some(actual),
+        "Sidecar output order mismatch: expected_ns={expected:?} actual_ns={actual}");
+    Ok(())
+}
 
 pub(crate) struct SidecarEncoder {
     session: Option<Sidecar>,
@@ -434,6 +446,11 @@ pub(crate) struct SidecarEncoder {
     forced: BTreeSet<u64>,
     submitted: u64,
     collected: u64,
+    epoch: Instant,
+    total_submitted: u64,
+    total_collected: u64,
+    abandoned: u64,
+    resets: u32,
     force_next: bool,
     block_poll: bool,
     next_submit: Option<Instant>,
@@ -461,6 +478,11 @@ impl SidecarEncoder {
             forced: BTreeSet::new(),
             submitted: 0,
             collected: 0,
+            epoch: Instant::now(),
+            total_submitted: 0,
+            total_collected: 0,
+            abandoned: 0,
+            resets: 0,
             force_next: false,
             block_poll: false,
             next_submit: None,
@@ -478,21 +500,26 @@ impl SidecarEncoder {
         self.session.as_mut().context("Sidecar session closed")
     }
 
-    // Capture PTS can repeat; V4L2 needs one strictly increasing tag per submit.
-    fn timestamp(&self, index: u64) -> u64 {
-        1_000_000_000 + index * 1_000_000_000 / u64::from(self.params.fps)
-    }
-
     fn collect_one(&mut self) -> Result<bool> {
+        let expected = self.session()?.pending.first_key_value().map(|(_, stamp)| *stamp);
         let Some(packet) = self.session()?.poll()? else { return Ok(false) };
         ensure!(self.ready.len() < LIVE_READY_MAX, "Sidecar detached AU queue full");
-        ensure!(packet.pts_ns == self.timestamp(self.collected), "Sidecar output order mismatch");
+        if let Err(error) = check_live_order(expected, packet.pts_ns) {
+            tracing::warn!(
+                expected_ns = ?expected, actual_ns = packet.pts_ns,
+                submitted = self.submitted, collected = self.collected,
+                pending = self.submitted - self.collected, keyframe = packet.keyframe,
+                "PF06 Sidecar timestamp gap"
+            );
+            return Err(error);
+        }
         let forced = self.forced.remove(&packet.pts_ns);
         ensure!(!forced || packet.keyframe, "Sidecar forced keyframe missing");
         if forced {
             tracing::debug!(frame = self.collected, "PF06 Sidecar keyframe confirmed");
         }
         self.collected += 1;
+        self.total_collected += 1;
         self.ready.push_back(EncodedFrame {
             data: packet.data,
             pts_ns: packet.pts_ns - 1_000_000_000,
@@ -546,11 +573,13 @@ impl Encoder for SidecarEncoder {
             }
         }
         let deadline = Instant::now() + LIVE_WAIT;
-        let stamp = self.timestamp(self.submitted);
         let need_key = self.submitted == 0 || self.force_next;
         loop {
             ensure!(Instant::now() < deadline, "Sidecar output credit timeout");
             let now = Instant::now();
+            // Timestamp the actual submission attempt, after CSC and pacing.
+            // A quiet desktop must not compress elapsed time into nominal FPS.
+            let stamp = live_stamp(now.duration_since(self.epoch));
             let session = self.session.as_mut().context("Sidecar session closed")?;
             // The first input is an automatic IDR; request only subsequent recovery IDRs.
             if session.submit(&self.nv12, stamp, self.force_next && self.submitted != 0)? {
@@ -558,6 +587,7 @@ impl Encoder for SidecarEncoder {
                 if need_key { self.forced.insert(stamp); }
                 self.force_next = false;
                 self.submitted += 1;
+                self.total_submitted += 1;
                 return Ok(());
             }
             // Raw-buffer reclaim is not an output credit. Detach the oldest AU
@@ -598,6 +628,12 @@ impl Encoder for SidecarEncoder {
     }
 
     fn reset(&mut self) -> bool {
+        if self.resets >= LIVE_RESET_MAX {
+            tracing::warn!(resets = self.resets, "PF06 Sidecar lifetime reset limit");
+            return false;
+        }
+        self.resets += 1;
+        self.abandoned += self.submitted - self.collected + self.ready.len() as u64;
         if let Some(old) = self.session.take() {
             if let Err(e) = old.close() {
                 tracing::warn!(error = %e, "PF06 Sidecar reset close");
@@ -609,9 +645,14 @@ impl Encoder for SidecarEncoder {
                 self.session = Some(session);
                 self.ready.clear(); self.forced.clear();
                 self.submitted = 0; self.collected = 0;
+                self.epoch = Instant::now();
                 self.force_next = false; self.next_submit = None;
                 self.draining = false;
-                tracing::info!("PF06 Sidecar live encoder reset");
+                tracing::info!(
+                    resets = self.resets, total_submitted = self.total_submitted,
+                    total_collected = self.total_collected, abandoned = self.abandoned,
+                    "PF06 Sidecar live encoder reset"
+                );
                 true
             }
             Err(e) => {
@@ -642,8 +683,13 @@ impl Drop for SidecarEncoder {
                 tracing::warn!(error = %e, "PF06 Sidecar teardown close");
             }
         }
-        tracing::info!(submitted = self.submitted, collected = self.collected,
-            "PF06 Sidecar live encoder closed");
+        tracing::info!(
+            codec = ?self.params.codec, width = self.params.width, height = self.params.height,
+            submitted = self.total_submitted, collected = self.total_collected,
+            abandoned = self.abandoned, resets = self.resets,
+            pending = self.submitted - self.collected, ready = self.ready.len(),
+            "PF06 Sidecar live encoder closed"
+        );
     }
 }
 
@@ -692,6 +738,18 @@ mod live_tests {
     }
 
     #[test]
+    fn kait2en_selftest_sidecar_live_timestamps() {
+        let a = live_stamp(Duration::from_millis(10));
+        let b = live_stamp(Duration::from_millis(27));
+        let c = live_stamp(Duration::from_millis(730));
+        assert_eq!(b - a, 17_000_000);
+        assert_eq!(c - b, 703_000_000);
+        assert!(check_live_order(Some(a), a).is_ok());
+        assert!(check_live_order(Some(a), b).is_err());
+        assert!(check_live_order(None, c).is_err());
+    }
+
+    #[test]
     fn kait2en_selftest_sidecar_single_live_lease() {
         let one = LiveLease::acquire().unwrap();
         assert!(LiveLease::acquire().is_err());
@@ -699,3 +757,4 @@ mod live_tests {
         assert!(LiveLease::acquire().is_ok());
     }
 }
+

@@ -13,7 +13,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 17: Intel-first happy path hardware-validated; AMD native H.26x verified, physical failover untested; persistent activation confirmed; true HDR/4:4:4 not negotiated |
-| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1 B3/B4 and Stage 2 B5 native package H.264+HEVC validated; Stage 3 B6 opt-in live CPU-capture Sidecar route implemented, CI and live client validation pending |
+| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1 B3/B4 and Stage 2 B5 native package H.264+HEVC validated; Stage 3 B6 live hardware confirmed, 22 resets; B7 elapsed timestamps and bounded recovery pending validation |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
 
@@ -749,3 +749,34 @@ ladder applies; no hardware reset. Colour and live cadence unproven.
 Unit tests cover CSC, explicit mode gate, lease and resolver caps;
 Fedora CI compile and hardware tests pending. B6 is a temporary live
 experiment; no client UI settings and no change to normal selection.
+
+
+
+## PF-06 B6 live result / B7 timing diagnostic (2026-12-23)
+
+Build 19 ee6791d installed successfully. Archive
+PF06-SIDECAR-B6-LIVE-20261223-125607-6ZtEKL.tar.gz:
+Sidecar identified on /dev/video7 (docked), live H.264 1080p60 at
+25.641 Mbps and HEVC 720p60 at 16.946 Mbps opened. H.264 reset 15
+times, HEVC reset 7 times; every reset reported output order mismatch.
+The first H.264 reset was after ~85 s. The final generation close
+counters (561/561 and 1093/1093) hide earlier discarded work.
+HEVC and H.264 1080p60 with 20 Mbps client setting resolved to
+16.946 Mbps actual bitrate, below the 20 Mbps floor, so Intel VAAPI
+opened instead. Both local audio defaults restored on all four
+sessions; Intel-first flags restored. No reported Sidecar detach.
+B6 is not a stability pass; the harness exit only proves codec opens.
+
+B7 tests the variable-cadence hypothesis: use elapsed monotonic time
+at each actual submit attempt instead of nominal frame-index time,
+preserve strict FIFO matching against the oldest outstanding tag,
+log both tags and queue depth on a gap, track cumulative submissions,
+collections, abandoned work and resets across encoder generations.
+Cap in-place resets at five per live encoder, even when normal
+host watchdog accounting clears its consecutive-reset count.
+Do not silently accept missing AUs or misassociate the host stamp FIFO.
+The timestamp hypothesis is not proven; genuine rate-control drops
+or firmware reorder may still need further driver/transport work.
+Keep the validated bitrate floor; no automatic selection change.
+B7 requires sustained 1080p60 actual Sidecar opens for both codecs,
+zero resets/gaps, enough frames, and visual/client validation.
