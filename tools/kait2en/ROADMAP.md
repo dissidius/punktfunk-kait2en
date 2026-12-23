@@ -780,3 +780,42 @@ or firmware reorder may still need further driver/transport work.
 Keep the validated bitrate floor; no automatic selection change.
 B7 requires sustained 1080p60 actual Sidecar opens for both codecs,
 zero resets/gaps, enough frames, and visual/client validation.
+
+
+## PF-05 H.264 quality / PF-06 B7 bandwidth constraint (2026-12-23)
+
+Build 20 f44b8d2 installed successfully. B7 archive
+PF06-SIDECAR-B7-LIVE-20261223-141304-vSYz2l.tar.gz has zero actual
+Sidecar opens: 20 Mbps wire budget yields 16.946 Mbps initial encoder
+budget, below the 1080p60 Sidecar floor, so Intel VAAPI handles both
+sessions. The B7 harness correctly reports FAIL for the missing
+Sidecar validation and restores Intel-first flags. Do not infer an
+encoder regression or a timestamp-fix pass. The user's current network
+limit is intentional (20 Mbps); run B7 at 720p60 instead, without
+lowering the validated 1080p floor or increasing the wire budget.
+The post-test AMD comparison explicitly overrides GPU Auto; restore
+GPU/Encoder Auto in UI before the next diagnostics.
+
+Huawei P40 Pro screenshots matched to journal timestamps:
+| Time | Encoder | Codec | Receive Mbps | Host ms | Decode ms |
+| --- | --- | --- | ---: | ---: | ---: |
+| 14:15:42 | Intel | H.264 | 17.7 | 13.0 | 191.4 |
+| 14:15:54 | Intel | H.264 | 17.7 | 15.1 | 191.1 |
+| 14:16:39 | Intel | HEVC | 17.7 | 12.5 | 40.0 |
+| 14:24:34 | AMD | H.264 | 14.0 | 17.7 | 190.7 |
+| 14:25:22 | AMD | HEVC | 13.6 | 17.2 | 40.3 |
+
+All overlays show 0% lost/skipped. Intel H.264 exhibits blur/blocking
+in ground and shadow detail; both HEVC and AMD H.264 appear cleaner.
+User additionally reports similar Sidecar H.264 artifacts; the B7
+screenshots do not establish Sidecar quality. Intel H.264 used
+profile 7 entrypoint 8 (EncSliceLP); AMD H.264 entrypoint 6 (EncSlice).
+Test Intel full EncSlice via existing PUNKTFUNK_VAAPI_LOW_POWER=0
+temporary drop-in against confirmed low-power baseline at same
+1080p60, 20 Mbps, same scene and client. This is an isolation test,
+not proof of a driver bug or permanent change. Keep Intel first.
+HiSilicon AVC decoder reports ~191 ms across both GPU encoders vs
+~40 ms HEVC. Separate client latency issue; Honor comparison useful.
+Do not interpret decoder timing as whole-stream input latency.
+The tests do not require a new RPM, retain normal configuration,
+and bundle logs in one tar.gz per diagnostic.
