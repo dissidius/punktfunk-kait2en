@@ -1,0 +1,70 @@
+--- a/session.c
++++ b/session.c
+@@ -687,6 +687,7 @@
+ 			goto out;
+ 		}
+ 	}
++	f->pf06_empty_reply = !status && !data_len;
+ 	f->frame_id = frame_id;
+ 	f->status = status;
+ 	f->keyframe = sync;
+--- a/sidecar.h
++++ b/sidecar.h
+@@ -75,6 +75,7 @@
+ 	u32 frame_id;
+ 	s32 status;
+ 	bool keyframe;
++	bool pf06_empty_reply;
+ 	size_t len;
+ 	u8 data[];
+ };
+--- a/video.c
++++ b/video.c
+@@ -15,6 +15,11 @@
+ #include <media/v4l2-mem2mem.h>
+ #include <media/videobuf2-vmalloc.h>
+ 
++/* PF06 diagnostic only: expose acknowledged empty replies as non-LAST completions. */
++static bool pf06_report_empty;
++module_param(pf06_report_empty, bool, 0600);
++MODULE_PARM_DESC(pf06_report_empty, "PF06 diagnostic empty reply completions");
++
+ #define T2SC_NAME		"t2-sidecar"
+ #define T2SC_MIN_WIDTH		128
+ #define T2SC_MIN_HEIGHT		128
+@@ -366,7 +371,8 @@
+ 			kvfree(f);
+ 			continue;
+ 		}
+-		memcpy(vb2_plane_vaddr(&dst->vb2_buf, 0), f->data, f->len);
++		if (f->len)
++			memcpy(vb2_plane_vaddr(&dst->vb2_buf, 0), f->data, f->len);
+ 		vb2_set_plane_payload(&dst->vb2_buf, 0, f->len);
+ 		dst->vb2_buf.timestamp = m->timestamp;
+ 		dst->timecode = m->timecode;
+@@ -374,8 +380,13 @@
+ 		dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+ 				V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_TIMECODE);
+ 		dst->flags |= m->flags & V4L2_BUF_FLAG_TIMECODE;
+-		dst->flags |= f->keyframe ? V4L2_BUF_FLAG_KEYFRAME : V4L2_BUF_FLAG_PFRAME;
+-		if (ctx->drain_done && list_empty(&ctx->out_list)) {
++		if (f->len)
++			dst->flags |= f->keyframe ? V4L2_BUF_FLAG_KEYFRAME : V4L2_BUF_FLAG_PFRAME;
++		else {
++			dst->flags &= ~V4L2_BUF_FLAG_LAST;
++			pr_info("PF06_B22 completion frame=%u bytes=0\n", f->frame_id);
++		}
++		if (f->len && ctx->drain_done && list_empty(&ctx->out_list)) {
+ 			dst->flags |= V4L2_BUF_FLAG_LAST;
+ 			ctx->drain_done = false;
+ 			v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
+@@ -410,7 +421,8 @@
+ {
+ 	struct t2sc_ctx *ctx = READ_ONCE(video->active);
+ 
+-	if (!ctx || f->status || !f->len) {
++	if (!ctx || f->status || (!f->len &&
++	    (!f->pf06_empty_reply || !READ_ONCE(pf06_report_empty)))) {
+ 		if (f->status)
+ 			pr_warn("frame %u: encoder status %d\n", f->frame_id, f->status);
+ 		kvfree(f);
