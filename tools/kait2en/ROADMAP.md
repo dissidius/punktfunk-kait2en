@@ -1413,3 +1413,41 @@ disconnected, verify stock restoration and upload the complete tar.gz.
 
 Production remains Build 23 with Intel first and AMD fallback.
 Sidecar stays experimental. Keep the 20 Mbps client network setting.
+
+## PF-06 B15 interrupted by a device detach (2026-12-24)
+
+B15 compiled the exact B14 driver srcversion E42140120BA259A1EE972F3.
+The first arm was H.264 fixed QP 40, the known complete B13 reference.
+At 02:32:10.269 +0100, the floor configuration and session open
+were acknowledged. At 02:32:10.393, the kernel reported frame 0
+not taken (-ENODEV), followed by an unexpected Sidecar detach.
+Inputs 1 and 2 returned the same error. The user-space probe
+received no CAPTURE payload, poll and close returned -19, and the
+guard stopped before running any further arm. The driver's close
+summary reported zero replies, zero empty replies and zero
+encoder-status errors. The driver was deliberately removed during
+restoration; the original module returned, and the encoder attached
+at 02:32:14.099. Stock srcversion 126C975CE87957D83360B91,
+original device inventory and zero Punktfunk sessions were confirmed.
+
+This is an interrupted transport experiment, not a new QP40
+rate-control failure. No new bracket result can be inferred. B7
+720p live testing previously logged the same frame 0–2 ENODEV
+sequence and unexpected detach, followed by a new Apple 05ac:9312
+USB enumeration through apple_t2_vhci_hcd. B15 used the same
+temporary module that completed B14 sessions, so these data alone
+do not implicate the guard or ramp. The underlying cause is unknown.
+
+Before reboot, module switches or further Sidecar tests, collect
+the broad kernel journal around 02:32:10 +0100 using
+pf06-sidecar-detach-collect.sh. The old filtered collector omitted
+unrelated USB-core/bridge/power messages that may explain the
+detach. Capture the whole two-minute window, relevant previous-day
+transport messages and current read-only sysfs topology/power/module
+state. No hub reset, driver change, USB payload trace, reboot or
+runtime power change is performed. The collector packs a tar.gz.
+A local journal fixture verified archive creation and serial
+redaction; the actual event journal remains to be collected.
+Do not auto-retry the failed B15 arm. Inspect the broader evidence
+before deciding whether a clean boot and single instrumented retry
+are appropriate. Production Build 23 remains Intel first, AMD fallback.
