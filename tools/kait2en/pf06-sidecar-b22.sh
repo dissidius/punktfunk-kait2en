@@ -10,7 +10,7 @@ case ${1:---build-only} in
     --build-only|--temporary-module) mode=${1:---build-only};;
     *) echo "Usage: $0 [--build-only|--temporary-module]" >&2; exit 1;;
 esac
-base=https://raw.githubusercontent.com/dissidius/punktfunk-kait2en/960876d3b11d3a5f8d50a2fe2141d6844104c448
+base=https://raw.githubusercontent.com/dissidius/punktfunk-kait2en/2a81650aa37874e50d57378b8c4a716af0d86741
 mkdir -p "$HOME/Downloads"
 work=$(mktemp -d "$HOME/Downloads/.pf06-b22-XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -21,13 +21,13 @@ fetch_source() {
     digest=$(sha256sum < "$dest")
     [[ ${digest%% *} == "$expected" ]] || { echo "Checksum mismatch for $path" >&2; exit 1; }
 }
-echo "PF06 B22 checking the pinned diagnostic sources..."
+echo "PF06 B22 revision 1 checking the pinned diagnostic sources..."
 fetch_source tools/kait2en/pf06-b22-harness.sh \
     dbc7e86eb54dd622f892964ca190f3d8a2603b7841c033fe2203f7b53d05a1be
 fetch_source tools/kait2en/pf06-b22-module.sh \
-    13397eb24e34935609507c6759289134e925569406a17a5216edc12e0f0d090d
+    14f6e6d9c3b71398716d2bf250404cfbce808d329ee1b9a5171d3538615da94f
 fetch_source tools/kait2en/pf06-b22-empty.patch \
-    764930eae98229fff318b8bae4296607a4255cf6f53b0e9b375bd17555fa1d20
+    0a16b3416c0662cab63d0d6d6a902b09f8e24b628a9cce0bff7aa305c2174035
 fetch_source tools/kait2en/pf06-b22-validate.py \
     152f81a97e16d11c431a38d786da0922aafbaa802ee66c73e67f73da3cadcb44
 fetch_source tools/kait2en/pf06-b22-quality.c \
