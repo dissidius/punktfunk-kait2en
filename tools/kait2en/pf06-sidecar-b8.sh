@@ -12,7 +12,8 @@ elif [[ $# == 1 && ( $1 == --b12-temporary-module || $1 == --b12-build-only ) ]]
 elif [[ $# == 1 && ( $1 == --b13-temporary-module || $1 == --b13-build-only ) ]]; then stage=B13; target=600
 elif [[ $# == 1 && ( $1 == --b14-temporary-module || $1 == --b14-build-only ) ]]; then stage=B14; target=600
 elif [[ $# == 1 && ( $1 == --b15-temporary-module || $1 == --b15-build-only ) ]]; then stage=B15; target=600
-elif (( $# )); then fail "Use --b9 or a B10 through B15 launcher."; fi
+elif [[ $# == 1 && ( $1 == --b16-temporary-module || $1 == --b16-build-only ) ]]; then stage=B16; target=1800
+elif (( $# )); then fail "Use --b9 or a B10 through B16 launcher."; fi
 for c in cc ffprobe ffmpeg python3 timeout flock tar tee systemctl journalctl punktfunk-host fuser; do
     command -v "$c" >/dev/null || fail "Missing $c."
 done
@@ -51,8 +52,9 @@ finish() {
     trap - EXIT
     trap '' INT TERM HUP
     set +e
-    if [[ $stage == B1[012345] ]] && declare -F b10_cleanup >/dev/null; then
+    if [[ $stage == B1[0-6] ]] && declare -F b10_cleanup >/dev/null; then
         b10_cleanup || rc=1
+        if declare -F b16_trace_end >/dev/null; then b16_trace_end || rc=1; fi
         kernel_slice "$start" > "$out/kernel-through-restore.log"
     else
         kernel_slice "$start" > "$out/kernel-sidecar.log"
@@ -132,17 +134,18 @@ fi
 cp "$src" "$bridge" "$out/"
 cc -std=c11 -O2 -Wall -Wextra -Werror "$out/pf06-v4l2-sidecar-b8.c" -o "$out/probe"
 "$out/probe" --selftest
-if [[ $stage == B1[12345] ]]; then "$out/probe" --cut-selftest; fi
-if [[ $stage == B1[345] ]]; then
+if [[ $stage == B1[1-6] ]]; then "$out/probe" --cut-selftest; fi
+if [[ $stage == B1[3-6] ]]; then
     guard_test=1
     if [[ $stage == B14 ]]; then guard_test=2; fi
     if [[ $stage == B15 ]]; then guard_test=3; fi
+    if [[ $stage == B16 ]]; then guard_test=4; fi
     cc -std=c11 -O2 -Wall -Wextra -Werror -DPF06_WIDTH=1920 -DPF06_HEIGHT=1080 \
         -DPF06_PRESSURE_FRAMES="$target" -DPF06_GUARD_TEST="$guard_test" "$out/pf06-v4l2-sidecar-b8.c" -o "$out/probe-1080"
     "$out/probe-1080" --selftest
     "$out/probe-1080" --cut-selftest
 fi
-if [[ $stage == B1[2345] ]]; then
+if [[ $stage == B1[2-6] ]]; then
     # Keep room for captured streams plus the archive.
     available=$(df -Pk "$out" | awk 'END {print $4}')
     [[ $available =~ ^[0-9]+$ ]] && (( available >= 2097152 )) || fail "Need at least 2 GiB free in Downloads."
@@ -166,7 +169,7 @@ prefix, codec, count, check_decode, poll, *dimensions = sys.argv[1:]
 count = int(count)
 height = int(dimensions[0]) if dimensions else 720
 guard_stage = dimensions[1] if len(dimensions) > 1 else ""
-guard_test = guard_stage in ("B13","B14","B15")
+guard_test = guard_stage in ("B13","B14","B15","B16")
 width = height * 16 // 9
 def require(ok, message):
     if not ok:
@@ -229,13 +232,24 @@ if check_decode == "yes":
     require(s["pix_fmt"] in ("yuv420p","yuvj420p") and len(pics)==count,"decoded frames")
     print("PF06 decoded pictures:",len(pics),"decoder key flags:",sum(int(f.get("key_frame",0)) for f in pics))
 if count in (600,1800):
-    pending=peak=hits=idx=0
+    pending=peak=hits=idx=overlap=0
+    queued = False
+    if guard_stage == "B16":
+        label = prefix.rsplit("/", 1)[-1]
+        mode = label.split("-")[5]
+        require(mode in ("queued","barrier") and poll == "cutidr" and count == 1800, "queue mode")
+        queued = mode == "queued"
+        with open(prefix+"-native.log") as f:
+            runs = [line for line in f if line.startswith("PF06 B16 codec=")]
+        require(len(runs) == 1 and f" poll={mode} " in runs[0], "probe mode")
     last_step = (24 if codec == "h264" else 18) if guard_stage == "B14" else 6
-    offsets = (24,) if guard_stage == "B15" else range(6,last_step+1,6)
+    offsets = (24,) if guard_stage in ("B15","B16") else range(6,last_step+1,6)
     boundaries = requested | {i+offset for i in requested for offset in offsets if i+offset < count}
     for e in events:
         if e["queue"]=="10" and e["op"]=="Q":
-            if guard_test and idx in boundaries:
+            if idx in requested and pending:
+                overlap += 1
+            if guard_test and not queued and idx in boundaries:
                 require(pending == 0, f"undrained QP boundary at {idx}")
             idx+=1
             pending+=1
@@ -256,6 +270,12 @@ if count in (600,1800):
                 left += 1
             max_window = max(max_window, window)
         print(f"PF06 peak one-second submitted-time Mbps={max_window*8/1e6:.3f}")
+    if guard_stage == "B16":
+        require(idx == count and pending == 0, "final queue state")
+        print(f"PF06 {mode} requests_with_pending_output={overlap}/{len(requested)-1}")
+        if queued and not overlap:
+            print("PF06 coverage incomplete. No keyframe request overlapped a pending output.")
+            sys.exit(42)
     if fps<59:
         print("PF06 coverage note: average submission rate below 59 fps")
         if count == 1800 or guard_test:
@@ -272,7 +292,7 @@ passes=0; failures=0; pending=0; incomplete=0
 validate_case() {
     local label=$1 codec=$2 native=$3 poll=$4 prefix="$out/$1" summary sent received ordered
     local decoder_pattern decode=not-run verdict probe_rc=0 decode_rc=0 validate_rc=0 height=720
-    if [[ $stage == B1[2345] && $label == *-1080p-* ]]; then height=1080; fi
+    if [[ $stage == B1[2-6] && $label == *-1080p-* ]]; then height=1080; fi
     summary=$(grep '^PF06 SUMMARY ' "$prefix-native.log" | tail -n1 || true)
     sent=$(sed -nE 's/.* submitted=([0-9]+).*/\1/p' <<< "$summary")
     received=$(sed -nE 's/.* received=([0-9]+).*/\1/p' <<< "$summary")
@@ -284,7 +304,7 @@ validate_case() {
         else
             if [[ "$codec" == h264 ]]; then decoder_pattern='^[[:space:]]*V[^[:space:]]*[[:space:]]+(h264|libopenh264)[[:space:]]'
             else decoder_pattern='^[[:space:]]*V[^[:space:]]*[[:space:]]+(hevc|libde265)[[:space:]]'; fi
-            if [[ $stage == B1[12345] ]]; then
+            if [[ $stage == B1[1-6] ]]; then
                 # OpenH264 and native FFmpeg decode the B10 P pictures differently.
                 decoder_pattern="^[[:space:]]*V[^[:space:]]*[[:space:]]+$codec[[:space:]]"
             fi
@@ -317,7 +337,7 @@ run_case() {
     local codec=$1 cadence=$2 tag=$3 credit=$4 bitrate=$5 poll=$6
     local label="$1-$2-$3-c$4-$5-$6${7:+-$7}" prefix case_start native=0 summary attempt
     local height=720 probe="$out/probe" limit=50
-    if [[ $stage == B1[2345] ]]; then
+    if [[ $stage == B1[2-6] ]]; then
         height=$9
         [[ $height == 720 || $height == 1080 ]] || fail "Invalid diagnostic resolution."
         probe="$out/probe-$height"
@@ -330,7 +350,7 @@ run_case() {
     echo "===== $label ($target frames, ${height}p, SDR 8-bit 4:2:0) ====="
     timeout --kill-after=5s "${limit}s" "$probe" "$dev" "$codec" "$cadence" "$tag" "$credit" "$bitrate" "$poll" "$prefix" > "$prefix-native.log" 2>&1 || native=$?
     cat "$prefix-native.log"
-    if [[ $stage == B1[012345] ]]; then
+    if [[ $stage == B1[0-6] ]]; then
         for ((attempt=0;attempt<10;attempt++)); do
             kernel_slice "$case_start" > "$prefix-kernel.log"
             if grep -q 'PF06_B10 close ' "$prefix-kernel.log"; then break; fi
@@ -341,7 +361,7 @@ run_case() {
     fi
     inventory > "$prefix-video-nodes.txt"
     summary=$(grep '^PF06 SUMMARY ' "$prefix-native.log" | tail -n1 || true)
-    if [[ $stage == B1[012345] ]]; then
+    if [[ $stage == B1[0-6] ]]; then
         printf '%s\t%s\t%s\t%s\n' "$label" "$codec" "$native" "$8" >> "$out/arms.tsv"
     else
         validate_case "$label" "$codec" "$native" "$poll"
@@ -357,21 +377,24 @@ run_case() {
     grep -q ' close_rc=0 ' <<< "$summary" || fail "No clean native close."
     sleep 2
 }
-if [[ $stage == B1[012345] ]]; then
+if [[ $stage == B1[0-6] ]]; then
     source "$here/pf06-b10-module.sh"
     b10_matrix "$1"
-    if [[ $1 == --b10-build-only || $1 == --b11-build-only || $1 == --b12-build-only || $1 == --b13-build-only || $1 == --b14-build-only || $1 == --b15-build-only ]]; then exit 0; fi
+    if [[ $1 == "--${stage,,}-build-only" ]]; then exit 0; fi
     b10_restore || fail "Stock Sidecar restoration needs attention."
+    if [[ $stage == B16 ]]; then
+        b16_trace_end || fail "Check trace restoration and USB identity in the archive."
+    fi
     while IFS=$'\t' read -r label codec native qp; do
         check=fast
-        if [[ $stage == B1[12345] ]]; then
+        if [[ $stage == B1[1-6] ]]; then
             check=${label#*-}
             check=${check%%-*}
         fi
         validate_case "$label" "$codec" "$native" "$check"
     done < "$out/arms.tsv"
     b10_report
-    if [[ $stage == B1[12345] ]]; then
+    if [[ $stage == B1[1-6] ]]; then
         echo "Full decode and luma comparison need native FFmpeg decoders. Archive any pending streams."
     fi
 else

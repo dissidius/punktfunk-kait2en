@@ -13,7 +13,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 17: Intel-first happy path hardware-validated; AMD native H.26x verified, physical failover untested; persistent activation confirmed; true HDR/4:4:4 not negotiated |
-| PF-06 | Apple T2 Sidecar H.264/HEVC integration | B10 matched all 18 missing pictures to empty T2 replies. B11 tests keyframes at scene changes. The B7 detach remains open. |
+| PF-06 | Apple T2 Sidecar H.264/HEVC integration | B15 fixed QP floors 38–40 passed 600 pictures per codec at 1080p. B16 tests sustained output with queued keyframe requests. The intermittent USB detach remains open. |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
 
@@ -1505,3 +1505,60 @@ the next diagnostic step instead of repeated encoding attempts.
 
 Production remains Build 23, Intel preferred and AMD fallback.
 T2 Sidecar stays experimental. Keep the 20 Mbps client setting.
+
+## PF-06 traced B15 results and B16 queue comparison (2026-12-24)
+
+The traced retry contains one ten-case run. The separate transport
+archive is a byte-identical copy. All 4,207 inputs were reclaimed.
+Each of the four missing pictures matched a status-zero, zero-byte
+T2 reply. The driver and all seven selected trace sites returned to
+their original state. USB port 11 kept device number 11. The two
+driver detach/attach pairs align with the module switches. There was
+no USB disconnect on this retry. The earlier detach is unresolved.
+
+Native FFmpeg independently decoded all six complete 1920×1080
+SDR 8-bit 4:2:0 streams, 600 pictures each. All six have IDRs at
+0, 73, 150, 263, 300, 420, 450 and 503. The encoder added frame 420.
+The rates below use submission time. Y-PSNR measures synthetic luma.
+
+| QP floor | H.264 fps | Mbps | Y-PSNR dB | HEVC fps | Mbps | Y-PSNR dB |
+| --- | --- | --- | --- | --- | --- | --- |
+| 40 | 59.15 | 8.435 | 23.784 | 59.15 | 10.023 | 22.720 |
+| 39 | 59.36 | 9.372 | 24.499 | 59.16 | 10.859 | 22.961 |
+| 38 | 59.32 | 10.542 | 25.323 | 59.18 | 11.501 | 23.514 |
+
+Both fixed-37 runs missed input 75, two pictures after IDR 73.
+With a 24-picture floor of 40 followed by 36, H.264 missed input
+421 after automatic IDR 420. HEVC missed input 24 when the first
+guard ended. The timing alone cannot identify the firmware cause.
+Floor 38 gave the highest luma score among complete runs on each
+codec. Its submit-to-capture p95 was 22.505 ms for H.264 and
+24.621 ms for HEVC. Phone quality and end-to-end latency remain open.
+
+### B16
+
+Run `pf06-sidecar-b16.sh --temporary-module` once with the host running
+and all clients disconnected. The default option only checks the build.
+B16 keeps the same temporary driver patches, Build 23 native bridge,
+16.946 Mbps encoder budget, four credits and fixed minimum QP of 38.
+Each codec runs 1,800 pictures per mode at a 60 fps target. The
+comparison reverses the mode order for HEVC.
+
+- Barrier mode waits for all pending captures before each keyframe
+  request and 24 inputs later, including the opening interval.
+- Queued mode removes those waits. Both modes still drain at the end.
+  The trace counts requests made with earlier captures pending.
+  Zero such requests in queued mode or a rate below 59 fps leaves
+  coverage incomplete. Each full run must cover 11 detected cuts,
+  nine scheduled requests and an opening IDR. Extra IDRs are reported.
+
+The test checks USB identity, traces selected VHCI port events and
+stops on a device fault without a reset or automatic retry. Check
+`RESTORED=yes`, `TRACE_RESTORED=yes` and `USB_IDENTITY=unchanged`.
+Share the single B16 transport tar.gz even on failure or pending
+software decode. The archive includes the queue traces and streams.
+
+Local simulated V4L2 runs exercised both modes and both codecs.
+A simulated disconnect stopped the matrix and preserved the archive.
+Hardware validation remains pending. Build 23 retains Intel first,
+AMD fallback and experimental Sidecar. Keep the client at 20 Mbps.

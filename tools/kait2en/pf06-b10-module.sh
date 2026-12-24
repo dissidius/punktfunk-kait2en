@@ -24,8 +24,8 @@ b10_build() {
         fail "Installed and running Sidecar must both match the tested stock version."
     b10_builddir=$(mktemp -d /var/tmp/pf06-b10-XXXXXXXX)
     cp "$here/pf06-b10-sidecar.patch" "$out/"
-    if [[ $stage == B1[345] ]]; then cp "$here/pf06-b13-sidecar.patch" "$out/"; fi
-    if [[ $stage == B1[45] ]]; then cp "$here/pf06-b14-sidecar.patch" "$out/"; fi
+    if [[ $stage == B1[3-6] ]]; then cp "$here/pf06-b13-sidecar.patch" "$out/"; fi
+    if [[ $stage == B1[4-6] ]]; then cp "$here/pf06-b14-sidecar.patch" "$out/"; fi
     echo "Building a temporary Sidecar module from KaiT2en-Fedora $rev"
     for file in Makefile bplist.c bplist.h session.c sidecar.h usb.c video.c; do
         if ! git -C "$repo" cat-file blob "$rev:$dir/$file" > "$b10_builddir/$file" 2>/dev/null; then
@@ -50,14 +50,14 @@ STOCK
 eae9390085b097fb019464fc671ba838a71bf0a0c990d5d7aff97b5c0907c307  session.c
 6f2dfc3913da05363cb3ce4ba922673954d7e7d3ad46ff8cba0aa03ae45a11e5  sidecar.h
 PATCHED
-        if [[ $stage == B1[345] ]]; then
+        if [[ $stage == B1[3-6] ]]; then
             git apply --no-index "$out/pf06-b13-sidecar.patch" || exit 1
             sha256sum -c - <<'GUARDED' || exit 1
 06e69cb50d941a82f0f0470af2da558577aff7937797f2e8a0d39919e97adff1  session.c
 dd43be06ff2a661615d29894b719a9fc122ddfdc3d593c6c508f8c60bebd00fc  sidecar.h
 GUARDED
         fi
-        if [[ $stage == B1[45] ]]; then
+        if [[ $stage == B1[4-6] ]]; then
             git apply --no-index "$out/pf06-b14-sidecar.patch" || exit 1
             sha256sum -c - <<'RAMPED' || exit 1
 a0adee70a281ba0abbcce5cb23adcb4165c0746186d68ff12f39e3fe5864e2a5  session.c
@@ -74,11 +74,11 @@ RAMPED
        $(modinfo -F vermagic "$ko") == "$(modinfo -F vermagic t2_sidecar)" ]] ||
         fail "Temporary module identity or kernel version mismatch."
     modinfo -p "$ko" | grep -q '^pf06_min_qp:' || fail "Missing diagnostic parameter."
-    if [[ $stage == B1[345] ]]; then
+    if [[ $stage == B1[3-6] ]]; then
         modinfo -p "$ko" | grep -q '^pf06_guard_qp:' || fail "Missing guard floor parameter."
         modinfo -p "$ko" | grep -q '^pf06_guard_frames:' || fail "Missing guard length parameter."
     fi
-    if [[ $stage == B1[45] ]]; then
+    if [[ $stage == B1[4-6] ]]; then
         modinfo -p "$ko" | grep -q '^pf06_ramp_step:' || fail "Missing ramp step parameter."
     fi
     echo "PF06 $stage build verified srcversion=$b10_src"
@@ -99,7 +99,7 @@ b10_load() {
     for c in sudo rmmod insmod modprobe udevadm; do command -v "$c" >/dev/null || fail "Missing $c."; done
     [[ -x $sign && $(cat "$out/kernel-access.txt") == available ]] ||
         fail "This test needs the kernel signing tool and access to the kernel journal."
-    echo "B10 uses sudo to sign a temporary module with the local DKMS key and switch only t2_sidecar."
+    echo "$stage uses sudo to sign a temporary module with the local DKMS key and switch only t2_sidecar."
     echo "Keep this terminal open until RESTORED=yes. No module is installed."
     stock_key=$(modinfo -F sig_key t2_sidecar)
     [[ -n $stock_key ]] || fail "Expected a signed stock module."
@@ -128,7 +128,7 @@ b10_load() {
     b10_root=''
     dev=$(b10_find) || fail "Sidecar did not return after the switch."
     initial_identity=$(stat -Lc '%d:%i:%t:%T' "$dev")
-    echo "B10 temporary Sidecar $dev identity=$initial_identity"
+    echo "$stage temporary Sidecar $dev identity=$initial_identity"
     kernel_slice "$start" > "$out/kernel-switch.log"
     start=$(date '+%Y-%m-%d %H:%M:%S.%6N')
 }
@@ -168,17 +168,17 @@ b10_cleanup() {
 }
 b10_arm() {
     local codec=$1 qp=$2 mode=$3 label=qp$2 height=${4:-720}
-    if [[ $stage == B1[2345] ]]; then label="${height}p-$label"; fi
+    if [[ $stage == B1[2-6] ]]; then label="${height}p-$label"; fi
     local guard_qp=${5:-0} guard_frames=${6:-0} ramp=${7:-0}
-    if [[ $stage == B1[345] ]]; then label="$label-g${guard_qp}x${guard_frames}"; fi
-    if [[ $stage == B1[45] ]]; then label="$label-r$ramp"; fi
+    if [[ $stage == B1[3-6] ]]; then label="$label-g${guard_qp}x${guard_frames}"; fi
+    if [[ $stage == B1[4-6] ]]; then label="$label-r$ramp"; fi
     if [[ $qp == -1 ]]; then label=control; fi
     check_idle; check_node
     b10_test_loaded || fail "Temporary module changed during $stage."
     [[ $(cat "$b10_sys/refcnt") == 0 ]] || fail "Sidecar is in use."
     printf '%s\n' "$qp" | sudo tee "$b10_param" >/dev/null
     [[ $(sudo cat "$b10_param") == "$qp" ]] || fail "QP parameter readback mismatch."
-    if [[ $stage == B1[345] ]]; then
+    if [[ $stage == B1[3-6] ]]; then
         local guard_param="$b10_sys/parameters/pf06_guard_qp"
         local frames_param="$b10_sys/parameters/pf06_guard_frames"
         printf '%s\n' "$guard_qp" | sudo tee "$guard_param" >/dev/null
@@ -186,24 +186,43 @@ b10_arm() {
         [[ $(sudo cat "$guard_param") == "$guard_qp" && $(sudo cat "$frames_param") == "$guard_frames" ]] ||
             fail "Guard parameter readback mismatch."
     fi
-    if [[ $stage == B1[45] ]]; then
+    if [[ $stage == B1[4-6] ]]; then
         local ramp_param="$b10_sys/parameters/pf06_ramp_step"
         printf '%s\n' "$ramp" | sudo tee "$ramp_param" >/dev/null
         [[ $(sudo cat "$ramp_param") == "$ramp" ]] || fail "Ramp parameter readback mismatch."
     fi
-    run_case "$codec" "$mode" elapsed 4 16946000 fast "$label" "$qp" "$height"
+    local poll=fast
+    if [[ $stage == B16 ]]; then
+        [[ $qp == 38 && $guard_qp == 0 && $guard_frames == 0 && $ramp == 0 ]] ||
+            fail "The queue comparison requires a fixed QP floor of 38."
+        poll=$8
+        b16_check_usb
+    fi
+    run_case "$codec" "$mode" elapsed 4 16946000 "$poll" "$label" "$qp" "$height"
 }
 b10_matrix() {
     local codec qp limit
     b10_build
     b10_quality_build
-    if [[ $1 == --b10-build-only || $1 == --b11-build-only || $1 == --b12-build-only || $1 == --b13-build-only || $1 == --b14-build-only || $1 == --b15-build-only ]]; then
+    if [[ $1 == "--${stage,,}-build-only" ]]; then
         echo "Build check complete. No driver switch."
         return
     fi
-    [[ $1 == --b10-temporary-module || $1 == --b11-temporary-module || $1 == --b12-temporary-module || $1 == --b13-temporary-module || $1 == --b14-temporary-module || $1 == --b15-temporary-module ]] || fail "Missing module opt-in."
+    [[ $1 == "--${stage,,}-temporary-module" ]] || fail "Missing module opt-in."
+    if [[ $stage == B16 ]]; then
+        source "$here/pf06-b16-trace.sh"
+        b16_trace_begin
+    fi
     b10_load
     : > "$out/arms.tsv"
+    if [[ $stage == B16 ]]; then
+        # Reverse the order for HEVC so the same mode does not always go first.
+        b10_arm h264 38 cutidr 1080 0 0 0 barrier
+        b10_arm h264 38 cutidr 1080 0 0 0 queued
+        b10_arm hevc 38 cutidr 1080 0 0 0 queued
+        b10_arm hevc 38 cutidr 1080 0 0 0 barrier
+        return
+    fi
     if [[ $stage == B15 ]]; then
         for codec in h264 hevc; do
             # Same driver as B14; bracket the fixed floor before testing a longer guard.
@@ -277,7 +296,7 @@ int main(void) {
     return 0;
 }
 C
-    if [[ $stage == B1[345] ]]; then
+    if [[ $stage == B1[3-6] ]]; then
         cc -std=c11 -O2 -Wall -Wextra -Werror -DPF06_WIDTH=1920 -DPF06_HEIGHT=1080 \
             -DPF06_PRESSURE_FRAMES="$target" -DPF06_GUARD_TEST=1 "$out/quality.c" -lm -o "$out/quality-1080"
     elif [[ $stage == B12 ]]; then
@@ -296,14 +315,14 @@ b10_report() {
     cp "$here/pf06-b10-report.py" "$out/"
     while IFS=$'\t' read -r label native sent received ordered decoded verdict; do
         if [[ $verdict != pass ]]; then
-            # A full B14 stream below the pacing target still has useful quality data.
-            [[ $stage == B1[45] && $verdict == coverage-incomplete && $decoded == pass ]] || continue
+            # Keep luma scores for complete streams with insufficient timing coverage.
+            [[ $stage == B1[4-6] && $verdict == coverage-incomplete && $decoded == pass ]] || continue
         fi
         prefix=$out/$label
         codec=${label%%-*}
-        if [[ $stage == B1[12345] ]]; then decoder=(-c:v "$codec"); fi
+        if [[ $stage == B1[1-6] ]]; then decoder=(-c:v "$codec"); fi
         quality="$out/quality"
-        if [[ $stage == B1[2345] ]]; then
+        if [[ $stage == B1[2-6] ]]; then
             case "$label" in
                 *-720p-*) quality="$out/quality-720";;
                 *-1080p-*) quality="$out/quality-1080";;
@@ -321,7 +340,7 @@ b10_report() {
     done < "$out/summary.tsv"
     python3 "$out/pf06-b10-report.py" "$out" "$stage" || rc=$?
     if (( rc != 0 )); then incomplete=$((incomplete+1)); fi
-    if [[ $stage == B1[2345] ]]; then
+    if [[ $stage == B1[2-6] ]]; then
         echo "$stage: check RESTORED and replies.tsv for every case."
     else
         echo "$stage counts control failures too. Check RESTORED and replies.tsv."

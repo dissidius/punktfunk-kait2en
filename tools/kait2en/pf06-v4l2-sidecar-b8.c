@@ -162,6 +162,14 @@ static unsigned difference(struct detector *d, const uint8_t *input) {
     return 0;
 }
 
+static const char *probe_stage(void) {
+    if (PF06_GUARD_TEST == 4) return "B16";
+    if (PF06_GUARD_TEST == 3) return "B15";
+    if (PF06_GUARD_TEST == 2) return "B14";
+    if (PF06_GUARD_TEST) return "B13";
+    return PRESSURE_FRAMES > 600 ? "B12" : "B11";
+}
+
 static int cut_selftest(void) {
     struct detector d = {0};
     static uint8_t image[WIDTH * HEIGHT * 3 / 2];
@@ -177,7 +185,7 @@ static int cut_selftest(void) {
         } else if (sum > max_normal) max_normal = sum;
     }
     printf("PF06 %s detector cuts=%u max_motion=%.3f min_cut=%.3f threshold=%.1f\n",
-           PF06_GUARD_TEST == 3 ? "B15" : PF06_GUARD_TEST == 2 ? "B14" : PF06_GUARD_TEST ? "B13" : PRESSURE_FRAMES > 600 ? "B12" : "B11", cuts, (double)max_normal/SAMPLES, (double)min_cut/SAMPLES, (double)CUT_SUM/SAMPLES);
+           probe_stage(), cuts, (double)max_normal/SAMPLES, (double)min_cut/SAMPLES, (double)CUT_SUM/SAMPLES);
     return cuts != PRESSURE_FRAMES / 150 - 1;
 }
 
@@ -215,7 +223,7 @@ int main(int argc, char **argv) {
         if (first != p[0] || p[0] < 16 || p[0] > 235) { free(p); return 1; }
         free(p); puts("PF06 B8/B9 selftest pass"); return 0;
     }
-    if (argc != 9) { fprintf(stderr,"Usage: %s DEVICE h264|hevc fixed|jitter|bars|detail|observe|cutidr nominal|elapsed 3|4 BITRATE fast|frame|hold PREFIX\n",argv[0]); return 4; }
+    if (argc != 9) { fprintf(stderr,"Usage: %s DEVICE h264|hevc fixed|jitter|bars|detail|observe|cutidr nominal|elapsed 3|4 BITRATE fast|frame|hold|barrier|queued PREFIX\n",argv[0]); return 4; }
     unsigned codec = !strcmp(argv[2], "h264") ? 1 : !strcmp(argv[2], "hevc") ? 2 : 0;
     int jitter = !strcmp(argv[3],"jitter"), elapsed = !strcmp(argv[4],"elapsed");
     unsigned credit = !strcmp(argv[5],"3") ? 3 : !strcmp(argv[5],"4") ? 4 : 0;
@@ -224,13 +232,15 @@ int main(int argc, char **argv) {
     int measure = cut_idr || !strcmp(argv[3],"observe");
     int textured = measure || !strcmp(argv[3],"detail");
     if (PF06_GUARD_TEST && !cut_idr) return 4;
-    if (measure && (credit != 4 || bitrate != 16946000 || strcmp(argv[7],"fast"))) return 4;
+    int queued = PF06_GUARD_TEST == 4 && !strcmp(argv[7], "queued");
+    int fast = PF06_GUARD_TEST == 4 ? queued || !strcmp(argv[7], "barrier") : !strcmp(argv[7], "fast");
+    if (measure && (credit != 4 || bitrate != 16946000 || !fast)) return 4;
     int pressure = textured || !strcmp(argv[3],"bars");
     int hold = !strcmp(argv[7],"hold");
     unsigned target = pressure ? PRESSURE_FRAMES : FRAMES;
     if ((hold && (!pressure || credit != 4)) || (pressure && !elapsed)) return 4;
     int frame_poll = !strcmp(argv[7], "frame");
-    if ((!hold && !frame_poll && strcmp(argv[7], "fast")) || !codec || (!pressure && !jitter && strcmp(argv[3],"fixed")) || (!elapsed && strcmp(argv[4],"nominal")) || !credit || !bitrate) return 4;
+    if ((!hold && !frame_poll && !fast) || !codec || (!pressure && !jitter && strcmp(argv[3],"fixed")) || (!elapsed && strcmp(argv[4],"nominal")) || !credit || !bitrate) return 4;
     char name[4096];
     if (snprintf(name,sizeof(name),"%s-ioctl.tsv",argv[8]) >= (int)sizeof(name)) return 4;
     trace = fopen(name,"wx"); if (!trace) { perror("trace"); return 4; }
@@ -250,7 +260,7 @@ int main(int argc, char **argv) {
     if (pf_t2_credit(s) < credit) { puts("PF06 insufficient native queue credit"); fatal=1; goto done; }
     // The only bridge state change: lower the output-credit limit for one A/B arm.
     s->credit=credit;
-    printf("PF06 %s codec=%s cadence=%s tag=%s credit=%u raw=%u cap=%u bitrate=%u poll=%s frames=%u\n",measure ? (PF06_GUARD_TEST == 3 ? "B15" : PF06_GUARD_TEST == 2 ? "B14" : PF06_GUARD_TEST ? "B13" : PRESSURE_FRAMES > 600 ? "B12" : "B11") : pressure ? "B9" : "B8",argv[2],argv[3],argv[4],credit,s->raw.count,s->cap.count,bitrate,argv[7],target);
+    printf("PF06 %s codec=%s cadence=%s tag=%s credit=%u raw=%u cap=%u bitrate=%u poll=%s frames=%u\n",measure ? probe_stage() : pressure ? "B9" : "B8",argv[2],argv[3],argv[4],credit,s->raw.count,s->cap.count,bitrate,argv[7],target);
     input=malloc(s->input_size); packet=malloc(s->packet_capacity);
     if(!input || !packet) { fatal=1; goto done; }
     uint64_t start=now_us(), next=start, progress=start, observe_until=0, next_poll=start;
@@ -310,12 +320,12 @@ int main(int argc, char **argv) {
         if(sent<target && s->pending<credit && now>=next) {
             if(!prepared) { fill(input,sent); prepared=1; }
             int request = forced(sent,pressure) || (cut_idr && sum >= CUT_SUM);
-            // All arms use the same potential floor-change boundaries.
-            // No preceding encode may remain outstanding during SetProperties.
+            // Drain before property changes. Only a fixed floor can use the
+            // queued comparison, which keeps the same four-credit limit.
             unsigned age = sent - last_guard;
             unsigned last_step = PF06_GUARD_TEST == 2 ? (codec == 1 ? 24 : 18) : 6;
-            int boundary = PF06_GUARD_TEST && (sent == 0 || request ||
-                (PF06_GUARD_TEST == 3 ? age == 24 :
+            int boundary = PF06_GUARD_TEST && !queued && (sent == 0 || request ||
+                (PF06_GUARD_TEST >= 3 ? age == 24 :
                  (age > 0 && age <= last_step && age % 6 == 0)));
             if (boundary && s->pending) { nap(); continue; }
             now=now_us(); tag=frame_tag(sent,elapsed,now-start);

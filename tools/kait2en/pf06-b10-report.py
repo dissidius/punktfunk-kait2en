@@ -11,8 +11,8 @@ def table(path):
         return list(csv.DictReader(f, delimiter="\t"))
 
 
-def cut_evidence(root, label, codec, mode, frames, events):
-    """Check IDRs by capture boundary even in a run that stopped at a gap."""
+def cut_evidence(root, label, codec, mode, frames, events, stage="B10"):
+    """Match each captured IDR to its input, including partial runs."""
     captures = [e for e in events if e["queue"] == "9" and e["op"] == "DQ" and int(e["bytesused"])]
     tags = {f["tag_us"]: int(f["frame"]) for f in frames}
     cuts = set(range(150, len(frames), 150))
@@ -43,12 +43,15 @@ def cut_evidence(root, label, codec, mode, frames, events):
                 idrs.add(i)
         if stream.read(1):
             raise ValueError(f"trailing data in {label}")
-    return [mode, indexes(sorted(cuts)), indexes(sorted(cuts & idrs)),
-            indexes(sorted(requests - idrs)), max(sizes.values(), default=0)]
+    result = [mode, indexes(sorted(cuts)), indexes(sorted(cuts & idrs)),
+              indexes(sorted(requests - idrs)), max(sizes.values(), default=0)]
+    if stage == "B16":
+        result.append(indexes(sorted(idrs - requests - {0})))
+    return result
 
 
 def guard_evidence(label, floor, frames, events, log, stage="B10"):
-    """Match property ACKs to the intended input boundaries."""
+    """Check driver acknowledgements and count requests with pending captures."""
     match = re.fullmatch(r".+-1080p-qp(\d+)-g(\d+)x(\d+)(?:-r(\d+))?", label)
     if not match or match[1] != floor:
         raise ValueError(f"invalid guard label {label}")
@@ -62,7 +65,8 @@ def guard_evidence(label, floor, frames, events, log, stage="B10"):
     applied = re.findall(r"PF06_B13 apply frame=(\d+) from=(\d+) to=(\d+) ret=(-?\d+)", log)
     starts = {0} | {int(r["frame"]) for r in frames if int(r["request"])}
     last_step = (24 if label.startswith("h264-") else 18) if ramp_test else 6
-    offsets = (24,) if stage == "B15" else range(6,last_step+1,6)
+    queued = stage == "B16" and "-queued-" in label
+    offsets = (24,) if stage in ("B15", "B16") else range(6,last_step+1,6)
     boundaries = starts | {i + offset for i in starts for offset in offsets}
     expected, last, current, protected = [], 0, initial, 0
     for i in range(len(frames)):
@@ -76,13 +80,15 @@ def guard_evidence(label, floor, frames, events, log, stage="B10"):
         if current != target:
             expected.append((str(i), str(current), str(target), "0"))
             current = target
-    pending = index = 0
+    pending = index = overlap = 0
     clean = True
     for event in events:
         if int(event["errno"]):
             clean = False
         if event["queue"] == "10" and event["op"] == "Q":
-            if index in boundaries and pending:
+            if index in starts and pending:
+                overlap += 1
+            if not queued and index in boundaries and pending:
                 clean = False
             pending += 1
             index += 1
@@ -91,9 +97,12 @@ def guard_evidence(label, floor, frames, events, log, stage="B10"):
         if pending < 0 or pending > 4:
             clean = False
     valid = configs == expected_config and applied == expected and clean and index == len(frames) and ramp_ok
-    result = [guard, length, protected, len(applied), "ack-barriers-match" if valid else "inconclusive"]
+    verdict = "ack-fixed-floor" if queued else "ack-barriers-match"
+    result = [guard, length, protected, len(applied), verdict if valid else "inconclusive"]
     if ramp_test:
         result.append(ramp)
+    if stage == "B16":
+        result.extend(["queued" if queued else "barrier", overlap])
     return result
 
 
@@ -132,19 +141,19 @@ def analyze(root, arm, result, stage="B10"):
     quality = root / (label + "-quality.tsv")
     psnr = "-"
     if quality.exists() and (result["verdict"] == "pass" or
-                             (stage in ("B14", "B15") and result["verdict"] == "coverage-incomplete" and result["decode"] == "pass")):
+                             (stage in ("B14", "B15", "B16") and result["verdict"] == "coverage-incomplete" and result["decode"] == "pass")):
         metric = re.search(r"^# y_psnr_db=(\S+)$", quality.read_text(), re.M)
         if metric:
             psnr = metric[1]
     span = int(frames[-1]["submit_us"]) - int(frames[0]["submit_us"]) if frames else 0
     fps = (sent - 1) * 1e6 / span if span > 0 else 0
-    rate = f"{sum(sizes) * 8 * fps / sent / 1e6:.3f}" if sent == received == (1800 if stage == "B12" else 600) else "-"
+    rate = f"{sum(sizes) * 8 * fps / sent / 1e6:.3f}" if sent == received == (1800 if stage in ("B12", "B16") else 600) else "-"
     extra = []
-    if stage in ("B11", "B12", "B13", "B14", "B15"):
-        extra = cut_evidence(root, label, codec, label.split("-")[1], frames, events)
+    if stage in ("B11", "B12", "B13", "B14", "B15", "B16"):
+        extra = cut_evidence(root, label, codec, label.split("-")[1], frames, events, stage)
     if stage == "B12":
         extra += [label.split("-")[-2]]
-    if stage in ("B13", "B14", "B15"):
+    if stage in ("B13", "B14", "B15", "B16"):
         guard = guard_evidence(label, floor, frames, events, log, stage)
         if guard[4] == "inconclusive":
             evidence = "inconclusive"
@@ -192,6 +201,15 @@ def main(root, stage="B10"):
         if [(a[0], a[1], a[3]) for a in arms] != expected:
             raise ValueError("incomplete B15 matrix")
         headers += " mode detected_cuts cut_IDRs requests_without_IDR max_AU_bytes guard_qp guard_frames guarded_inputs property_changes guard_evidence ramp_step"
+    elif stage == "B16":
+        order = [("h264", "barrier"), ("h264", "queued"), ("hevc", "queued"), ("hevc", "barrier")]
+        expected = [(f"{codec}-cutidr-elapsed-c4-16946000-{mode}-1080p-qp38-g0x0-r0", codec, "38")
+                    for codec, mode in order]
+        if [(a[0], a[1], a[3]) for a in arms] != expected:
+            raise ValueError("incomplete B16 matrix")
+        headers += " mode detected_cuts cut_IDRs requests_without_IDR max_AU_bytes automatic_IDRs"
+        headers += " guard_qp guard_frames guarded_inputs property_changes guard_evidence ramp_step"
+        headers += " queue_mode requests_with_pending_output"
     elif stage == "B10":
         expected = [(codec, str(qp)) for codec, high in [("h264", 38), ("hevc", 35)]
                     for qp in [-1, 24, 30, high]]
