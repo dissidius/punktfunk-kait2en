@@ -1,0 +1,58 @@
+--- a/session.c
++++ b/session.c
+@@ -22,8 +22,11 @@
+ static unsigned int pf06_ramp_step;
+ static unsigned int pf06_realtime = 1;
+ static unsigned int pf06_limit_125ms;
++static unsigned int pf06_low_latency;
+ module_param(pf06_realtime, uint, 0600);
+ module_param(pf06_limit_125ms, uint, 0600);
++module_param(pf06_low_latency, uint, 0600);
++MODULE_PARM_DESC(pf06_low_latency, "Request EnableLowLatencyRateControl at OpenSession (0 or 1)");
+ MODULE_PARM_DESC(pf06_realtime, "RealTime property (0 or 1)");
+ MODULE_PARM_DESC(pf06_limit_125ms, "Request 125ms DataRateLimits at the configured bitrate (0 or 1)");
+ module_param(pf06_guard_qp, int, 0600);
+@@ -160,12 +163,13 @@
+ 	int initial_qp = guard_frames ? guard_qp : floor_qp;
+ 	unsigned int realtime = READ_ONCE(pf06_realtime);
+ 	unsigned int limit = READ_ONCE(pf06_limit_125ms);
++	unsigned int low_latency = READ_ONCE(pf06_low_latency);
+ 	size_t y_size, uv_size;
+ 	int spec_len, attrs_len, ret;
+ 	s32 status;
+ 	u8 *buf;
+ 
+-	if (realtime > 1 || limit > 1 || (limit && p->bitrate < 64) ||
++	if (low_latency > 1 || realtime > 1 || limit > 1 || (limit && p->bitrate < 64) ||
+ 	    floor_qp < -1 || floor_qp > 51 || guard_frames > 30 ||
+ 	    (guard_frames && (floor_qp < 0 || guard_qp <= floor_qp || guard_qp > 51)) ||
+ 	    (!guard_frames && guard_qp) || ramp_step > 51 || (ramp_step && !guard_frames))
+@@ -190,6 +194,8 @@
+ 	/* Without a usage the T2's AVE client refuses to start ("usage is not set"). */
+ 	t2sc_bpw_init(&w);
+ 	t2sc_bpw_add(&w, "EncoderUsage", T2SC_BPW_INT, 1);
++	if (low_latency)
++		t2sc_bpw_add(&w, "EnableLowLatencyRateControl", T2SC_BPW_BOOL, 1);
+ 	spec_len = t2sc_bpw_dict(&w, buf + sizeof(*hdr), T2SC_PLIST_MAX);
+ 	/* AVE rejects pool buffers that are not IOSurface backed. */
+ 	t2sc_bpw_init(&w);
+@@ -213,8 +219,10 @@
+ 
+ 	ret = t2sc_request(dev, T2SC_PKT_OPEN, T2SC_NO_SESSION, buf,
+ 			   sizeof(*hdr) + spec_len + attrs_len, &reply);
+-	if (ret)
++	if (ret) {
++		pr_info("PF06_B24 spec low_latency=%u request_ret=%d\n", low_latency, ret);
+ 		goto err;
++	}
+ 	ret = t2sc_reply_status(reply, &status);
+ 	s->id = le16_to_cpu(((struct t2sc_hdr *)reply->data)->session);
+ 	kvfree(reply);
+@@ -222,6 +230,7 @@
+ 		pr_err("OpenSession %ux%u failed with status %d\n", p->width, p->height, status);
+ 		ret = -EIO;
+ 	}
++	pr_info("PF06_B24 spec low_latency=%u ret=%d\n", low_latency, ret);
+ 	if (ret)
+ 		goto err;
+ 
