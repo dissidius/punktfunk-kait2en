@@ -1147,3 +1147,64 @@ The detector self-test found exactly the three cuts with no extra
 triggers. Mock capture tests exercised both codecs, dropped frames
 and direct IDR checks. The B10 report reproduced byte for byte.
 B11 hardware testing and live validation remain pending.
+
+## PF-06 B11 results and B12 sustained validation (2026-12-24)
+
+B11 on Build 23 and kernel 7.3.9 reproduced the first cut failure in
+all four observe controls. All 11 missing pictures in the eight
+runs matched status-zero, zero-byte replies by frame ID. The native
+bridge reclaimed all 2,703 inputs. Independent native FFmpeg decoding
+returned 2,692 pictures, each matching its captured source index.
+The stock module was restored. No unexpected detach appeared.
+
+| Codec | QP floor | Observe ordered prefix | Cut-IDR ordered pictures | Cut-IDR luma PSNR |
+| --- | --- | --- | --- | --- |
+| H.264 | 24 | 150 | 600/600 | 34.257 dB |
+| H.264 | 30 | 150 | 600/600 | 31.565 dB |
+| HEVC | 24 | 150 | 286/600 | incomplete |
+| HEVC | 30 | 150 | 600/600 | 30.142 dB |
+
+The successful streams ran at 59.56, 59.60 and 59.54 submissions/s.
+Their encoded rates were 16.613, 12.520 and 13.682 Mbps respectively.
+Native decoding confirmed all requested IDRs at 0, 73, 150, 263, 300,
+450 and 503, plus an automatic IDR at 420. No missing frames in those
+three streams. HEVC QP 24 delivered the cut IDR but dropped frame 286
+during motion. Cut requests alone do not guarantee reliable delivery.
+
+At H.264 QP 24 the successful stream's luma PSNR is about 9.25 dB
+higher than B10's complete QP 38 stream. The improvement is specific
+to this reference sequence and native decoder. OpenH264 2.6.0 decoded the two complete H.264 streams to 14.852
+and 15.106 dB respectively with the same luma reference. The
+reference-picture discrepancy persists with cut IDRs. Android
+rendering and the bitstream's long-term reference handling still
+require separate checks.
+
+### Running B12
+
+Use the B12 launcher with `--temporary-module` and the B10 safety
+precautions. The driver patch, bitrate budget and native bridge are
+unchanged. Test the lowest floor that completed B11 for each codec:
+H.264 QP 24 and HEVC QP 30. Each runs 1,800 detailed inputs at 720p60,
+then each runs 1,800 detailed inputs generated at native 1080p60.
+The same 64 by 36 luma samples cover each resolution. Require 11
+detected scene cuts and nine other scheduled requests per complete run.
+The 720p generator extends the original sequence without looping it.
+At 1080p the generator increases the source pixel count and sample
+spacing. Self-tests check both full sequences before the module switch.
+
+Require exact queue timestamps, every payload, all 21 initial or
+requested IDRs and a clean drain. Mark a complete run below 59 average
+submissions/s as incomplete coverage. Record maximum AU size and the
+maximum one-second encoded byte sum indexed by submission time. That
+sum is not measured network throughput. Decode complete streams with
+the appropriate native software decoder and compare generated luma.
+Restore the stock module before software decoding. Archive streams
+and per-frame traces in a single tar.gz. The working directory requires
+at least 2 GiB free. Local mock V4L2 runs completed all four
+1,800-picture cases and exercised native decoding, missing decoder,
+dropped picture, missing IDR, detector coverage and slow-feed checks.
+Hardware results remain pending.
+
+Keep Build 23 as the production baseline, Intel first and AMD fallback.
+Do not enable Sidecar by default until sustained and real-client tests
+pass, including recovery from lost frames and unexpected detachment.

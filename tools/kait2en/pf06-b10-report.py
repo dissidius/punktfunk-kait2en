@@ -15,8 +15,9 @@ def cut_evidence(root, label, codec, mode, frames, events):
     """Check IDRs by capture boundary even in a run that stopped at a gap."""
     captures = [e for e in events if e["queue"] == "9" and e["op"] == "DQ" and int(e["bytesused"])]
     tags = {f["tag_us"]: int(f["frame"]) for f in frames}
-    cuts = {i for i in (150, 300, 450) if i < len(frames)}
-    scheduled = {i for i in (73, 263, 503) if i < len(frames)}
+    cuts = set(range(150, len(frames), 150))
+    scheduled = {base + offset for base in range(0, len(frames), 600)
+                 for offset in (73, 263, 503) if base + offset < len(frames)}
     expected = scheduled | (cuts if mode == "cutidr" else set())
     requests = {int(f["frame"]) for f in frames if int(f["request"])}
     detected = {int(f["frame"]) for f in frames if int(f["luma_sad"]) >= 40*64*36}
@@ -86,10 +87,12 @@ def analyze(root, arm, result, stage="B10"):
             psnr = metric[1]
     span = int(frames[-1]["submit_us"]) - int(frames[0]["submit_us"]) if frames else 0
     fps = (sent - 1) * 1e6 / span if span > 0 else 0
-    rate = f"{sum(sizes) * 8 * fps / sent / 1e6:.3f}" if sent == received == 600 else "-"
+    rate = f"{sum(sizes) * 8 * fps / sent / 1e6:.3f}" if sent == received == (1800 if stage == "B12" else 600) else "-"
     extra = []
-    if stage == "B11":
+    if stage in ("B11", "B12"):
         extra = cut_evidence(root, label, codec, label.split("-")[1], frames, events)
+    if stage == "B12":
+        extra += [label.split("-")[-2]]
     return [codec, floor, sent, received, indexes(missing), indexes(empty), evidence,
             sizes[0] if sizes else "-", f"{fps:.2f}", rate, psnr, result["verdict"], *extra]
 
@@ -105,6 +108,13 @@ def main(root, stage="B10"):
         if [(a[0], a[1], a[3]) for a in arms] != expected:
             raise ValueError("incomplete B11 matrix")
         headers += " mode detected_cuts cut_IDRs requests_without_IDR max_AU_bytes"
+    elif stage == "B12":
+        expected = [(f"{codec}-cutidr-elapsed-c4-16946000-fast-{height}p-qp{qp}", codec, str(qp))
+                    for height in (720, 1080)
+                    for codec, qp in (("h264", 24), ("hevc", 30))]
+        if [(a[0], a[1], a[3]) for a in arms] != expected:
+            raise ValueError("incomplete B12 matrix")
+        headers += " mode detected_cuts cut_IDRs requests_without_IDR max_AU_bytes resolution"
     elif stage == "B10":
         expected = [(codec, str(qp)) for codec, high in [("h264", 38), ("hevc", 35)]
                     for qp in [-1, 24, 30, high]]

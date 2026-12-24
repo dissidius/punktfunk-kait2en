@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourced by the PF06 harness. B10 and B11 share the same driver patch.
+# Sourced by the PF06 harness. The temporary-module tests share the same driver patch.
 b10_stock=126C975CE87957D83360B91
 b10_sys=/sys/module/t2_sidecar
 b10_param=$b10_sys/parameters/pf06_min_qp
@@ -144,26 +144,35 @@ b10_cleanup() {
     return "$failed"
 }
 b10_arm() {
-    local codec=$1 qp=$2 mode=$3 label=qp$2
+    local codec=$1 qp=$2 mode=$3 label=qp$2 height=${4:-720}
+    if [[ $stage == B12 ]]; then label="${height}p-$label"; fi
     if [[ $qp == -1 ]]; then label=control; fi
     check_idle; check_node
     b10_test_loaded || fail "Temporary module changed during $stage."
     [[ $(cat "$b10_sys/refcnt") == 0 ]] || fail "Sidecar is in use."
     printf '%s\n' "$qp" | sudo tee "$b10_param" >/dev/null
     [[ $(sudo cat "$b10_param") == "$qp" ]] || fail "QP parameter readback mismatch."
-    run_case "$codec" "$mode" elapsed 4 16946000 fast "$label" "$qp"
+    run_case "$codec" "$mode" elapsed 4 16946000 fast "$label" "$qp" "$height"
 }
 b10_matrix() {
     local codec qp limit
     b10_build
     b10_quality_build
-    if [[ $1 == --b10-build-only || $1 == --b11-build-only ]]; then
+    if [[ $1 == --b10-build-only || $1 == --b11-build-only || $1 == --b12-build-only ]]; then
         echo "Build check complete. No driver switch."
         return
     fi
-    [[ $1 == --b10-temporary-module || $1 == --b11-temporary-module ]] || fail "Missing module opt-in."
+    [[ $1 == --b10-temporary-module || $1 == --b11-temporary-module || $1 == --b12-temporary-module ]] || fail "Missing module opt-in."
     b10_load
     : > "$out/arms.tsv"
+    if [[ $stage == B12 ]]; then
+        # Compare the best complete B11 floor for each codec at each resolution.
+        b10_arm h264 24 cutidr 720
+        b10_arm hevc 30 cutidr 720
+        b10_arm h264 24 cutidr 1080
+        b10_arm hevc 30 cutidr 1080
+        return
+    fi
     for codec in h264 hevc; do
         if [[ $stage == B11 ]]; then
             # Reverse the order in the second pair.
@@ -203,20 +212,36 @@ int main(void) {
     return 0;
 }
 C
-    cc -std=c11 -O2 -Wall -Wextra -Werror "$out/quality.c" -lm -o "$out/quality"
+    if [[ $stage == B12 ]]; then
+        local height
+        for height in 720 1080; do
+            cc -std=c11 -O2 -Wall -Wextra -Werror -DPF06_WIDTH="$((height*16/9))" -DPF06_HEIGHT="$height" \
+                -DPF06_PRESSURE_FRAMES="$target" "$out/quality.c" -lm -o "$out/quality-$height"
+        done
+    else
+        cc -std=c11 -O2 -Wall -Wextra -Werror "$out/quality.c" -lm -o "$out/quality"
+    fi
 }
 b10_report() {
-    local label native sent received ordered decoded verdict prefix codec rc=0
+    local label native sent received ordered decoded verdict prefix codec rc=0 quality
     local -a decoder=()
     cp "$here/pf06-b10-report.py" "$out/"
     while IFS=$'\t' read -r label native sent received ordered decoded verdict; do
         [[ $verdict == pass ]] || continue
         prefix=$out/$label
         codec=${label%%-*}
-        if [[ $stage == B11 ]]; then decoder=(-c:v "$codec"); fi
-        if timeout --kill-after=2s 90s ffmpeg -nostdin -v error -xerror -hwaccel none \
+        if [[ $stage == B1[12] ]]; then decoder=(-c:v "$codec"); fi
+        quality="$out/quality"
+        if [[ $stage == B12 ]]; then
+            case "$label" in
+                *-720p-*) quality="$out/quality-720";;
+                *-1080p-*) quality="$out/quality-1080";;
+                *) fail "B12 quality resolution missing.";;
+            esac
+        fi
+        if timeout --kill-after=2s 180s ffmpeg -nostdin -v error -xerror -hwaccel none \
             -f "$codec" "${decoder[@]}" -i "$prefix.$codec" -pix_fmt yuv420p -fps_mode passthrough -f rawvideo - \
-            2>"$prefix-quality.log" | "$out/quality" > "$prefix-quality.tsv.partial"; then
+            2>"$prefix-quality.log" | "$quality" > "$prefix-quality.tsv.partial"; then
             mv "$prefix-quality.tsv.partial" "$prefix-quality.tsv"
         else
             echo "Luma comparison pending for $label."
@@ -225,5 +250,9 @@ b10_report() {
     done < "$out/summary.tsv"
     python3 "$out/pf06-b10-report.py" "$out" "$stage" || rc=$?
     if (( rc != 0 )); then incomplete=$((incomplete+1)); fi
-    echo "$stage counts control failures too. Check RESTORED and replies.tsv."
+    if [[ $stage == B12 ]]; then
+        echo "B12: check RESTORED and replies.tsv for every resolution."
+    else
+        echo "$stage counts control failures too. Check RESTORED and replies.tsv."
+    fi
 }

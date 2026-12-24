@@ -48,10 +48,21 @@ static int traced_ioctl(int fd, unsigned long request, void *arg) {
 #include "t2_sidecar_native.c"
 #undef ioctl
 
-enum { WIDTH = 1280, HEIGHT = 720, FPS = 60, FRAMES = 900, PRESSURE_FRAMES = 600 };
+#ifndef PF06_WIDTH
+#define PF06_WIDTH 1280
+#define PF06_HEIGHT 720
+#define PF06_PRESSURE_FRAMES 600
+#endif
+enum { WIDTH = PF06_WIDTH, HEIGHT = PF06_HEIGHT, FPS = 60,
+       PRESSURE_FRAMES = PF06_PRESSURE_FRAMES,
+       FRAMES = PRESSURE_FRAMES > 900 ? PRESSURE_FRAMES : 900 };
+_Static_assert(WIDTH % 64 == 0 && HEIGHT % 36 == 0 && WIDTH / 64 == HEIGHT / 36,
+               "expected a 64 by 36 sampling grid");
+_Static_assert(PRESSURE_FRAMES % 600 == 0, "expected complete pressure cycles");
 static void on_signal(int sig) { (void)sig; interrupted = 1; }
 static void nap(void) { struct timespec ts = {.tv_nsec = 200000}; nanosleep(&ts, NULL); }
 static int forced(unsigned i, int pressure) {
+    if (pressure) i %= 600;
     return pressure ? (i == 73 || i == 263 || i == 503) : (i == 173 || i == 503 || i == 733);
 }
 static uint64_t interval(unsigned i, int jitter) {
@@ -132,7 +143,7 @@ static void detail(uint8_t *dst, unsigned frame) {
     }
 }
 // Sample the same 64 by 36 luma grid in both arms before submission.
-enum { STEP = 20, SAMPLES = WIDTH / STEP * (HEIGHT / STEP), CUT_SUM = 40 * SAMPLES };
+enum { STEP = WIDTH / 64, SAMPLES = WIDTH / STEP * (HEIGHT / STEP), CUT_SUM = 40 * SAMPLES };
 struct detector { uint8_t last[SAMPLES]; int valid; };
 static unsigned difference(struct detector *d, const uint8_t *input) {
     unsigned sum = 0, k = 0;
@@ -155,16 +166,16 @@ static int cut_selftest(void) {
     for (unsigned i = 0; i < PRESSURE_FRAMES; ++i) {
         detail(image, i);
         unsigned sum = difference(&d, image);
-        int expected = i == 150 || i == 300 || i == 450;
+        int expected = i > 0 && i % 150 == 0;
         if ((sum >= CUT_SUM) != expected) return 1;
         if (expected) {
             ++cuts;
             if (sum < min_cut) min_cut = sum;
         } else if (sum > max_normal) max_normal = sum;
     }
-    printf("PF06 B11 detector cuts=%u max_motion=%.3f min_cut=%.3f threshold=%.1f\n",
-           cuts, (double)max_normal/SAMPLES, (double)min_cut/SAMPLES, (double)CUT_SUM/SAMPLES);
-    return cuts != 3;
+    printf("PF06 %s detector cuts=%u max_motion=%.3f min_cut=%.3f threshold=%.1f\n",
+           PRESSURE_FRAMES > 600 ? "B12" : "B11", cuts, (double)max_normal/SAMPLES, (double)min_cut/SAMPLES, (double)CUT_SUM/SAMPLES);
+    return cuts != PRESSURE_FRAMES / 150 - 1;
 }
 
 struct record { uint64_t tag, accepted, received; int key, request; unsigned sum; };
@@ -235,7 +246,7 @@ int main(int argc, char **argv) {
     if (pf_t2_credit(s) < credit) { puts("PF06 insufficient native queue credit"); fatal=1; goto done; }
     // The only bridge state change: lower the output-credit limit for one A/B arm.
     s->credit=credit;
-    printf("PF06 %s codec=%s cadence=%s tag=%s credit=%u raw=%u cap=%u bitrate=%u poll=%s frames=%u\n",measure ? "B11" : pressure ? "B9" : "B8",argv[2],argv[3],argv[4],credit,s->raw.count,s->cap.count,bitrate,argv[7],target);
+    printf("PF06 %s codec=%s cadence=%s tag=%s credit=%u raw=%u cap=%u bitrate=%u poll=%s frames=%u\n",measure ? (PRESSURE_FRAMES > 600 ? "B12" : "B11") : pressure ? "B9" : "B8",argv[2],argv[3],argv[4],credit,s->raw.count,s->cap.count,bitrate,argv[7],target);
     input=malloc(s->input_size); packet=malloc(s->packet_capacity);
     if(!input || !packet) { fatal=1; goto done; }
     uint64_t start=now_us(), next=start, progress=start, observe_until=0, next_poll=start;
@@ -281,7 +292,7 @@ int main(int argc, char **argv) {
         }
         uint64_t now=now_us();
         if(gap) { if(now>=observe_until) break; nap(); continue; }
-        if(now-progress>1500000 || now-start>40000000) {
+        if(now-progress>1500000 || now-start>(PRESSURE_FRAMES > 600 ? (uint64_t)target*1000000/FPS+25000000 : 40000000)) {
             printf("PF06 STALL sent=%u received=%u pending=%u\n",sent,received,s->pending); stall=1; break;
         }
         // Prepare before the deadline. Avoid accumulating fill time on each period.
@@ -361,7 +372,7 @@ done:
     if(fclose(stream)<0) fatal=1;
     if(fclose(trace)<0) fatal=1;
     free(input); free(packet);
-    int result=interrupted ? 5 : fatal ? 4 : gap || stall || !drained ? 2 : keyfail || recovery!=(cut_idr ? 6u : 3u) ? 3 : 0;
+    int result=interrupted ? 5 : fatal ? 4 : gap || stall || !drained ? 2 : keyfail || recovery!=(pressure ? target/600*3u + (cut_idr ? target/150-1 : 0u) : 3u) ? 3 : 0;
     printf("PF06 SUMMARY submitted=%u received=%u ordered=%u bytes=%zu peak=%u gap=%u stall=%u drain=%u forced=%u keyfail=%u close_rc=%d rc=%d\n",sent,received,ordered,bytes,peak,gap,stall,drained,recovery,keyfail,close_rc,result);
     return result;
 }
