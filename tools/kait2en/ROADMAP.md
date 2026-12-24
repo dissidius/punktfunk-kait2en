@@ -1208,3 +1208,71 @@ Hardware results remain pending.
 Keep Build 23 as the production baseline, Intel first and AMD fallback.
 Do not enable Sidecar by default until sustained and real-client tests
 pass, including recovery from lost frames and unexpected detachment.
+
+## PF-06 B12 results and B13 keyframe QP guard (2026-12-24)
+
+The two 720p60 B12 streams completed every input with all required
+IDRs and a clean drain. Independent native FFmpeg decoding returned
+1,800 pictures for each stream, with no decoder errors and the
+expected 1280x720 8-bit 4:2:0 format.
+
+| Codec | Floor | Ordered output | Actual fps | Encoded Mbps | Luma PSNR |
+| --- | --- | --- | --- | --- | --- |
+| H.264 | 24 | 1800/1800 | 59.67 | 16.606 | 34.079 dB |
+| HEVC | 30 | 1800/1800 | 59.65 | 13.679 | 30.032 dB |
+
+The H.264 and HEVC p99 submit-to-capture latencies were 19.730 and
+20.833 ms. The peak one-second encoded sums were 17.822 and 15.272
+Mbps. These are isolated encoder measurements. They exclude client
+decoding, display, live capture and network transport.
+
+At 1080p60 both codecs lost pictures before the first scene cut.
+H.264 at QP 24 emitted an 833,658-byte opening IDR and missed indexes
+1 and 2. HEVC at QP 30 emitted a 563,915-byte opening IDR and missed
+index 1. These are about 23.6 and 16 average frame budgets at
+16.946 Mbps and 60 fps. Opening slice QPs matched the requested floors.
+All three missing IDs matched empty, status-zero T2 replies. The
+remaining seven 1080p pictures decoded. All 3,610 raw buffers were
+reclaimed. No unexpected detach occurred. Stock module restoration
+was verified. This implicates pressure around the opening picture.
+The precise firmware rate-control behavior is not established.
+
+### Running B13
+
+Use the pinned B13 launcher with `--temporary-module`. It applies a
+second diagnostic-only patch after the B10 patch. The original
+module is not replaced on disk. Keep all clients disconnected.
+
+Run six 600-input cases at native 1080p60 on the first ten seconds of
+the B12 detail sequence, with four credits and 16.946 Mbps. For each
+codec compare the B12 base floor, fixed QP 40, then the base floor
+with a QP 40 guard for six inputs starting at frame zero or any
+explicitly requested IDR. H.264 base is 24 and HEVC base is 30.
+The fixed high floor is a diagnostic control. It is not a production
+quality target.
+
+Before each guard start or release, all three arms wait for previously
+submitted capture output. The driver also waits for previous EncodeFrame
+ACKs, applies the property on the ordered encoding worker, then submits
+the next frame. The open property starts at the guard floor. Runtime
+property failure latches an error before the next send. The log records
+the base, initial floor, guard parameters and each change's input
+index and return code. The report independently compares these with
+the submitted IDs and queue boundaries. Expected coverage for a full
+guard arm is 42 protected inputs and 13 acknowledged changes.
+The normal scene detector and recovery requests remain unchanged.
+A complete arm below 59 average submissions/s is incomplete coverage.
+Independent bitstream inspection is still required to establish actual
+slice QPs and image quality. Automatic IDRs not explicitly requested
+are outside the guard.
+
+The open and runtime QP values are sampled per session. The helper
+checks the patch and resulting file digests, signs the disposable
+module with the existing local key, restores stock before decoding,
+and archives all traces as tar.gz. Local tests used extracted guard
+logic, mock ACKs and delayed capture, including rejection of property
+errors and undrained boundaries. Kernel compilation on the target
+and actual Sidecar behavior remain pending.
+
+Build 23 remains the production baseline. Intel first, AMD fallback.
+Sidecar stays opt-in. 20 Mbps client setting is unchanged.

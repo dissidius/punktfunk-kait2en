@@ -1,0 +1,123 @@
+--- a/session.c
++++ b/session.c
+@@ -17,6 +17,12 @@
+ static int pf06_min_qp = -1;
+ module_param(pf06_min_qp, int, 0600);
+ MODULE_PARM_DESC(pf06_min_qp, "Minimum frame QP for a new session (-1 omits it)");
++static int pf06_guard_qp;
++static unsigned int pf06_guard_frames;
++module_param(pf06_guard_qp, int, 0600);
++module_param(pf06_guard_frames, uint, 0600);
++MODULE_PARM_DESC(pf06_guard_qp, "Temporary floor at startup or forced keyframe (0 disables)");
++MODULE_PARM_DESC(pf06_guard_frames, "Number of inputs protected by the temporary floor");
+ 
+ struct t2sc_cmtime {
+ 	__le64 value;
+@@ -139,12 +145,17 @@
+ 	struct t2sc_pkt *reply;
+ 	struct t2sc_bpw w;
+ 	int floor_qp = READ_ONCE(pf06_min_qp);
++	int guard_qp = READ_ONCE(pf06_guard_qp);
++	unsigned int guard_frames = READ_ONCE(pf06_guard_frames);
++	int initial_qp = guard_frames ? guard_qp : floor_qp;
+ 	size_t y_size, uv_size;
+ 	int spec_len, attrs_len, ret;
+ 	s32 status;
+ 	u8 *buf;
+ 
+-	if (floor_qp < -1 || floor_qp > 51)
++	if (floor_qp < -1 || floor_qp > 51 || guard_frames > 30 ||
++	    (guard_frames && (floor_qp < 0 || guard_qp <= floor_qp || guard_qp > 51)) ||
++	    (!guard_frames && guard_qp))
+ 		return -EINVAL;
+ 	s = kzalloc(sizeof(*s), GFP_KERNEL);
+ 	buf = kmalloc(sizeof(*hdr) + 2 * T2SC_PLIST_MAX, GFP_KERNEL);
+@@ -156,6 +167,11 @@
+ 	s->codec = p->codec;
+ 	s->width = p->width;
+ 	s->height = p->height;
++	s->pf06_base_qp = floor_qp;
++	s->pf06_guard_qp = guard_qp;
++	s->pf06_guard_frames = guard_frames;
++	s->pf06_current_qp = initial_qp;
++	s->pf06_next_qp = initial_qp;
+ 
+ 	/* Without a usage the T2's AVE client refuses to start ("usage is not set"). */
+ 	t2sc_bpw_init(&w);
+@@ -205,12 +221,14 @@
+ 	t2sc_bpw_add(&w, "AllowFrameReordering", T2SC_BPW_BOOL, 0);
+ 	t2sc_bpw_add(&w, "ExpectedFrameRate", T2SC_BPW_INT, p->fps);
+ 	t2sc_bpw_add(&w, "AverageBitRate", T2SC_BPW_INT, p->bitrate);
+-	if (floor_qp >= 0)
+-		t2sc_bpw_add(&w, "MinAllowedFrameQP", T2SC_BPW_INT, floor_qp);
++	if (initial_qp >= 0)
++		t2sc_bpw_add(&w, "MinAllowedFrameQP", T2SC_BPW_INT, initial_qp);
+ 	if (p->gop_size)
+ 		t2sc_bpw_add(&w, "MaxKeyFrameInterval", T2SC_BPW_INT, p->gop_size);
+ 	ret = t2sc_set_properties(s, &w);
+ 	pr_info("PF06_B10 open qp=%d ret=%d\n", floor_qp, ret);
++	pr_info("PF06_B13 config base=%d guard_qp=%d guard_frames=%u initial=%d ret=%d\n",
++		floor_qp, guard_qp, guard_frames, initial_qp, ret);
+ 	if (!ret)
+ 		ret = t2sc_get_layout(s);
+ 	if (ret)
+@@ -279,6 +297,12 @@
+ 	struct t2sc_bpw bw;
+ 	u32 row;
+ 
++	/* Frame zero starts a guard even without an explicit force request. */
++	if (force_keyframe)
++		s->pf06_last_key = frame_id;
++	s->pf06_next_qp = s->pf06_guard_frames &&
++		frame_id - s->pf06_last_key < s->pf06_guard_frames ?
++		s->pf06_guard_qp : s->pf06_base_qp;
+ 	s->tx_frame_id[s->cur] = frame_id;
+ 
+ 	memset(eh, 0, sizeof(*eh));
+@@ -350,6 +374,28 @@
+ 
+ 	if (READ_ONCE(s->dead))
+ 		return -ENODEV;
++	if (s->pf06_policy_error)
++		return s->pf06_policy_error;
++	/* The diagnostic drains previous capture output at each floor boundary.
++	 * Wait for the EncodeFrame ACK before the property transaction as well.
++	 */
++	if (s->pf06_next_qp != s->pf06_current_qp) {
++		struct t2sc_bpw w;
++
++		ret = t2sc_wait_all(s);
++		if (!ret) {
++			t2sc_bpw_init(&w);
++			t2sc_bpw_add(&w, "MinAllowedFrameQP", T2SC_BPW_INT, s->pf06_next_qp);
++			ret = t2sc_set_properties(s, &w);
++		}
++		pr_info("PF06_B13 apply frame=%u from=%d to=%d ret=%d\n",
++			s->tx_frame_id[i], s->pf06_current_qp, s->pf06_next_qp, ret);
++		if (ret) {
++			s->pf06_policy_error = ret;
++			return ret;
++		}
++		s->pf06_current_qp = s->pf06_next_qp;
++	}
+ 	seq = t2sc_next_seq(s->dev);
+ 	hdr->type = cpu_to_le16(T2SC_PKT_ENCODE);
+ 	hdr->session = cpu_to_le16(s->id);
+--- a/sidecar.h
++++ b/sidecar.h
+@@ -113,6 +113,15 @@
+ 	u32 pf06_empty;
+ 	u32 pf06_errors;
+ 
++	/* Session-local diagnostic policy, accessed by the encoding worker. */
++	int pf06_base_qp;
++	int pf06_guard_qp;
++	u32 pf06_guard_frames;
++	u32 pf06_last_key;
++	int pf06_current_qp;
++	int pf06_next_qp;
++	int pf06_policy_error;
++
+ 	/* Closed on the T2 by a system suspend, only t2sc_session_close is left */
+ 	bool dead;
+ };

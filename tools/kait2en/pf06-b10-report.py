@@ -47,6 +47,46 @@ def cut_evidence(root, label, codec, mode, frames, events):
             indexes(sorted(requests - idrs)), max(sizes.values(), default=0)]
 
 
+def guard_evidence(label, floor, frames, events, log):
+    """Match property ACKs to the intended input boundaries."""
+    match = re.fullmatch(r".+-1080p-qp(\d+)-g(\d+)x(\d+)", label)
+    if not match or match[1] != floor:
+        raise ValueError(f"invalid guard label {label}")
+    base, guard, length = map(int, match.groups())
+    initial = guard if length else base
+    expected_config = [(str(base), str(guard), str(length), str(initial), "0")]
+    configs = re.findall(r"PF06_B13 config base=(\d+) guard_qp=(\d+) guard_frames=(\d+) initial=(\d+) ret=(-?\d+)", log)
+    applied = re.findall(r"PF06_B13 apply frame=(\d+) from=(\d+) to=(\d+) ret=(-?\d+)", log)
+    starts = {0} | {int(r["frame"]) for r in frames if int(r["request"])}
+    boundaries = starts | {i + 6 for i in starts}
+    expected, last, current, protected = [], 0, initial, 0
+    for i in range(len(frames)):
+        if i in starts:
+            last = i
+        high = bool(length and i - last < length)
+        protected += int(high)
+        target = guard if high else base
+        if current != target:
+            expected.append((str(i), str(current), str(target), "0"))
+            current = target
+    pending = index = 0
+    clean = True
+    for event in events:
+        if int(event["errno"]):
+            clean = False
+        if event["queue"] == "10" and event["op"] == "Q":
+            if index in boundaries and pending:
+                clean = False
+            pending += 1
+            index += 1
+        if event["queue"] == "9" and event["op"] == "DQ" and int(event["bytesused"]):
+            pending -= 1
+        if pending < 0 or pending > 4:
+            clean = False
+    valid = configs == expected_config and applied == expected and clean and index == len(frames)
+    return [guard, length, protected, len(applied), "ack-barriers-match" if valid else "inconclusive"]
+
+
 def indexes(values):
     return ",".join(map(str, values)) or "-"
 
@@ -89,10 +129,15 @@ def analyze(root, arm, result, stage="B10"):
     fps = (sent - 1) * 1e6 / span if span > 0 else 0
     rate = f"{sum(sizes) * 8 * fps / sent / 1e6:.3f}" if sent == received == (1800 if stage == "B12" else 600) else "-"
     extra = []
-    if stage in ("B11", "B12"):
+    if stage in ("B11", "B12", "B13"):
         extra = cut_evidence(root, label, codec, label.split("-")[1], frames, events)
     if stage == "B12":
         extra += [label.split("-")[-2]]
+    if stage == "B13":
+        guard = guard_evidence(label, floor, frames, events, log)
+        if guard[-1] == "inconclusive":
+            evidence = "inconclusive"
+        extra += guard
     return [codec, floor, sent, received, indexes(missing), indexes(empty), evidence,
             sizes[0] if sizes else "-", f"{fps:.2f}", rate, psnr, result["verdict"], *extra]
 
@@ -115,6 +160,13 @@ def main(root, stage="B10"):
         if [(a[0], a[1], a[3]) for a in arms] != expected:
             raise ValueError("incomplete B12 matrix")
         headers += " mode detected_cuts cut_IDRs requests_without_IDR max_AU_bytes resolution"
+    elif stage == "B13":
+        expected = [(f"{codec}-cutidr-elapsed-c4-16946000-fast-1080p-qp{qp}-g{g}x{n}", codec, str(qp))
+                    for codec, base in (("h264", 24), ("hevc", 30))
+                    for qp, g, n in ((base, 0, 0), (40, 0, 0), (base, 40, 6))]
+        if [(a[0], a[1], a[3]) for a in arms] != expected:
+            raise ValueError("incomplete B13 matrix")
+        headers += " mode detected_cuts cut_IDRs requests_without_IDR max_AU_bytes guard_qp guard_frames guarded_inputs property_changes guard_evidence"
     elif stage == "B10":
         expected = [(codec, str(qp)) for codec, high in [("h264", 38), ("hevc", 35)]
                     for qp in [-1, 24, 30, high]]

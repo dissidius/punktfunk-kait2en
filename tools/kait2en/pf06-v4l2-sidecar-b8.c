@@ -48,6 +48,9 @@ static int traced_ioctl(int fd, unsigned long request, void *arg) {
 #include "t2_sidecar_native.c"
 #undef ioctl
 
+#ifndef PF06_GUARD_TEST
+#define PF06_GUARD_TEST 0
+#endif
 #ifndef PF06_WIDTH
 #define PF06_WIDTH 1280
 #define PF06_HEIGHT 720
@@ -174,7 +177,7 @@ static int cut_selftest(void) {
         } else if (sum > max_normal) max_normal = sum;
     }
     printf("PF06 %s detector cuts=%u max_motion=%.3f min_cut=%.3f threshold=%.1f\n",
-           PRESSURE_FRAMES > 600 ? "B12" : "B11", cuts, (double)max_normal/SAMPLES, (double)min_cut/SAMPLES, (double)CUT_SUM/SAMPLES);
+           PF06_GUARD_TEST ? "B13" : PRESSURE_FRAMES > 600 ? "B12" : "B11", cuts, (double)max_normal/SAMPLES, (double)min_cut/SAMPLES, (double)CUT_SUM/SAMPLES);
     return cuts != PRESSURE_FRAMES / 150 - 1;
 }
 
@@ -220,6 +223,7 @@ int main(int argc, char **argv) {
     int cut_idr = !strcmp(argv[3],"cutidr");
     int measure = cut_idr || !strcmp(argv[3],"observe");
     int textured = measure || !strcmp(argv[3],"detail");
+    if (PF06_GUARD_TEST && !cut_idr) return 4;
     if (measure && (credit != 4 || bitrate != 16946000 || strcmp(argv[7],"fast"))) return 4;
     int pressure = textured || !strcmp(argv[3],"bars");
     int hold = !strcmp(argv[7],"hold");
@@ -246,14 +250,14 @@ int main(int argc, char **argv) {
     if (pf_t2_credit(s) < credit) { puts("PF06 insufficient native queue credit"); fatal=1; goto done; }
     // The only bridge state change: lower the output-credit limit for one A/B arm.
     s->credit=credit;
-    printf("PF06 %s codec=%s cadence=%s tag=%s credit=%u raw=%u cap=%u bitrate=%u poll=%s frames=%u\n",measure ? (PRESSURE_FRAMES > 600 ? "B12" : "B11") : pressure ? "B9" : "B8",argv[2],argv[3],argv[4],credit,s->raw.count,s->cap.count,bitrate,argv[7],target);
+    printf("PF06 %s codec=%s cadence=%s tag=%s credit=%u raw=%u cap=%u bitrate=%u poll=%s frames=%u\n",measure ? (PF06_GUARD_TEST ? "B13" : PRESSURE_FRAMES > 600 ? "B12" : "B11") : pressure ? "B9" : "B8",argv[2],argv[3],argv[4],credit,s->raw.count,s->cap.count,bitrate,argv[7],target);
     input=malloc(s->input_size); packet=malloc(s->packet_capacity);
     if(!input || !packet) { fatal=1; goto done; }
     uint64_t start=now_us(), next=start, progress=start, observe_until=0, next_poll=start;
     int prepared=0;
     struct detector detector = {0};
     unsigned sum = 0;
-    unsigned hold_start=40, holds=0;
+    unsigned hold_start=40, holds=0, last_guard=0;
     uint64_t release_at=0;
     while(!interrupted && received < target) {
         size_t len=0; uint64_t tag=0; int key=0;
@@ -305,13 +309,20 @@ int main(int argc, char **argv) {
         }
         if(sent<target && s->pending<credit && now>=next) {
             if(!prepared) { fill(input,sent); prepared=1; }
-            now=now_us(); tag=frame_tag(sent,elapsed,now-start);
             int request = forced(sent,pressure) || (cut_idr && sum >= CUT_SUM);
+            // Both fixed-floor controls use the same six-frame boundaries.
+            // No preceding encode may remain outstanding during SetProperties.
+            int boundary = PF06_GUARD_TEST && (sent == 0 || request || sent - last_guard == 6);
+            if (boundary && s->pending) { nap(); continue; }
+            now=now_us(); tag=frame_tag(sent,elapsed,now-start);
             rc=pf_t2_submit(s,input,s->input_size,tag,request);
             if(rc==0) {
                 records[sent]=(struct record){.tag=tag,.accepted=now,.request=request,.sum=sum};
                 if (measure && sum >= CUT_SUM)
                     printf("PF06 CUT frame=%u mean_delta=%.3f request=%d\n",sent,(double)sum/SAMPLES,request);
+                if (boundary)
+                    printf("PF06 BARRIER frame=%u request=%d pending_before=0\n", sent, request);
+                if (request) last_guard=sent;
                 ++sent;
                 if (pressure) {
                     // Never compensate a stall with a burst of compressed intervals.
