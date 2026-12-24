@@ -1,0 +1,94 @@
+--- a/session.c
++++ b/session.c
+@@ -19,10 +19,13 @@
+ MODULE_PARM_DESC(pf06_min_qp, "Minimum frame QP for a new session (-1 omits it)");
+ static int pf06_guard_qp;
+ static unsigned int pf06_guard_frames;
++static unsigned int pf06_ramp_step;
+ module_param(pf06_guard_qp, int, 0600);
+ module_param(pf06_guard_frames, uint, 0600);
++module_param(pf06_ramp_step, uint, 0600);
+ MODULE_PARM_DESC(pf06_guard_qp, "Temporary floor at startup or forced keyframe (0 disables)");
+ MODULE_PARM_DESC(pf06_guard_frames, "Number of inputs protected by the temporary floor");
++MODULE_PARM_DESC(pf06_ramp_step, "QP floor reduction per guard interval (0 uses abrupt release)");
+ 
+ struct t2sc_cmtime {
+ 	__le64 value;
+@@ -147,6 +150,7 @@
+ 	int floor_qp = READ_ONCE(pf06_min_qp);
+ 	int guard_qp = READ_ONCE(pf06_guard_qp);
+ 	unsigned int guard_frames = READ_ONCE(pf06_guard_frames);
++	unsigned int ramp_step = READ_ONCE(pf06_ramp_step);
+ 	int initial_qp = guard_frames ? guard_qp : floor_qp;
+ 	size_t y_size, uv_size;
+ 	int spec_len, attrs_len, ret;
+@@ -155,7 +159,7 @@
+ 
+ 	if (floor_qp < -1 || floor_qp > 51 || guard_frames > 30 ||
+ 	    (guard_frames && (floor_qp < 0 || guard_qp <= floor_qp || guard_qp > 51)) ||
+-	    (!guard_frames && guard_qp))
++	    (!guard_frames && guard_qp) || ramp_step > 51 || (ramp_step && !guard_frames))
+ 		return -EINVAL;
+ 	s = kzalloc(sizeof(*s), GFP_KERNEL);
+ 	buf = kmalloc(sizeof(*hdr) + 2 * T2SC_PLIST_MAX, GFP_KERNEL);
+@@ -170,6 +174,7 @@
+ 	s->pf06_base_qp = floor_qp;
+ 	s->pf06_guard_qp = guard_qp;
+ 	s->pf06_guard_frames = guard_frames;
++	s->pf06_ramp_step = ramp_step;
+ 	s->pf06_current_qp = initial_qp;
+ 	s->pf06_next_qp = initial_qp;
+ 
+@@ -229,6 +234,7 @@
+ 	pr_info("PF06_B10 open qp=%d ret=%d\n", floor_qp, ret);
+ 	pr_info("PF06_B13 config base=%d guard_qp=%d guard_frames=%u initial=%d ret=%d\n",
+ 		floor_qp, guard_qp, guard_frames, initial_qp, ret);
++	pr_info("PF06_B14 ramp step=%u\n", ramp_step);
+ 	if (!ret)
+ 		ret = t2sc_get_layout(s);
+ 	if (ret)
+@@ -286,6 +292,23 @@
+ 	return t2sc_set_properties(s, &w);
+ }
+ 
++/* Hold the opening floor for one interval, then reduce toward the base. */
++static int pf06_floor_for_frame(const struct t2sc_session *s, u32 frame_id)
++{
++	u32 age = frame_id - s->pf06_last_key;
++	u32 intervals, span;
++
++	if (!s->pf06_guard_frames)
++		return s->pf06_base_qp;
++	if (!s->pf06_ramp_step)
++		return age < s->pf06_guard_frames ? s->pf06_guard_qp : s->pf06_base_qp;
++	intervals = age / s->pf06_guard_frames;
++	span = s->pf06_guard_qp - s->pf06_base_qp;
++	if (intervals >= DIV_ROUND_UP(span, s->pf06_ramp_step))
++		return s->pf06_base_qp;
++	return s->pf06_guard_qp - (int)(intervals * s->pf06_ramp_step);
++}
++
+ /* Copies one frame into the EncodeFrame packet, the source can be released after. */
+ void t2sc_session_prepare(struct t2sc_session *s, u32 frame_id, u64 pts_us, u32 fps,
+ 			  const u8 *y, u32 y_stride, const u8 *uv, u32 uv_stride,
+@@ -300,9 +323,7 @@
+ 	/* Frame zero starts a guard even without an explicit force request. */
+ 	if (force_keyframe)
+ 		s->pf06_last_key = frame_id;
+-	s->pf06_next_qp = s->pf06_guard_frames &&
+-		frame_id - s->pf06_last_key < s->pf06_guard_frames ?
+-		s->pf06_guard_qp : s->pf06_base_qp;
++	s->pf06_next_qp = pf06_floor_for_frame(s, frame_id);
+ 	s->tx_frame_id[s->cur] = frame_id;
+ 
+ 	memset(eh, 0, sizeof(*eh));
+--- a/sidecar.h
++++ b/sidecar.h
+@@ -117,6 +117,7 @@
+ 	int pf06_base_qp;
+ 	int pf06_guard_qp;
+ 	u32 pf06_guard_frames;
++	u32 pf06_ramp_step;
+ 	u32 pf06_last_key;
+ 	int pf06_current_qp;
+ 	int pf06_next_qp;

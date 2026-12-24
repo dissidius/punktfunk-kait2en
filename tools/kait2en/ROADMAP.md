@@ -1276,3 +1276,71 @@ and actual Sidecar behavior remain pending.
 
 Build 23 remains the production baseline. Intel first, AMD fallback.
 Sidecar stays opt-in. 20 Mbps client setting is unchanged.
+
+## PF-06 B13 results and B14 stepped QP guard (2026-12-24)
+
+The B13 temporary module compiled on kernel 7.3.9 and restored stock
+after testing. Native FFmpeg decoded all 1,368 nonempty captures
+from the 1,374 submitted and reclaimed inputs. All six missing
+frames were status-zero empty replies. No unexpected detach occurred.
+
+| Codec | Policy | Ordered prefix | Opening bytes | Complete-run luma PSNR |
+| --- | --- | --- | --- | --- |
+| H.264 | QP 24 | 1/600 | 833658 | incomplete |
+| H.264 | QP 40 | 600/600 | 99198 | 23.784 dB |
+| H.264 | QP 24 with 40x6 | 79/600 | 99198 | incomplete |
+| HEVC | QP 30 | 1/600 | 563915 | incomplete |
+| HEVC | QP 40 | 600/600 | 105346 | 22.720 dB |
+| HEVC | QP 30 with 40x6 | 79/600 | 105346 | incomplete |
+
+Fixed QP 40 produced 8.461 Mbps H.264 at 59.34 fps and 10.034 Mbps
+HEVC at 59.22 fps. The guarded streams opened with actual slice
+QP 40. Both accepted the property transitions at input 6, 73 and
+79. At input 6, both produced a picture at slice QP 36. The H.264
+picture was 108,555 bytes and the HEVC picture was 131,171 bytes.
+Both delivered the requested IDR at 73. Both failed exactly at 79,
+when the high floor was released for the second time. Each reply was
+status zero with no encoded payload despite successful property ACKs
+and an empty capture pipeline at that boundary.
+
+Compare the same ordered prefix (frames 0–78) to avoid crediting
+the failed streams as complete. H.264 luma PSNR was 23.794 dB with
+fixed QP 40 and 27.078 dB with the guard. HEVC measured 22.937 dB
+and 25.498 dB respectively. These independent native-decoder results
+support pursuing a lower floor. They do not validate Android quality.
+
+### Running B14
+
+Use the pinned B14 launcher with `--temporary-module`. It extends
+the B13 temporary patch with an optional per-interval QP ramp. The
+source digest checks, local signature, stock restoration and archive
+procedure remain unchanged. All clients must stay disconnected.
+
+For each codec, compare six hundred native 1080p60 detailed inputs
+with (1) fixed QP 36, (2) base 36 and QP 40 for six inputs at startup
+or a requested IDR, (3) the original B12 base with a four-QP reduction
+after each six-input interval. H.264 descends 40, 36, 32, 28, 24;
+HEVC descends 40, 36, 32, 30. The ramp starts on frame zero or a
+requested IDR. It stops at the base floor. It changes no bitrate
+property. The 16.946 Mbps budget and four credits stay unchanged.
+
+Common queue barriers at potential changes keep previous output
+drained in all arms. H.264 checks boundaries at ages 0, 6, 12, 18
+and 24. HEVC checks ages 0, 6, 12 and 18. A complete ramp arm should
+log 168 protected inputs and 34 changes for H.264, 126 and 27 for
+HEVC. The report checks property ACKs, ramp configuration and
+barriers against every submitted frame. The fixed moderate floor
+tests startup independently of runtime property changes.
+
+Do not classify a full stream below 59 average submissions/s as
+complete pacing coverage. Common barriers add measurable overhead.
+Even with incomplete pacing, independently decode any complete
+stream and compare luma before selecting a candidate. The isolated
+policy test verified the full ramp schedule, bounds and error latch.
+Delayed mock capture exercised every barrier and both decoder paths,
+including rejection of incorrect ramp settings and undrained queues.
+Target kernel build and actual hardware results remain pending.
+
+Build 23 stays installed. Intel remains preferred with AMD fallback.
+Sidecar stays experimental, including at 720p. Keep the 20 Mbps client
+setting unchanged.
