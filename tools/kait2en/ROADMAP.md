@@ -1451,3 +1451,57 @@ redaction; the actual event journal remains to be collected.
 Do not auto-retry the failed B15 arm. Inspect the broader evidence
 before deciding whether a clean boot and single instrumented retry
 are appropriate. Production Build 23 remains Intel first, AMD fallback.
+
+## PF-06 detach evidence and traced B15 retry (2026-12-24)
+
+The wider journal confirms USB-core disconnect of bus/port 9-11
+at 02:32:10.390499 +0100, prior to frame 0 ENODEV at
+02:32:10.393442. Only Sidecar disappears in the two-minute window.
+The same internal VHCI port enumerates a new high-speed device
+number 11 at 02:32:13.949461, with the same Apple 05ac:9312 ID and
+bcdDevice 2.01, followed by the driver's attach. No host suspend,
+other T2 device disconnect or controller reset is recorded in that
+window. The earlier B7 failure at 15:55:38 on Dec 23 likewise
+shows the USB disconnect before the three frame failures.
+Other historical disconnects span different boots and should not
+all be classified as encoder faults.
+
+Recovered stock Sidecar is idle; the device reports 480 Mbit/s
+USB speed, authorized=1, power/control=on, runtime_status=active,
+runtime_suspended_time=0. These are post-event observations, not
+a recording of the device's power state at the original failure.
+They provide no basis for changing autosuspend, resetting the hub
+or altering the T2 bridge blindly.
+
+The KaiT2en-Fedora pinned source 1a4aa1c contains an existing
+dynamic-debug callsite in
+modules/apple-t2-bridge/drivers/usb/host/apple-t2-vhci.c:
+bce_vhci_handle_system_event logs firmware port-change
+messages, including the port, connected/disconnected label,
+status and raw param2. bce_vhci_hub_control also logs selected
+reset, suspend and resume requests. The running module is not
+assumed to be byte-identical to this source: require matching
+runtime debug callsites before using the trace.
+
+Run pf06-sidecar-b15-traced.sh once while the restored stock
+device is idle and stable. The wrapper checks ten seconds of idle
+USB identity, verifies a pinned B15 launcher, enables only the
+selected VHCI dynamic-debug print flags, then invokes the
+unchanged B15 test with its existing module restoration and abort
+on ENODEV. No bridge module is rebuilt, reloaded or reset.
+Do not reboot first: this retains the currently recovered state
+for one monitored retry. The wrapper restores its original print
+flags, checks readback and creates one outer tar.gz containing
+the B15 archive, full bounded kernel trace and selected debug
+callsite snapshots. No automatic retry, no USB payload capture.
+If the firmware callsite is missing, stop before testing.
+The wrapper was syntax-checked and exercised with local mock
+dynamic-debug, USB, journal and B15 success/failure fixtures.
+Actual dynamic-debug availability and hardware results remain
+pending. A completed B15 run narrows QP candidates, but does not
+prove the intermittent detach is eliminated. If detachment
+recurs, use the traced port event and any hub request to locate
+the next diagnostic step instead of repeated encoding attempts.
+
+Production remains Build 23, Intel preferred and AMD fallback.
+T2 Sidecar stays experimental. Keep the 20 Mbps client setting.
