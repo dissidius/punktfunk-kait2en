@@ -342,6 +342,24 @@ use std::{
 unsafe impl Send for Sidecar {}
 
 static LIVE_BUSY: AtomicBool = AtomicBool::new(false);
+static QP38_TEST_FAILED: AtomicBool = AtomicBool::new(false);
+
+// This profile is for the B17 temporary-module harness only. It is not
+// a general relaxation of the existing Sidecar eligibility envelope.
+const QP38_TEST_MODULE: &str = "E42140120BA259A1EE972F3";
+
+fn qp38_test_requested() -> bool {
+    std::env::var_os("PUNKTFUNK_KAIT2EN_SIDECAR_QP38_TEST").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+}
+
+fn qp38_module_matches() -> bool {
+    fs::read_to_string("/sys/module/t2_sidecar/srcversion")
+        .is_ok_and(|s| s.trim() == QP38_TEST_MODULE)
+        && Path::new("/sys/module/t2_sidecar/parameters/pf06_min_qp").exists()
+}
+// The temporary module's parameters are root-only. The B17 launcher
+// checks the actual floor/guard/ramp readback before and after sessions.
 
 struct LiveLease;
 impl LiveLease {
@@ -361,16 +379,29 @@ impl Drop for LiveLease {
 
 // Validated B3/B4 modes and bitrate floors. The wire budget also covers FEC/audio,
 // so the client's configured bitrate must be higher than the encoder floor.
-pub(crate) fn live_eligible(p: &OpenParams) -> bool {
-    let floor = match (p.width, p.height, p.fps) {
-        (1280, 720, 60) => 10_000_000,
-        (1920, 1080, 60) => 20_000_000,
-        _ => return false,
+fn live_eligible_for(p: &OpenParams, qp38_test: bool, module_matches: bool) -> bool {
+    let floor = if qp38_test {
+        if !module_matches || (p.width, p.height, p.fps, p.bitrate_bps)
+            != (1920, 1080, 60, 16_946_000) {
+            return false;
+        }
+        16_946_000
+    } else {
+        match (p.width, p.height, p.fps) {
+            (1280, 720, 60) => 10_000_000,
+            (1920, 1080, 60) => 20_000_000,
+            _ => return false,
+        }
     };
     matches!(p.codec, Codec::H264 | Codec::H265)
         && p.bit_depth == 8 && !p.hdr && !p.chroma.is_444() && !p.full_range
         && !p.cuda && !p.cursor_blend && p.bitrate_bps >= floor
         && p.bitrate_bps <= 100_000_000 && rgb_layout(p.format).is_some()
+}
+
+pub(crate) fn live_eligible(p: &OpenParams) -> bool {
+    let test = qp38_test_requested();
+    live_eligible_for(p, test, test && qp38_module_matches())
 }
 
 fn rgb_layout(format: PixelFormat) -> Option<(usize, usize, usize)> {
@@ -455,18 +486,32 @@ pub(crate) struct SidecarEncoder {
     block_poll: bool,
     next_submit: Option<Instant>,
     draining: bool,
+    qp38_test: bool,
     _lease: LiveLease,
 }
 
 impl SidecarEncoder {
     pub(crate) fn open(p: &OpenParams) -> Result<Self> {
-        ensure!(live_eligible(p), "Sidecar mode outside validated SDR envelope");
+        let qp38_test = qp38_test_requested();
+        ensure!(
+            live_eligible(p),
+            "Sidecar mode outside validated SDR envelope or B17 temporary module missing"
+        );
         let lease = LiveLease::acquire()?;
-        let node = discover()?;
-        let session = Self::open_session(&node, p)?;
+        ensure!(!qp38_test || !QP38_TEST_FAILED.load(Ordering::Acquire),
+            "PF06 Sidecar QP38 test stopped after encoder fault");
+        let session = (|| {
+            let node = discover()?;
+            let session = Self::open_session(&node, p)?;
+            Ok::<_, anyhow::Error>((node, session))
+        })();
+        if qp38_test && session.is_err() {
+            QP38_TEST_FAILED.store(true, Ordering::Release);
+        }
+        let (node, session) = session?;
         tracing::info!(
             node = %node.display(), codec = ?p.codec, width = p.width, height = p.height,
-            fps = p.fps, bitrate_bps = p.bitrate_bps,
+            fps = p.fps, bitrate_bps = p.bitrate_bps, qp38_test,
             "PF06 Sidecar live encoder opened"
         );
         Ok(Self {
@@ -487,6 +532,7 @@ impl SidecarEncoder {
             block_poll: false,
             next_submit: None,
             draining: false,
+            qp38_test,
             _lease: lease,
         })
     }
@@ -628,6 +674,11 @@ impl Encoder for SidecarEncoder {
     }
 
     fn reset(&mut self) -> bool {
+        if self.qp38_test {
+            QP38_TEST_FAILED.store(true, Ordering::Release);
+            tracing::warn!("PF06 Sidecar QP38 test stopped after encoder fault");
+            return false;
+        }
         if self.resets >= LIVE_RESET_MAX {
             tracing::warn!(resets = self.resets, "PF06 Sidecar lifetime reset limit");
             return false;
@@ -675,11 +726,19 @@ impl Drop for SidecarEncoder {
         // already collected; a failed/abandoned session closes without waiting.
         if self.session.is_some() && !self.draining && self.submitted == self.collected {
             if let Err(e) = self.stop_session() {
-                tracing::debug!(error = %e, "PF06 Sidecar teardown drain");
+                if self.qp38_test {
+                    QP38_TEST_FAILED.store(true, Ordering::Release);
+                    tracing::warn!(error = %e, "PF06 Sidecar QP38 teardown drain");
+                } else {
+                    tracing::debug!(error = %e, "PF06 Sidecar teardown drain");
+                }
             }
         }
         if let Some(session) = self.session.take() {
             if let Err(e) = session.close() {
+                if self.qp38_test {
+                    QP38_TEST_FAILED.store(true, Ordering::Release);
+                }
                 tracing::warn!(error = %e, "PF06 Sidecar teardown close");
             }
         }
@@ -725,8 +784,8 @@ mod live_tests {
             width: 1920,height:1080,fps:60,bitrate_bps:20_000_000,cuda:false,
             bit_depth:8,hdr:false,chroma:ChromaFormat::Yuv420,cursor_blend:false,
             slices:1,full_range:false };
-        assert!(live_eligible(&p));
-        assert!(live_eligible(&OpenParams { codec: Codec::H264, width:1280,height:720,bitrate_bps:10_000_000,..p }));
+        assert!(live_eligible_for(&p, false, false));
+        assert!(live_eligible_for(&OpenParams { codec: Codec::H264, width:1280,height:720,bitrate_bps:10_000_000,..p }, false, false));
         for unsupported in [
             OpenParams { bit_depth:10,..p }, OpenParams { hdr:true,..p },
             OpenParams { chroma:ChromaFormat::Yuv444,..p },
@@ -734,7 +793,22 @@ mod live_tests {
             OpenParams { width:2560,height:1440,..p },
             OpenParams { bitrate_bps:19_999_999,..p },OpenParams { codec:Codec::Av1,..p },
             OpenParams { cuda:true,..p },OpenParams { cursor_blend:true,..p },
-        ] { assert!(!live_eligible(&unsupported)); }
+        ] { assert!(!live_eligible_for(&unsupported, false, false)); }
+        let p = OpenParams { bitrate_bps:16_946_000,..p };
+        assert!(!live_eligible_for(&p, false, true));
+        assert!(!live_eligible_for(&p, true, false));
+        assert!(live_eligible_for(&p, true, true));
+        assert!(live_eligible_for(&OpenParams { codec:Codec::H264,..p }, true, true));
+        for unsupported in [
+            OpenParams { bitrate_bps:16_945_999,..p },
+            OpenParams { bitrate_bps:16_946_001,..p },
+            OpenParams { bitrate_bps:20_000_000,..p },
+            OpenParams { width:1280,height:720,..p }, OpenParams { fps:30,..p },
+            OpenParams { bit_depth:10,..p }, OpenParams { hdr:true,..p },
+            OpenParams { chroma:ChromaFormat::Yuv444,..p },
+            OpenParams { full_range:true,..p }, OpenParams { codec:Codec::Av1,..p },
+            OpenParams { cuda:true,..p }, OpenParams { cursor_blend:true,..p },
+        ] { assert!(!live_eligible_for(&unsupported, true, true)); }
     }
 
     #[test]
@@ -757,4 +831,3 @@ mod live_tests {
         assert!(LiveLease::acquire().is_ok());
     }
 }
-

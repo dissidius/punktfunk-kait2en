@@ -1562,3 +1562,42 @@ Local simulated V4L2 runs exercised both modes and both codecs.
 A simulated disconnect stopped the matrix and preserved the archive.
 Hardware validation remains pending. Build 23 retains Intel first,
 AMD fallback and experimental Sidecar. Keep the client at 20 Mbps.
+
+## PF-06 B16 results and B17 isolated live candidate (2026-12-24)
+
+B16 completed all 7,200 submissions and matched captures, no empty
+replies, missing images, stalls or timestamp errors. Independent
+FFmpeg 7.1.6 decoded all four streams and the bitstream IDR indexes
+matched all requested recovery pictures. All 80 requested recovery
+IDRs and 4 opening IDRs are present; 12 additional automatic IDRs
+were observed. Stock, trace flags and USB identity were restored.
+No USB-core disconnect was recorded. The intermittent detach remains
+unresolved.
+
+| Codec/mode | fps | Mbps | p50 ms | p95 ms | Luma PSNR dB |
+| --- | --- | --- | --- | --- | --- |
+| H.264 barrier | 59.44 | 10.586 | 21.046 | 22.691 | 25.325 |
+| H.264 queued | 59.58 | 10.616 | 21.080 | 22.626 | 25.322 |
+| HEVC queued | 59.59 | 11.576 | 21.817 | 24.600 | 23.468 |
+| HEVC barrier | 59.27 | 11.512 | 21.736 | 24.617 | 23.467 |
+
+QP 38 is a candidate for actual game capture. Queued requests worked
+with earlier captures pending (12/20 H.264, 17/20 HEVC). Neither run
+reached four outstanding captures. The synthetic data do not prove
+real game quality or complete end-to-end throughput.
+
+B17 permits exactly 1920x1080 at 60 Hz, 8-bit SDR 4:2:0 and
+16.946 Mbps encoder budget, only when the dedicated
+PUNKTFUNK_KAIT2EN_SIDECAR_QP38_TEST=1 flag is set and the temporary
+module source version is E42140120BA259A1EE972F3. Existing explicit
+Sidecar selection and all RGB, SDR and format restrictions remain.
+The test launcher must verify the root-only floor=38, guard=0,
+guard length=0 and ramp=0 parameters before and after sessions.
+On an encoder reset request the test latches out further Sidecar
+opens for that host process. The existing fallback stays available.
+No permanent module installation, no change to normal Intel-first
+selection and no lower-QP experimentation. The existing (non-B17)
+eligibility envelope remains unchanged. Live validation is pending:
+compare HEVC then H.264 at the same 20 Mbps client setting with
+motion, detail and scene transitions. Restore stock and remove the
+temporary host override even on failure.
