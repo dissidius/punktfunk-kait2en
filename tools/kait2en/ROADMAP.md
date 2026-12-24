@@ -1344,3 +1344,72 @@ Target kernel build and actual hardware results remain pending.
 Build 23 stays installed. Intel remains preferred with AMD fallback.
 Sidecar stays experimental, including at 720p. Keep the 20 Mbps client
 setting unchanged.
+
+## PF-06 B14 results and B15 floor bracket (2026-12-24)
+
+B14 built and ran on kernel 7.3.9 (module srcversion
+E42140120BA259A1EE972F3). Stock 126C975CE87957D83360B91 was restored.
+Every one of the 561 submissions was reclaimed; 555 delivered an
+encoded payload. Each of the six missing captures corresponds exactly
+to a status-zero empty reply. No unexpected detach occurred during
+the six sessions (the final detach accompanies deliberate restoration).
+All property ACKs and capture-drained boundaries agree with the
+requested settings. Replaying the original report gives identical
+results.
+
+| Codec | Floor policy | Ordered prefix | Opening bytes | Luma PSNR, first 75 pictures |
+| --- | --- | --- | --- | --- |
+| H.264 | Fixed 36 | 75/600 | 262167 | 27.057 dB |
+| H.264 | 40x6 then 36 | 156/600 | 99198 | 26.349 dB |
+| H.264 | 40x6 ramp to 24 | 79/600 | 99198 | 27.473 dB |
+| HEVC | Fixed 36 | 75/600 | 273390 | 25.656 dB |
+| HEVC | 40x6 then 36 | 79/600 | 105346 | 24.831 dB |
+| HEVC | 40x6 ramp to 30 | 79/600 | 105346 | 25.894 dB |
+
+The native FFmpeg comparison uses only the first 75 contiguous
+pictures in each capture (all six decode without errors).
+B13 fixed-40 references on that exact prefix scored 23.832 dB H.264
+and 22.967 dB HEVC. These are synthetic luma measures, not phone
+quality or full-stream validation.
+
+The fixed-36 arms both miss input 75, two inputs after the first
+requested IDR (73); the 40x6-to-36 H.264 arm misses input 156
+following the scene-cut IDR (150); the corresponding HEVC arm
+and both four-step ramps miss input 79 at the second guard release
+(73 + 6). In the H.264 and HEVC ramp arms, capture 6 is still
+108555 / 131171 bytes respectively, as in B13. Thus a gentler
+floor reduction is not sufficient. The failure with a fixed floor
+also shows that a runtime property update is not necessary for
+the empty reply. Pressure after IDR, not just an enormous initial
+IDR, remains a hypothesis. The exact internal firmware mechanism
+is unknown.
+
+### B15
+
+Reuse the byte-identical B14 temporary driver patches and native
+bridge. Do not introduce new kernel properties. Run ten 600-picture
+1080p60 SDR 8-bit 4:2:0 arms at the same 16.946 Mbps encoder budget,
+four credits, detailed content, cut detector and seven IDRs. For
+each codec run fixed floors 40 (control), 39, 38 and 37, then base
+36 with a 24-input floor-40 guard and no ramp. This brackets the
+minimum stable fixed floor and tests whether an additional 18 frames
+of guard time after an IDR allow a return to 36. A complete guarded
+run must show 168 protected inputs and 13 successful property changes.
+Use common capture-drained barriers only at the IDR and age 24
+for both codecs and all arms. This removes unnecessary intermediate
+barriers from B14; it is a deliberate pacing change, so the QP40
+control is repeated.
+
+Native mock transport and both report/decode paths passed all ten
+arms, with average simulated submission rates above 59 fps.
+The validator rejects shifted or failed ACKs, an incorrect ramp
+setting and a capture still outstanding at release. B14 report
+replay is unchanged. Actual hardware results remain pending.
+A short successful arm is only a candidate for a longer, repeated
+realistic workload, not a production encoder profile. If none
+improves on fixed 40, investigate the post-IDR rate budget/pacing
+rather than continuing arbitrary floor reductions. Keep all clients
+disconnected, verify stock restoration and upload the complete tar.gz.
+
+Production remains Build 23 with Intel first and AMD fallback.
+Sidecar stays experimental. Keep the 20 Mbps client network setting.

@@ -47,7 +47,7 @@ def cut_evidence(root, label, codec, mode, frames, events):
             indexes(sorted(requests - idrs)), max(sizes.values(), default=0)]
 
 
-def guard_evidence(label, floor, frames, events, log):
+def guard_evidence(label, floor, frames, events, log, stage="B10"):
     """Match property ACKs to the intended input boundaries."""
     match = re.fullmatch(r".+-1080p-qp(\d+)-g(\d+)x(\d+)(?:-r(\d+))?", label)
     if not match or match[1] != floor:
@@ -62,7 +62,8 @@ def guard_evidence(label, floor, frames, events, log):
     applied = re.findall(r"PF06_B13 apply frame=(\d+) from=(\d+) to=(\d+) ret=(-?\d+)", log)
     starts = {0} | {int(r["frame"]) for r in frames if int(r["request"])}
     last_step = (24 if label.startswith("h264-") else 18) if ramp_test else 6
-    boundaries = starts | {i + offset for i in starts for offset in range(6,last_step+1,6)}
+    offsets = (24,) if stage == "B15" else range(6,last_step+1,6)
+    boundaries = starts | {i + offset for i in starts for offset in offsets}
     expected, last, current, protected = [], 0, initial, 0
     for i in range(len(frames)):
         if i in starts:
@@ -131,7 +132,7 @@ def analyze(root, arm, result, stage="B10"):
     quality = root / (label + "-quality.tsv")
     psnr = "-"
     if quality.exists() and (result["verdict"] == "pass" or
-                             (stage == "B14" and result["verdict"] == "coverage-incomplete" and result["decode"] == "pass")):
+                             (stage in ("B14", "B15") and result["verdict"] == "coverage-incomplete" and result["decode"] == "pass")):
         metric = re.search(r"^# y_psnr_db=(\S+)$", quality.read_text(), re.M)
         if metric:
             psnr = metric[1]
@@ -139,12 +140,12 @@ def analyze(root, arm, result, stage="B10"):
     fps = (sent - 1) * 1e6 / span if span > 0 else 0
     rate = f"{sum(sizes) * 8 * fps / sent / 1e6:.3f}" if sent == received == (1800 if stage == "B12" else 600) else "-"
     extra = []
-    if stage in ("B11", "B12", "B13", "B14"):
+    if stage in ("B11", "B12", "B13", "B14", "B15"):
         extra = cut_evidence(root, label, codec, label.split("-")[1], frames, events)
     if stage == "B12":
         extra += [label.split("-")[-2]]
-    if stage in ("B13", "B14"):
-        guard = guard_evidence(label, floor, frames, events, log)
+    if stage in ("B13", "B14", "B15"):
+        guard = guard_evidence(label, floor, frames, events, log, stage)
         if guard[4] == "inconclusive":
             evidence = "inconclusive"
         extra += guard
@@ -183,6 +184,13 @@ def main(root, stage="B10"):
                     for qp, g, n, r in ((36, 0, 0, 0), (36, 40, 6, 0), (base, 40, 6, 4))]
         if [(a[0], a[1], a[3]) for a in arms] != expected:
             raise ValueError("incomplete B14 matrix")
+        headers += " mode detected_cuts cut_IDRs requests_without_IDR max_AU_bytes guard_qp guard_frames guarded_inputs property_changes guard_evidence ramp_step"
+    elif stage == "B15":
+        expected = [(f"{codec}-cutidr-elapsed-c4-16946000-fast-1080p-qp{qp}-g{g}x{n}-r0", codec, str(qp))
+                    for codec in ("h264", "hevc")
+                    for qp, g, n in [(40,0,0), (39,0,0), (38,0,0), (37,0,0), (36,40,24)]]
+        if [(a[0], a[1], a[3]) for a in arms] != expected:
+            raise ValueError("incomplete B15 matrix")
         headers += " mode detected_cuts cut_IDRs requests_without_IDR max_AU_bytes guard_qp guard_frames guarded_inputs property_changes guard_evidence ramp_step"
     elif stage == "B10":
         expected = [(codec, str(qp)) for codec, high in [("h264", 38), ("hevc", 35)]

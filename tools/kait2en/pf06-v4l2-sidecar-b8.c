@@ -177,7 +177,7 @@ static int cut_selftest(void) {
         } else if (sum > max_normal) max_normal = sum;
     }
     printf("PF06 %s detector cuts=%u max_motion=%.3f min_cut=%.3f threshold=%.1f\n",
-           PF06_GUARD_TEST == 2 ? "B14" : PF06_GUARD_TEST ? "B13" : PRESSURE_FRAMES > 600 ? "B12" : "B11", cuts, (double)max_normal/SAMPLES, (double)min_cut/SAMPLES, (double)CUT_SUM/SAMPLES);
+           PF06_GUARD_TEST == 3 ? "B15" : PF06_GUARD_TEST == 2 ? "B14" : PF06_GUARD_TEST ? "B13" : PRESSURE_FRAMES > 600 ? "B12" : "B11", cuts, (double)max_normal/SAMPLES, (double)min_cut/SAMPLES, (double)CUT_SUM/SAMPLES);
     return cuts != PRESSURE_FRAMES / 150 - 1;
 }
 
@@ -250,7 +250,7 @@ int main(int argc, char **argv) {
     if (pf_t2_credit(s) < credit) { puts("PF06 insufficient native queue credit"); fatal=1; goto done; }
     // The only bridge state change: lower the output-credit limit for one A/B arm.
     s->credit=credit;
-    printf("PF06 %s codec=%s cadence=%s tag=%s credit=%u raw=%u cap=%u bitrate=%u poll=%s frames=%u\n",measure ? (PF06_GUARD_TEST == 2 ? "B14" : PF06_GUARD_TEST ? "B13" : PRESSURE_FRAMES > 600 ? "B12" : "B11") : pressure ? "B9" : "B8",argv[2],argv[3],argv[4],credit,s->raw.count,s->cap.count,bitrate,argv[7],target);
+    printf("PF06 %s codec=%s cadence=%s tag=%s credit=%u raw=%u cap=%u bitrate=%u poll=%s frames=%u\n",measure ? (PF06_GUARD_TEST == 3 ? "B15" : PF06_GUARD_TEST == 2 ? "B14" : PF06_GUARD_TEST ? "B13" : PRESSURE_FRAMES > 600 ? "B12" : "B11") : pressure ? "B9" : "B8",argv[2],argv[3],argv[4],credit,s->raw.count,s->cap.count,bitrate,argv[7],target);
     input=malloc(s->input_size); packet=malloc(s->packet_capacity);
     if(!input || !packet) { fatal=1; goto done; }
     uint64_t start=now_us(), next=start, progress=start, observe_until=0, next_poll=start;
@@ -315,7 +315,8 @@ int main(int argc, char **argv) {
             unsigned age = sent - last_guard;
             unsigned last_step = PF06_GUARD_TEST == 2 ? (codec == 1 ? 24 : 18) : 6;
             int boundary = PF06_GUARD_TEST && (sent == 0 || request ||
-                (age > 0 && age <= last_step && age % 6 == 0));
+                (PF06_GUARD_TEST == 3 ? age == 24 :
+                 (age > 0 && age <= last_step && age % 6 == 0)));
             if (boundary && s->pending) { nap(); continue; }
             now=now_us(); tag=frame_tag(sent,elapsed,now-start);
             rc=pf_t2_submit(s,input,s->input_size,tag,request);
