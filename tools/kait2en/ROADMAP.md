@@ -1,6 +1,6 @@
 # KaiT2en Punktfunk development
 
-Checkpoint: 2026-12-23. Target: Fedora 45, GNOME Wayland on the T2 Intel
+Checkpoint: 2026-12-24. Target: Fedora 45, GNOME Wayland on the T2 Intel
 MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 
 ## Workstreams
@@ -13,7 +13,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 17: Intel-first happy path hardware-validated; AMD native H.26x verified, physical failover untested; persistent activation confirmed; true HDR/4:4:4 not negotiated |
-| PF-06 | Apple T2 Sidecar H.264/HEVC integration | Stage 1 B3/B4 and Stage 2 B5 native H.264+HEVC validated; B7 live gaps/one detach, no production promotion; B8 isolated native transport matrix pending hardware |
+| PF-06 | Apple T2 Sidecar H.264/HEVC integration | B8 isolated transport passed 14/14 after independent decode. B7 live gaps and one detach remain open. B9 workload and queue tests pending hardware. |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
 
@@ -994,3 +994,45 @@ pattern/timestamp checks, nonexistent-device failure, and shortened
 mock ioctl cases for complete ordered output, missing output and delayed
 reordering passed. Mock output is not hardware/bitstream evidence.
 Actual hardware matrix pending. No new RPM or host setting changes.
+
+## PF-06 B8 hardware evidence and B9 workload tests (2026-12-24)
+
+Build 23, Fedora 45, kernel 7.3.9, t2-sidecar 0.03. The 14 B8 cases
+returned 12,600/12,600 frames in order. Raw input, reclaim and capture
+tags matched. No queue error, stall or detach was logged. All sessions
+drained and closed. Independent FFmpeg 7.1.6 decoding yielded 900
+1280×720 yuv420p pictures per stream. Direct inspection of Annex B
+access units and independent decoder key flags agree on IDR indexes
+0, 120, 173, 293, 413, 503, 623, 733, 853 in every case. All 42
+forced requests succeeded. Fedora reported zero H.264 key flags across
+seven streams and had no listed HEVC decoder. The updated verifier
+uses capture boundaries and IDR slice types for recovery checks.
+It reports independent decode separately when no decoder is available.
+
+At 16.946 Mbps the six streams per codec were byte-identical within
+each codec. Fixed cases delivered 57.91–57.96 submissions/s and averaged
+about 3.46 Mbps H.264 or 2.90 Mbps HEVC. No arm exceeded three pending
+outputs. With irregular cadence and elapsed timestamps, polling once
+per frame raised observed median delivery time from 14.36 to 22.20 ms
+for H.264 and from 16.97 to 25.20 ms for HEVC. This includes polling
+delay. These tests leave live loss, device detachment, bitrate pressure
+and the fourth outstanding output unresolved.
+
+B9 runs five 600-frame tests per codec, still at 720p with 60 fps
+configured. Precompute each frame before its deadline and avoid
+catch-up bursts. Compare bars with banded texture motion, scene changes
+and an independently moving patch. Compare the same detail input at
+three vs four credits, at 16.946 vs 10 Mbps, and with ten bounded
+capture dequeue holds. Each hold ends after four outstanding outputs
+or 70 ms. Count all ten windows separately. This exercises application
+queue occupancy, not a measurement of T2 hardware pipeline depth.
+Keyframe requests occur at 73, 263 and 503. Keep the first-gap stop,
+bounded observation, strict timestamp checks and clean-close checks.
+Use the measured submission rate and encoded size when interpreting
+results. A transport pass alone does not establish live readiness.
+
+The revised validator passed all 14 archived cases and detected
+altered IDRs for both codecs. Mock runs exercised ten full windows,
+missing and reordered output, and incomplete window reporting.
+Hardware testing of B9 remains pending. Keep Build 23 Intel-first
+with AMD fallback. Sidecar stays opt-in.

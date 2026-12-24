@@ -48,10 +48,12 @@ static int traced_ioctl(int fd, unsigned long request, void *arg) {
 #include "t2_sidecar_native.c"
 #undef ioctl
 
-enum { WIDTH = 1280, HEIGHT = 720, FPS = 60, FRAMES = 900 };
+enum { WIDTH = 1280, HEIGHT = 720, FPS = 60, FRAMES = 900, PRESSURE_FRAMES = 600 };
 static void on_signal(int sig) { (void)sig; interrupted = 1; }
 static void nap(void) { struct timespec ts = {.tv_nsec = 200000}; nanosleep(&ts, NULL); }
-static int forced(unsigned i) { return i == 173 || i == 503 || i == 733; }
+static int forced(unsigned i, int pressure) {
+    return pressure ? (i == 73 || i == 263 || i == 503) : (i == 173 || i == 503 || i == 733);
+}
 static uint64_t interval(unsigned i, int jitter) {
     if (!jitter) return 16667;
     // Sparse gaps without a catch-up burst, as on a variable-cadence desktop.
@@ -89,6 +91,46 @@ static void fill(uint8_t *nv12, unsigned frame) {
         }
     }
 }
+// Deterministic textured tiles pan in separate bands. Each cut changes
+// the texture. The moving patch changes independently of camera motion.
+static uint8_t texture[HEIGHT][2 * WIDTH];
+static uint32_t mix_bits(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    return x ^ (x >> 16);
+}
+static void detail(uint8_t *dst, unsigned frame) {
+    if (frame % 150 == 0) {
+        unsigned scene = frame / 150;
+        for (unsigned y=0; y<HEIGHT; ++y) {
+            for (unsigned x=0; x<WIDTH; ++x) {
+                unsigned tile = (x/24) + 83 * (y/24) + 7001 * scene;
+                unsigned grain = mix_bits(x + WIDTH*y + scene*1000003);
+                texture[y][x] = 20 + (mix_bits(tile) & 127) + (grain & 63);
+            }
+            memcpy(texture[y]+WIDTH, texture[y], WIDTH);
+        }
+    }
+    unsigned left = 2 * ((frame*7) % ((WIDTH-320)/2));
+    for (unsigned y=0; y<HEIGHT; ++y) {
+        unsigned shift = (frame*(3+2*(y/120)) + y/4) % WIDTH;
+        uint8_t *line = dst + y*WIDTH;
+        memcpy(line, texture[y]+shift, WIDTH);
+        if (y>=240 && y<432) {
+            unsigned offset = (frame*37+y*11) % WIDTH;
+            memcpy(line+left, texture[(y+frame*13)%HEIGHT]+offset, 320);
+        }
+    }
+    uint8_t *uv = dst + WIDTH*HEIGHT;
+    for (unsigned y=0; y<HEIGHT/2; ++y) {
+        for (unsigned x=0; x<WIDTH; x+=2) {
+            uv[y*WIDTH+x] = 80+((y/8+frame/2)*13+x/32*7)%96;
+            uv[y*WIDTH+x+1] = 80+((x/16+frame/3)*7+y/12*11)%96;
+        }
+    }
+}
 struct record { uint64_t tag, accepted, received; int key; };
 static int locate(const struct record *r, unsigned n, uint64_t tag) {
     for (unsigned i = 0; i < n; ++i) if (r[i].tag == tag) return (int)i;
@@ -112,19 +154,28 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc == 2 && !strcmp(argv[1], "--selftest")) {
         if (frame_tag(123, 0, 567) != 3050000 || frame_tag(123, 1, 567) != 1000567 ||
-            interval(97,1) != 66667 || interval(97,0) != 16667 || interval(17,1) != 33333 || !forced(503) || forced(0)) return 1;
+            interval(97,1) != 66667 || interval(97,0) != 16667 || interval(17,1) != 33333 || !forced(503,0) || forced(0,0) || !forced(73,1) || !forced(263,1) || !forced(503,1) || forced(173,1)) return 1;
         uint8_t *p = malloc(WIDTH*HEIGHT*3/2); if (!p) return 1;
         fill(p, 0); if (p[0] != 48 || p[48] != 188 || p[WIDTH*HEIGHT] != 80) { free(p); return 1; }
         fill(p, 300); if (p[0] != 64 || p[WIDTH*HEIGHT] != 128) { free(p); return 1; }
-        free(p); puts("PF06 B8 selftest pass"); return 0;
+        detail(p,0);
+        uint8_t first = p[0];
+        detail(p,149); detail(p,150); detail(p,599); detail(p,0);
+        if (first != p[0] || p[0] < 16 || p[0] > 235) { free(p); return 1; }
+        free(p); puts("PF06 B8/B9 selftest pass"); return 0;
     }
-    if (argc != 9) { fprintf(stderr,"Usage: %s DEVICE h264|hevc fixed|jitter nominal|elapsed 3|4 BITRATE fast|frame PREFIX\n",argv[0]); return 4; }
+    if (argc != 9) { fprintf(stderr,"Usage: %s DEVICE h264|hevc fixed|jitter|bars|detail nominal|elapsed 3|4 BITRATE fast|frame|hold PREFIX\n",argv[0]); return 4; }
     unsigned codec = !strcmp(argv[2], "h264") ? 1 : !strcmp(argv[2], "hevc") ? 2 : 0;
     int jitter = !strcmp(argv[3],"jitter"), elapsed = !strcmp(argv[4],"elapsed");
     unsigned credit = !strcmp(argv[5],"3") ? 3 : !strcmp(argv[5],"4") ? 4 : 0;
     unsigned bitrate = !strcmp(argv[6],"16946000") ? 16946000 : !strcmp(argv[6],"10000000") ? 10000000 : 0;
+    int textured = !strcmp(argv[3],"detail");
+    int pressure = textured || !strcmp(argv[3],"bars");
+    int hold = !strcmp(argv[7],"hold");
+    unsigned target = pressure ? PRESSURE_FRAMES : FRAMES;
+    if ((hold && (!pressure || credit != 4)) || (pressure && !elapsed)) return 4;
     int frame_poll = !strcmp(argv[7], "frame");
-    if ((!frame_poll && strcmp(argv[7], "fast")) || !codec || (!jitter && strcmp(argv[3],"fixed")) || (!elapsed && strcmp(argv[4],"nominal")) || !credit || !bitrate) return 4;
+    if ((!hold && !frame_poll && strcmp(argv[7], "fast")) || !codec || (!pressure && !jitter && strcmp(argv[3],"fixed")) || (!elapsed && strcmp(argv[4],"nominal")) || !credit || !bitrate) return 4;
     char name[4096];
     if (snprintf(name,sizeof(name),"%s-ioctl.tsv",argv[8]) >= (int)sizeof(name)) return 4;
     trace = fopen(name,"wx"); if (!trace) { perror("trace"); return 4; }
@@ -144,15 +195,26 @@ int main(int argc, char **argv) {
     if (pf_t2_credit(s) < credit) { puts("PF06 insufficient native queue credit"); fatal=1; goto done; }
     // The only bridge state change: lower the output-credit limit for one A/B arm.
     s->credit=credit;
-    printf("PF06 B8 codec=%s cadence=%s tag=%s credit=%u raw=%u cap=%u bitrate=%u poll=%s frames=%u\n",argv[2],argv[3],argv[4],credit,s->raw.count,s->cap.count,bitrate,argv[7],FRAMES);
+    printf("PF06 %s codec=%s cadence=%s tag=%s credit=%u raw=%u cap=%u bitrate=%u poll=%s frames=%u\n",pressure ? "B9" : "B8",argv[2],argv[3],argv[4],credit,s->raw.count,s->cap.count,bitrate,argv[7],target);
     input=malloc(s->input_size); packet=malloc(s->packet_capacity);
     if(!input || !packet) { fatal=1; goto done; }
     uint64_t start=now_us(), next=start, progress=start, observe_until=0, next_poll=start;
     int prepared=0;
-    while(!interrupted && received < FRAMES) {
+    unsigned hold_start=40, holds=0;
+    uint64_t release_at=0;
+    while(!interrupted && received < target) {
         size_t len=0; uint64_t tag=0; int key=0;
         rc=0;
-        if (!frame_poll || gap || now_us() >= next_poll) {
+        // Occasionally defer capture dequeue only. Submission remains paced.
+        if (hold && !gap && sent >= hold_start && sent < target) {
+            if (!release_at) release_at=now_us()+70000;
+            if (s->pending>=credit || now_us()>=release_at) {
+                printf("PF06 HOLD sent=%u pending=%u duration_us=%" PRIu64 "\n",
+                       sent,s->pending,now_us()-(release_at-70000));
+                ++holds; hold_start+=60; release_at=0;
+            }
+        }
+        if ((!release_at || gap || sent==target) && (!frame_poll || gap || now_us() >= next_poll)) {
             rc=pf_t2_poll(s,packet,s->packet_capacity,&len,&tag,&key);
             if (rc==0) next_poll=now_us()+16667;
         }
@@ -166,7 +228,7 @@ int main(int argc, char **argv) {
             }
             records[i].received=at; records[i].key=key; ++received;
             if(!gap) ++ordered;
-            if(i==0 || forced((unsigned)i)) {
+            if(i==0 || forced((unsigned)i,pressure)) {
                 printf("PF06 KEY frame=%d flag=%d latency_us=%" PRIu64 "\n",i,key,at-records[i].accepted);
                 if(!key) ++keyfail; else if(i) ++recovery;
             }
@@ -180,19 +242,40 @@ int main(int argc, char **argv) {
         if(now-progress>1500000 || now-start>40000000) {
             printf("PF06 STALL sent=%u received=%u pending=%u\n",sent,received,s->pending); stall=1; break;
         }
-        if(sent<FRAMES && s->pending<credit && now>=next) {
+        // Prepare before the deadline. Avoid accumulating fill time on each period.
+        if (pressure && !prepared && sent<target) {
+            if (textured) detail(input,sent); else fill(input,sent);
+            prepared=1;
+            continue;
+        }
+        if(sent<target && s->pending<credit && now>=next) {
             if(!prepared) { fill(input,sent); prepared=1; }
             now=now_us(); tag=frame_tag(sent,elapsed,now-start);
-            rc=pf_t2_submit(s,input,s->input_size,tag,forced(sent));
+            rc=pf_t2_submit(s,input,s->input_size,tag,forced(sent,pressure));
             if(rc==0) {
                 records[sent]=(struct record){.tag=tag,.accepted=now}; ++sent;
-                next=now+interval(sent,jitter); prepared=0;
+                if (pressure) {
+                    // Never compensate a stall with a burst of compressed intervals.
+                    next=now+16667;
+                } else next=now+interval(sent,jitter);
+                prepared=0;
                 if(s->pending>peak) peak=s->pending;
             } else if(rc!=-EAGAIN) { printf("PF06 submit rc=%d\n",rc); fatal=1; break; }
         }
+        if (pressure && sent<target && s->pending<credit && prepared) {
+            uint64_t at=now_us();
+            if (next <= at) continue;
+            uint64_t us=next-at;
+            if (us < 300) {
+                struct timespec wait={.tv_nsec=(long)us*1000};
+                nanosleep(&wait,NULL);
+                continue;
+            }
+        }
         nap();
     }
-    if(!interrupted && !fatal && !gap && !stall && sent==FRAMES && received==FRAMES) {
+    if (hold) printf("PF06 HOLD_COUNT windows=%u peak=%u\n",holds,peak);
+    if(!interrupted && !fatal && !gap && !stall && sent==target && received==target) {
         uint64_t deadline=now_us()+2000000;
         while(!interrupted && now_us()<deadline) {
             rc=pf_t2_stop(s);

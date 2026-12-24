@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# PF06 B8: native transport diagnostic only. No service, configuration or driver changes.
+# PF06 B8/B9: native transport diagnostic only. No service, configuration or driver changes.
 set -Eeuo pipefail
 umask 077
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-[[ $EUID != 0 && $# == 0 ]] || fail "Run without sudo or arguments."
+[[ $EUID != 0 ]] || fail "Run without sudo."
+stage=B8; target=900
+if [[ $# == 1 && $1 == --b9 ]]; then stage=B9; target=600
+elif (( $# )); then fail "Usage: $0 [--b9]"; fi
 for c in cc ffprobe ffmpeg python3 timeout flock tar tee systemctl journalctl punktfunk-host fuser; do
     command -v "$c" >/dev/null || fail "Missing $c."
 done
@@ -19,7 +22,7 @@ state="$HOME/.local/state/punktfunk-kait2en"
 mkdir -p "$state" "$HOME/Downloads"
 exec 9>"$state/upgrade.lock"
 flock -n 9 || fail "Another upgrade or diagnostic is running."
-out=$(mktemp -d "$HOME/Downloads/PF06-SIDECAR-B8-TRANSPORT-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+out=$(mktemp -d "$HOME/Downloads/PF06-SIDECAR-${stage}-TRANSPORT-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 start=$(date '+%Y-%m-%d %H:%M:%S.%6N')
 exec 3>&1 4>&2
 exec > >(tee "$out/results.log") 2>&1
@@ -43,7 +46,7 @@ finish() {
     set +e
     kernel_slice "$start" > "$out/kernel-sidecar.log"
     inventory > "$out/video-nodes-after.txt"
-    timeout 5 punktfunk-host ctl sessions > "$out/host-sessions-after.txt" 2>&1 || true
+    timeout 5 punktfunk-host ctl sessions 2>/dev/null | grep -E '^sessions[[:space:]]+[0-9]+[[:space:]]*$' > "$out/host-sessions-after.txt" || true
     rm -f "$out/probe"
     echo "EXIT=$rc (no host settings changed)"
     exec 1>&3 2>&4 3>&- 4>&-
@@ -90,7 +93,7 @@ check_idle() {
         if systemctl --user is-active --quiet "$unit"; then fail "$unit active; stop it yourself before this test."; fi
     done
 }
-echo "===== PF06 B8 transport matrix $(date -Is) ====="
+echo "===== PF06 $stage transport matrix $(date -Is) ====="
 uname -r
 rpm -q punktfunk ffmpeg ffmpeg-free gcc v4l-utils || true
 echo "Bridge SHA256=$actual_bridge"
@@ -106,13 +109,96 @@ modinfo t2-sidecar > "$out/module.txt" 2>&1 || true
 if command -v v4l2-ctl >/dev/null; then
     timeout --kill-after=2s 5s v4l2-ctl -d "$dev" --all > "$out/v4l2-all.txt" 2>&1 || true
 fi
-journalctl -k -n 1 --no-pager > "$out/kernel-access.txt" 2>&1 || true
+# Only store the access result, never an arbitrary kernel message.
+if journalctl -k -n 1 -q --no-pager 2>/dev/null | grep -q .; then
+    echo available > "$out/kernel-access.txt"
+else
+    echo unavailable > "$out/kernel-access.txt"
+    echo "Kernel log access unavailable. Queue traces remain active."
+fi
 cp "$src" "$bridge" "$out/"
 cc -std=c11 -O2 -Wall -Wextra -Werror "$out/pf06-v4l2-sidecar-b8.c" -o "$out/probe"
 "$out/probe" --selftest
 ffmpeg -hide_banner -decoders > "$out/ffmpeg-decoders.txt" 2>&1 || true
 printf 'case\tnative_rc\tsubmitted\treceived\tordered\tdecode\tverdict\n' > "$out/summary.tsv"
-passes=0; failures=0; pending=0
+cat > "$out/validate.py" <<'PYVALIDATE'
+import csv, json, re, sys
+
+prefix, codec, count, check_decode, poll = sys.argv[1:]
+count = int(count)
+def require(ok, message):
+    if not ok:
+        raise SystemExit("PF06 validation error: " + message)
+
+def rows(suffix):
+    with open(prefix + suffix) as f:
+        return list(csv.DictReader(f, delimiter="\t"))
+
+events = rows("-ioctl.tsv")
+frames = rows("-frames.tsv")
+raw = [e for e in events if e["queue"] == "10" and e["op"] == "Q"]
+reclaimed = [e for e in events if e["queue"] == "10" and e["op"] == "DQ"]
+cap = [e for e in events if e["queue"] == "9" and e["op"] == "DQ" and int(e["bytesused"])]
+require(len(raw) == len(reclaimed) == len(cap) == len(frames) == count, "queue counts")
+require(all(int(e["errno"]) == 0 for e in events), "queue ioctl")
+tags = [int(r["q_tag"]) for r in raw]
+require(tags == sorted(set(tags)), "input timestamps")
+require(tags == [int(e["returned_tag"]) for e in cap] == [int(f["tag_us"]) for f in frames], "capture timestamps")
+require(tags == sorted(int(e["returned_tag"]) for e in reclaimed), "raw reclaim timestamps")
+sizes = [int(e["bytesused"]) for e in cap]
+keys = []
+with open(prefix+"."+codec, "rb") as stream:
+    for i, size in enumerate(sizes):
+        au = stream.read(size)
+        require(len(au) == size, f"short access unit {i}")
+        units = [n for n in re.split(b"\x00\x00\x01", au)[1:] if n]
+        if codec == "h264":
+            vcl = [n[0] & 31 for n in units if 1 <= (n[0] & 31) <= 5]
+            idr = {5}
+        else:
+            vcl = [(n[0] >> 1) & 63 for n in units if len(n)>=2 and ((n[0] >> 1) & 63) <= 31]
+            idr = {19,20}
+        require(vcl, f"no video slice at {i}")
+        if all(t in idr for t in vcl):
+            keys.append(i)
+    require(not stream.read(1), "trailing bytes")
+requested = {0,173,503,733} if count == 900 else {0,73,263,503}
+print("PF06 bitstream IDR indexes:", keys)
+require(requested.issubset(keys), "missing requested IDR")
+require(all((int(cap[i]["flags"],16) & 8) and int(frames[i]["key"]) for i in requested), "missing keyframe flag")
+span = int(frames[-1]["submit_us"]) - int(frames[0]["submit_us"])
+require(span>0,"submission interval")
+fps = (count-1)*1e6/span
+print(f"PF06 output avg_mbps={sum(sizes)*8*fps/count/1e6:.3f} max_AU_bytes={max(sizes)} actual_fps={fps:.2f}")
+if check_decode == "yes":
+    data = json.load(open(prefix+"-decode.json"))
+    s = data["streams"][0]
+    pics = data["frames"]
+    require((s["codec_name"],s["width"],s["height"]) == (codec,1280,720), "decoded format")
+    require(s["pix_fmt"] in ("yuv420p","yuvj420p") and len(pics)==count,"decoded frames")
+    print("PF06 decoded pictures:",len(pics),"decoder key flags:",sum(int(f.get("key_frame",0)) for f in pics))
+if count == 600:
+    pending=peak=hits=0
+    for e in events:
+        if e["queue"]=="10" and e["op"]=="Q":
+            pending+=1
+            peak=max(peak,pending)
+            hits+=int(pending==4)
+        if e["queue"]=="9" and e["op"]=="DQ" and int(e["bytesused"]):
+            pending-=1
+        require(0<=pending<=4,"in-flight count")
+    print(f"PF06 pending_peak={peak} four_outstanding_events={hits}")
+    if fps<59:
+        print("PF06 coverage note: average submission rate below 59 fps")
+    if poll=="hold":
+        with open(prefix+"-native.log") as f:
+            windows = [line for line in f if line.startswith("PF06 HOLD sent=")]
+        print("PF06 four-credit windows:",sum(" pending=4 " in w for w in windows))
+    if poll=="hold" and (hits<10 or sum(" pending=4 " in w for w in windows)!=10):
+        print("PF06 incomplete coverage: four outstanding outputs did not occur in every hold window")
+        sys.exit(42)
+PYVALIDATE
+passes=0; failures=0; pending=0; incomplete=0
 run_case() {
     local codec=$1 cadence=$2 tag=$3 credit=$4 bitrate=$5 poll=$6
     local label="$1-$2-$3-c$4-$5-$6" prefix case_start native=0 summary sent received ordered
@@ -121,7 +207,7 @@ run_case() {
     if fuser "$dev" >/dev/null 2>&1; then fail "$dev already in use."; fi
     case_start=$(date '+%Y-%m-%d %H:%M:%S.%6N')
     prefix="$out/$label"
-    echo "===== $label (900 frames, 720p, SDR 8-bit 4:2:0) ====="
+    echo "===== $label ($target frames, 720p, SDR 8-bit 4:2:0) ====="
     timeout --kill-after=5s 50s "$out/probe" "$dev" "$codec" "$cadence" "$tag" "$credit" "$bitrate" "$poll" "$prefix" > "$prefix-native.log" 2>&1 || native=$?
     cat "$prefix-native.log"
     summary=$(grep '^PF06 SUMMARY ' "$prefix-native.log" | tail -n1 || true)
@@ -132,7 +218,7 @@ run_case() {
     kernel_slice "$case_start" > "$prefix-kernel.log"
     inventory > "$prefix-video-nodes.txt"
     if (( native == 0 || native == 3 )); then
-        if [[ "$sent" != 900 || "$received" != 900 || "$ordered" != 900 ]] || ! grep -q ' drain=1 ' <<< "$summary"; then
+        if [[ "$sent" != "$target" || "$received" != "$target" || "$ordered" != "$target" ]] || ! grep -q ' drain=1 ' <<< "$summary"; then
             verdict=invalid-summary; failures=$((failures+1)); native=4
         else
             if [[ "$codec" == h264 ]]; then decoder_pattern='^[[:space:]]*V[^[:space:]]*[[:space:]]+(h264|libopenh264)[[:space:]]'
@@ -140,31 +226,30 @@ run_case() {
             if grep -Eq "$decoder_pattern" "$out/ffmpeg-decoders.txt"; then
                 timeout --kill-after=2s 90s ffprobe -v error -f "$codec" -select_streams v:0 -show_streams -show_frames -show_entries stream=codec_name,width,height,pix_fmt:frame=key_frame -of json "$prefix.$codec" > "$prefix-decode.json" 2> "$prefix-ffprobe.log" || probe_rc=$?
                 timeout --kill-after=2s 90s ffmpeg -nostdin -v error -xerror -hwaccel none -f "$codec" -i "$prefix.$codec" -f null - > "$prefix-decode.log" 2>&1 || decode_rc=$?
-                python3 - "$prefix-decode.json" "$codec" <<'PY' || validate_rc=$?
-import json, sys
-data = json.load(open(sys.argv[1]))
-s = data["streams"][0]
-frames = data["frames"]
-keys = [i for i, f in enumerate(frames) if int(f.get("key_frame", 0)) == 1]
-print("PF06 decoded:", len(frames), "keyframes:", keys, "format:", s)
-assert (s["codec_name"], s["width"], s["height"]) == (sys.argv[2], 1280, 720)
-assert s["pix_fmt"] in ("yuv420p", "yuvj420p")
-assert len(frames) == 900 and all(i in keys for i in (0, 173, 503, 733))
-PY
-                if (( probe_rc == 0 && decode_rc == 0 && validate_rc == 0 )); then decode=pass; else decode=fail; fi
+                if (( probe_rc == 0 && decode_rc == 0 )); then decode=pass; else decode=fail; fi
             else
                 decode=independent-pending
             fi
-            if (( native == 0 )) && [[ "$decode" == pass ]]; then verdict=pass; passes=$((passes+1))
-            elif (( native == 0 )) && [[ "$decode" == independent-pending ]]; then verdict=native-pass-decode-pending; pending=$((pending+1))
-            else verdict=keyframe-or-decode-fail; failures=$((failures+1)); fi
+            local check_decode=no
+            if [[ $decode == pass ]]; then check_decode=yes; fi
+            python3 "$out/validate.py" "$prefix" "$codec" "$target" "$check_decode" "$poll" || validate_rc=$?
+            if (( native != 0 || (validate_rc != 0 && validate_rc != 42) )) || [[ "$decode" == fail ]]; then
+                verdict=keyframe-or-decode-or-trace-fail; failures=$((failures+1))
+            elif (( validate_rc == 42 )); then
+                verdict=coverage-incomplete; incomplete=$((incomplete+1))
+            elif [[ "$decode" == independent-pending ]]; then
+                verdict=native-idr-pass-decode-pending; pending=$((pending+1))
+            else
+                verdict=pass; passes=$((passes+1))
+            fi
         fi
     else
         verdict=transport-fail; failures=$((failures+1))
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$native" "$sent" "$received" "$ordered" "$decode" "$verdict" | tee -a "$out/summary.tsv"
     check_node
-    if grep -Ei 'encoder detached|no CAPTURE buffer queued|frame .*not taken by the T2|EncodeFrame .*failed|frame .*encoder status|bad bitstream|receive failed|packet over .*dropping|USB disconnect' "$prefix-kernel.log"; then
+    kernel_slice "$start" > "$out/kernel-sidecar.log"
+    if grep -Ei 'encoder detached|no CAPTURE buffer queued|frame .*not taken by the T2|EncodeFrame .*failed|frame .*encoder status|bad bitstream|receive failed|packet over .*dropping|USB disconnect' "$out/kernel-sidecar.log"; then
         fail "Kernel transport/queue fault; stopping instead of reopening the device."
     fi
     check_idle
@@ -174,6 +259,14 @@ PY
     sleep 2
 }
 for codec in h264 hevc; do
+    if [[ $stage == B9 ]]; then
+        run_case "$codec" bars elapsed 4 16946000 fast
+        run_case "$codec" detail elapsed 4 16946000 fast
+        run_case "$codec" detail elapsed 3 16946000 fast
+        run_case "$codec" detail elapsed 4 16946000 hold
+        run_case "$codec" detail elapsed 4 10000000 fast
+        continue
+    fi
     run_case "$codec" fixed nominal 4 16946000 fast
     run_case "$codec" fixed elapsed 4 16946000 fast
     run_case "$codec" jitter nominal 4 16946000 fast
@@ -182,5 +275,5 @@ for codec in h264 hevc; do
     run_case "$codec" jitter elapsed 4 10000000 fast
     run_case "$codec" jitter elapsed 4 16946000 frame
 done
-echo "PF06 B8 MATRIX: full_local_passes=$passes failures=$failures independent_decode_pending=$pending"
-if (( failures )); then exit 1; elif (( pending )); then exit 2; fi
+echo "PF06 $stage MATRIX: full_local_passes=$passes failures=$failures independent_decode_pending=$pending coverage_incomplete=$incomplete"
+if (( failures )); then exit 1; elif (( pending || incomplete )); then exit 2; fi
