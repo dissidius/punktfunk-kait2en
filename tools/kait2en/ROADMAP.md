@@ -1625,3 +1625,65 @@ the installer and B17 live tar.gz archives. Syntax checks, nine
 live-verifier fixtures, seven installer-metadata fixtures and
 three cleanup-order/archive fixtures passed locally; actual
 compiled host and device validation remain pending.
+
+## PF-06 B17 live results and B18 rate-control diagnostic (2026-12-24)
+
+Build 24 installed successfully. Both actual 1080p60 sessions used
+Sidecar and the exact 16.946 Mbps encoder budget, QP38 with no guard.
+HEVC submitted/collected 11,084/11,084 in about 203 s; H.264
+8,283/8,283 in about 155 s. Firmware reply counts agree, zero empty
+replies, errors, resets or outstanding captures. All transmitted
+source AUs are accounted for except one HEVC AU between collection
+and stream shutdown (host sent 11,083). The stock driver, trace flags,
+USB identity and host variables returned to their original state.
+The Sidecar on VHCI port 11 did not detach. The two disconnect
+messages are for a different USB path (1-4.3).
+
+| Codec | Average capture submissions/s | Approx. host egress Mbps | Median window encoder-age p50 |
+| --- | --- | --- | --- |
+| HEVC | 54.6 | 3.14 | 42.67 ms |
+| H.264 | 53.6 | 4.04 | 41.98 ms |
+
+Egress is weighted from rounded two-second host TX telemetry, not
+the raw T2 bitstream bitrate. Lower rates also occur during high
+source cadence, not just static screens. ABR stayed at 20 Mbps and
+host send-queue drops stayed at zero; some client losses occurred
+late in both sessions. Both phone quality notes report blurry/foggy
+picture. QP38 is a stability reference and fails the visual-quality
+goal. It is not ready for production. B17 establishes real-game
+transport only; live end-to-end latency and quality remain open.
+
+### B18
+
+Keep Build 24 and normal Intel-first policy. Use the unchanged B16
+native probe at 1080p60, 1,800 detailed pictures, four credits, queued
+cut/IDR recovery and 16.946 Mbps encoder budget. Eight arms compare,
+for each codec, QP38 reference, QP34 with RealTime enabled, QP34
+with RealTime disabled, then QP34 with RealTime enabled plus a
+separate DataRateLimits request. The latter is a property-list
+array of 264781 bytes and 0.125 seconds. This is a hypothesis based
+on the VideoToolbox property contract; the Sidecar firmware may
+reject or ignore it. No bitrate is raised and no QP changes occur
+inside a run. The aim is to distinguish encoder deadline pressure
+from short-term output-rate pressure while permitting better quality.
+
+The temporary patch extends the plist writer with a bounded two-item
+array. The new keys are sampled before open; the rate limit is sent
+in a separate transaction and must receive a successful ACK before
+starting. No permanent DKMS or host changes. An ACK does not prove
+enforcement. The report measures access-unit bytes in 125 ms PTS
+windows as a proxy and one-second rates; compare full native-decoded
+pictures and luma PSNR with the reference. Report partial streams,
+do not classify them as successful. If a property is rejected, stop
+further arms and restore before reviewing completed cases. Stop
+immediately on device/queue faults. Ordinary synthetic gaps can
+continue only after clean close. Keep all clients disconnected.
+
+Local tests compiled the exact probe and reproduced the 11-cut
+detector. The actual patched plist writer decoded via Python
+plistlib with correct bytes/real values, including a short-buffer
+failure and multiple array entries. The rate-window fixture detects
+an over-limit burst. Shell syntax and patch/digest checks passed.
+Target kernel compilation, firmware support and results remain
+pending. No new RPM build is needed. Do not set the B17 live flag
+with this module.

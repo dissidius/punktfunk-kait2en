@@ -1,0 +1,119 @@
+--- a/bplist.h
++++ b/bplist.h
+@@ -17,6 +17,7 @@
+ 	T2SC_BPW_BOOL,
+ 	T2SC_BPW_INT,
+ 	T2SC_BPW_EMPTY_DICT,
++	T2SC_BPW_LIMIT_125MS,
+ };
+ 
+ struct t2sc_bpw_entry {
+--- a/bplist.c
++++ b/bplist.c
+@@ -28,7 +28,7 @@
+ 	u8 *buf;
+ 	size_t size;
+ 	size_t pos;
+-	u16 offsets[2 * T2SC_BPW_MAX_ENTRIES + 1];
++	u16 offsets[4 * T2SC_BPW_MAX_ENTRIES + 1];
+ 	unsigned int objects;
+ };
+ 
+@@ -94,7 +94,7 @@
+ int t2sc_bpw_dict(const struct t2sc_bpw *w, u8 *out, size_t size)
+ {
+ 	struct bp_out o = { .buf = out, .size = size };
+-	unsigned int n = w->count, i;
++	unsigned int n = w->count, i, next_child = 2 * n + 1;
+ 
+ 	bp_put(&o, BP_HEADER, 8);
+ 
+@@ -126,8 +126,29 @@
+ 		case T2SC_BPW_EMPTY_DICT:
+ 			bp_put_u8(&o, 0xd0);
+ 			break;
++		case T2SC_BPW_LIMIT_125MS:
++			/* Array references follow the flat dictionary objects. */
++			bp_put_u8(&o, 0xa2);
++			bp_put_u8(&o, next_child++);
++			bp_put_u8(&o, next_child++);
++			break;
+ 		}
+ 	}
++	for (i = 0; i < n; i++) {
++		__be64 be;
++
++		if (w->entries[i].type != T2SC_BPW_LIMIT_125MS)
++			continue;
++		bp_begin_object(&o);
++		bp_put_u8(&o, 0x13);
++		be = cpu_to_be64(w->entries[i].value);
++		bp_put(&o, &be, 8);
++		bp_begin_object(&o);
++		bp_put_u8(&o, 0x23);
++		/* Exact IEEE-754 representation of 1/8 second, no kernel FP. */
++		be = cpu_to_be64(0x3fc0000000000000ULL);
++		bp_put(&o, &be, 8);
++	}
+ 	return bp_finish(&o);
+ }
+ 
+--- a/session.c
++++ b/session.c
+@@ -20,6 +20,12 @@
+ static int pf06_guard_qp;
+ static unsigned int pf06_guard_frames;
+ static unsigned int pf06_ramp_step;
++static unsigned int pf06_realtime = 1;
++static unsigned int pf06_limit_125ms;
++module_param(pf06_realtime, uint, 0600);
++module_param(pf06_limit_125ms, uint, 0600);
++MODULE_PARM_DESC(pf06_realtime, "RealTime property (0 or 1)");
++MODULE_PARM_DESC(pf06_limit_125ms, "Request 125ms DataRateLimits at the configured bitrate (0 or 1)");
+ module_param(pf06_guard_qp, int, 0600);
+ module_param(pf06_guard_frames, uint, 0600);
+ module_param(pf06_ramp_step, uint, 0600);
+@@ -152,12 +158,15 @@
+ 	unsigned int guard_frames = READ_ONCE(pf06_guard_frames);
+ 	unsigned int ramp_step = READ_ONCE(pf06_ramp_step);
+ 	int initial_qp = guard_frames ? guard_qp : floor_qp;
++	unsigned int realtime = READ_ONCE(pf06_realtime);
++	unsigned int limit = READ_ONCE(pf06_limit_125ms);
+ 	size_t y_size, uv_size;
+ 	int spec_len, attrs_len, ret;
+ 	s32 status;
+ 	u8 *buf;
+ 
+-	if (floor_qp < -1 || floor_qp > 51 || guard_frames > 30 ||
++	if (realtime > 1 || limit > 1 || (limit && p->bitrate < 64) ||
++	    floor_qp < -1 || floor_qp > 51 || guard_frames > 30 ||
+ 	    (guard_frames && (floor_qp < 0 || guard_qp <= floor_qp || guard_qp > 51)) ||
+ 	    (!guard_frames && guard_qp) || ramp_step > 51 || (ramp_step && !guard_frames))
+ 		return -EINVAL;
+@@ -222,7 +231,7 @@
+ 	 * the first frame must land in.
+ 	 */
+ 	t2sc_bpw_init(&w);
+-	t2sc_bpw_add(&w, "RealTime", T2SC_BPW_BOOL, 1);
++	t2sc_bpw_add(&w, "RealTime", T2SC_BPW_BOOL, realtime);
+ 	t2sc_bpw_add(&w, "AllowFrameReordering", T2SC_BPW_BOOL, 0);
+ 	t2sc_bpw_add(&w, "ExpectedFrameRate", T2SC_BPW_INT, p->fps);
+ 	t2sc_bpw_add(&w, "AverageBitRate", T2SC_BPW_INT, p->bitrate);
+@@ -235,6 +244,17 @@
+ 	pr_info("PF06_B13 config base=%d guard_qp=%d guard_frames=%u initial=%d ret=%d\n",
+ 		floor_qp, guard_qp, guard_frames, initial_qp, ret);
+ 	pr_info("PF06_B14 ramp step=%u\n", ramp_step);
++	pr_info("PF06_B18 realtime=%u ret=%d\n", realtime, ret);
++	if (!ret && limit) {
++		/* Keep the average target; limit the burst to 1/8 second. */
++		u32 window_bytes = p->bitrate / 64;
++
++		t2sc_bpw_init(&w);
++		t2sc_bpw_add(&w, "DataRateLimits", T2SC_BPW_LIMIT_125MS, window_bytes);
++		ret = t2sc_set_properties(s, &w);
++		pr_info("PF06_B18 rate_limit_bytes=%u window_us=125000 ret=%d\n",
++			window_bytes, ret);
++	}
+ 	if (!ret)
+ 		ret = t2sc_get_layout(s);
+ 	if (ret)
