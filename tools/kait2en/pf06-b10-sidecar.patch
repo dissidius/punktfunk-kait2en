@@ -1,0 +1,87 @@
+--- a/session.c
++++ b/session.c
+@@ -5,12 +5,18 @@
+ #include "bplist.h"
+ #include "sidecar.h"
+ 
++#include <linux/moduleparam.h>
+ #include <linux/slab.h>
+ #include <linux/unaligned.h>
+ #include <linux/vmalloc.h>
+ 
+ #define T2SC_PLIST_MAX		512
+ #define T2SC_SESSION_TIMEOUT_MS	2000
++
++/* Sample the optional floor once, before opening a diagnostic session. */
++static int pf06_min_qp = -1;
++module_param(pf06_min_qp, int, 0600);
++MODULE_PARM_DESC(pf06_min_qp, "Minimum frame QP for a new session (-1 omits it)");
+ 
+ struct t2sc_cmtime {
+ 	__le64 value;
+@@ -132,11 +138,14 @@
+ 	struct t2sc_session *s;
+ 	struct t2sc_pkt *reply;
+ 	struct t2sc_bpw w;
++	int floor_qp = READ_ONCE(pf06_min_qp);
+ 	size_t y_size, uv_size;
+ 	int spec_len, attrs_len, ret;
+ 	s32 status;
+ 	u8 *buf;
+ 
++	if (floor_qp < -1 || floor_qp > 51)
++		return -EINVAL;
+ 	s = kzalloc(sizeof(*s), GFP_KERNEL);
+ 	buf = kmalloc(sizeof(*hdr) + 2 * T2SC_PLIST_MAX, GFP_KERNEL);
+ 	if (!s || !buf) {
+@@ -196,9 +205,12 @@
+ 	t2sc_bpw_add(&w, "AllowFrameReordering", T2SC_BPW_BOOL, 0);
+ 	t2sc_bpw_add(&w, "ExpectedFrameRate", T2SC_BPW_INT, p->fps);
+ 	t2sc_bpw_add(&w, "AverageBitRate", T2SC_BPW_INT, p->bitrate);
++	if (floor_qp >= 0)
++		t2sc_bpw_add(&w, "MinAllowedFrameQP", T2SC_BPW_INT, floor_qp);
+ 	if (p->gop_size)
+ 		t2sc_bpw_add(&w, "MaxKeyFrameInterval", T2SC_BPW_INT, p->gop_size);
+ 	ret = t2sc_set_properties(s, &w);
++	pr_info("PF06_B10 open qp=%d ret=%d\n", floor_qp, ret);
+ 	if (!ret)
+ 		ret = t2sc_get_layout(s);
+ 	if (ret)
+@@ -397,6 +409,8 @@
+ 	if (dev->session == s)
+ 		dev->session = NULL;
+ 	mutex_unlock(&dev->frame_lock);
++	pr_info("PF06_B10 close replies=%u empty=%u errors=%u\n",
++		s->pf06_replies, s->pf06_empty, s->pf06_errors);
+ 	pr_info("session %#x closed\n", s->id);
+ 	vfree(s->tx[0]);
+ 	vfree(s->tx[1]);
+@@ -588,7 +602,14 @@
+ 	if (fmt_len)
+ 		t2sc_parse_format(s, body, fmt_len);
+ 	sync = t2sc_is_sync(body + fmt_len, att_len);
++	s->pf06_replies++;
+ 	if (status || !data_len) {
++		if (status)
++			s->pf06_errors++;
++		else
++			s->pf06_empty++;
++		pr_info("PF06_B10 reply frame=%u status=%d bytes=%u\n",
++			frame_id, status, data_len);
+ 		f = kvzalloc(sizeof(*f), GFP_KERNEL);
+ 		if (!f)
+ 			goto out;
+--- a/sidecar.h
++++ b/sidecar.h
+@@ -108,6 +108,11 @@
+ 	size_t params_len;
+ 	unsigned int nal_len_size;
+ 
++	/* RX updates these under frame_lock until the session is removed. */
++	u32 pf06_replies;
++	u32 pf06_empty;
++	u32 pf06_errors;
++
+ 	/* Closed on the T2 by a system suspend, only t2sc_session_close is left */
+ 	bool dead;
+ };

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# PF06 B8/B9: native transport diagnostic only. No service, configuration or driver changes.
+# PF06 transport tests. Only B10 with --b10-temporary-module switches the driver.
 set -Eeuo pipefail
 umask 077
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [[ $EUID != 0 ]] || fail "Run without sudo."
 stage=B8; target=900
 if [[ $# == 1 && $1 == --b9 ]]; then stage=B9; target=600
-elif (( $# )); then fail "Usage: $0 [--b9]"; fi
+elif [[ $# == 1 && ( $1 == --b10-temporary-module || $1 == --b10-build-only ) ]]; then stage=B10; target=600
+elif (( $# )); then fail "Usage: $0 [--b9|--b10-build-only|--b10-temporary-module]"; fi
 for c in cc ffprobe ffmpeg python3 timeout flock tar tee systemctl journalctl punktfunk-host fuser; do
     command -v "$c" >/dev/null || fail "Missing $c."
 done
@@ -25,7 +26,7 @@ flock -n 9 || fail "Another upgrade or diagnostic is running."
 out=$(mktemp -d "$HOME/Downloads/PF06-SIDECAR-${stage}-TRANSPORT-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 start=$(date '+%Y-%m-%d %H:%M:%S.%6N')
 exec 3>&1 4>&2
-exec > >(tee "$out/results.log") 2>&1
+exec > >(trap '' HUP TERM INT; exec tee -i --output-error=warn "$out/results.log") 2>&1
 tee_pid=$!
 kernel_slice() {
     journalctl -k --since "$1" --no-pager -o short-precise 2>&1 |
@@ -42,12 +43,18 @@ inventory() {
 }
 finish() {
     local rc=$?
-    trap - EXIT INT TERM
+    trap - EXIT
+    trap '' INT TERM HUP
     set +e
-    kernel_slice "$start" > "$out/kernel-sidecar.log"
+    if [[ $stage == B10 ]] && declare -F b10_cleanup >/dev/null; then
+        b10_cleanup || rc=1
+        kernel_slice "$start" > "$out/kernel-through-restore.log"
+    else
+        kernel_slice "$start" > "$out/kernel-sidecar.log"
+    fi
     inventory > "$out/video-nodes-after.txt"
     timeout 5 punktfunk-host ctl sessions 2>/dev/null | grep -E '^sessions[[:space:]]+[0-9]+[[:space:]]*$' > "$out/host-sessions-after.txt" || true
-    rm -f "$out/probe"
+    rm -f "$out/probe" "$out/quality"
     echo "EXIT=$rc (no host settings changed)"
     exec 1>&3 2>&4 3>&- 4>&-
     wait "$tee_pid" || rc=1
@@ -61,6 +68,7 @@ finish() {
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 idle() {
     systemctl --user is-active --quiet punktfunk-host.service &&
     timeout 5 punktfunk-host ctl sessions 2>/dev/null | grep -Eq '^sessions[[:space:]]+0[[:space:]]*$'
@@ -199,24 +207,14 @@ if count == 600:
         sys.exit(42)
 PYVALIDATE
 passes=0; failures=0; pending=0; incomplete=0
-run_case() {
-    local codec=$1 cadence=$2 tag=$3 credit=$4 bitrate=$5 poll=$6
-    local label="$1-$2-$3-c$4-$5-$6" prefix case_start native=0 summary sent received ordered
+validate_case() {
+    local label=$1 codec=$2 native=$3 poll=$4 prefix="$out/$1" summary sent received ordered
     local decoder_pattern decode=not-run verdict probe_rc=0 decode_rc=0 validate_rc=0
-    check_idle; check_node
-    if fuser "$dev" >/dev/null 2>&1; then fail "$dev already in use."; fi
-    case_start=$(date '+%Y-%m-%d %H:%M:%S.%6N')
-    prefix="$out/$label"
-    echo "===== $label ($target frames, 720p, SDR 8-bit 4:2:0) ====="
-    timeout --kill-after=5s 50s "$out/probe" "$dev" "$codec" "$cadence" "$tag" "$credit" "$bitrate" "$poll" "$prefix" > "$prefix-native.log" 2>&1 || native=$?
-    cat "$prefix-native.log"
     summary=$(grep '^PF06 SUMMARY ' "$prefix-native.log" | tail -n1 || true)
     sent=$(sed -nE 's/.* submitted=([0-9]+).*/\1/p' <<< "$summary")
     received=$(sed -nE 's/.* received=([0-9]+).*/\1/p' <<< "$summary")
     ordered=$(sed -nE 's/.* ordered=([0-9]+).*/\1/p' <<< "$summary")
     sent=${sent:-0}; received=${received:-0}; ordered=${ordered:-0}
-    kernel_slice "$case_start" > "$prefix-kernel.log"
-    inventory > "$prefix-video-nodes.txt"
     if (( native == 0 || native == 3 )); then
         if [[ "$sent" != "$target" || "$received" != "$target" || "$ordered" != "$target" ]] || ! grep -q ' drain=1 ' <<< "$summary"; then
             verdict=invalid-summary; failures=$((failures+1)); native=4
@@ -247,6 +245,33 @@ run_case() {
         verdict=transport-fail; failures=$((failures+1))
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$native" "$sent" "$received" "$ordered" "$decode" "$verdict" | tee -a "$out/summary.tsv"
+}
+run_case() {
+    local codec=$1 cadence=$2 tag=$3 credit=$4 bitrate=$5 poll=$6
+    local label="$1-$2-$3-c$4-$5-$6${7:+-$7}" prefix case_start native=0 summary attempt
+    check_idle; check_node
+    if fuser "$dev" >/dev/null 2>&1; then fail "$dev already in use."; fi
+    case_start=$(date '+%Y-%m-%d %H:%M:%S.%6N')
+    prefix="$out/$label"
+    echo "===== $label ($target frames, 720p, SDR 8-bit 4:2:0) ====="
+    timeout --kill-after=5s 50s "$out/probe" "$dev" "$codec" "$cadence" "$tag" "$credit" "$bitrate" "$poll" "$prefix" > "$prefix-native.log" 2>&1 || native=$?
+    cat "$prefix-native.log"
+    if [[ $stage == B10 ]]; then
+        for ((attempt=0;attempt<10;attempt++)); do
+            kernel_slice "$case_start" > "$prefix-kernel.log"
+            if grep -q 'PF06_B10 close ' "$prefix-kernel.log"; then break; fi
+            sleep 0.1
+        done
+    else
+        kernel_slice "$case_start" > "$prefix-kernel.log"
+    fi
+    inventory > "$prefix-video-nodes.txt"
+    summary=$(grep '^PF06 SUMMARY ' "$prefix-native.log" | tail -n1 || true)
+    if [[ $stage == B10 ]]; then
+        printf '%s\t%s\t%s\t%s\n' "$label" "$codec" "$native" "$8" >> "$out/arms.tsv"
+    else
+        validate_case "$label" "$codec" "$native" "$poll"
+    fi
     check_node
     kernel_slice "$start" > "$out/kernel-sidecar.log"
     if grep -Ei 'encoder detached|no CAPTURE buffer queued|frame .*not taken by the T2|EncodeFrame .*failed|frame .*encoder status|bad bitstream|receive failed|packet over .*dropping|USB disconnect' "$out/kernel-sidecar.log"; then
@@ -258,6 +283,16 @@ run_case() {
     grep -q ' close_rc=0 ' <<< "$summary" || fail "No clean native close."
     sleep 2
 }
+if [[ $stage == B10 ]]; then
+    source "$here/pf06-b10-module.sh"
+    b10_matrix "$1"
+    if [[ $1 == --b10-build-only ]]; then exit 0; fi
+    b10_restore || fail "Stock Sidecar restoration needs attention."
+    while IFS=$'\t' read -r label codec native qp; do
+        validate_case "$label" "$codec" "$native" fast
+    done < "$out/arms.tsv"
+    b10_report
+else
 for codec in h264 hevc; do
     if [[ $stage == B9 ]]; then
         run_case "$codec" bars elapsed 4 16946000 fast
@@ -275,5 +310,6 @@ for codec in h264 hevc; do
     run_case "$codec" jitter elapsed 4 10000000 fast
     run_case "$codec" jitter elapsed 4 16946000 frame
 done
+fi
 echo "PF06 $stage MATRIX: full_local_passes=$passes failures=$failures independent_decode_pending=$pending coverage_incomplete=$incomplete"
 if (( failures )); then exit 1; elif (( pending || incomplete )); then exit 2; fi

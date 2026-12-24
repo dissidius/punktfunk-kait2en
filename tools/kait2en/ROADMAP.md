@@ -13,7 +13,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 17: Intel-first happy path hardware-validated; AMD native H.26x verified, physical failover untested; persistent activation confirmed; true HDR/4:4:4 not negotiated |
-| PF-06 | Apple T2 Sidecar H.264/HEVC integration | B8 isolated transport passed 14/14 after independent decode. B7 live gaps and one detach remain open. B9 workload and queue tests pending hardware. |
+| PF-06 | Apple T2 Sidecar H.264/HEVC integration | B9 reproduced loss on all eight detail cases offline. B10 checks empty replies and minimum frame QP. The B7 detach remains open. |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
 
@@ -1036,3 +1036,57 @@ altered IDRs for both codecs. Mock runs exercised ten full windows,
 missing and reordered output, and incomplete window reporting.
 Hardware testing of B9 remains pending. Keep Build 23 Intel-first
 with AMD fallback. Sidecar stays opt-in.
+
+## PF-06 B9 results and B10 driver diagnostic (2026-12-24)
+
+On Build 23 with kernel 7.3.9, both 720p moving-bar controls delivered
+and independently decoded 600/600 frames. All eight detail cases lost
+pictures despite complete input buffer reclamation. No detach appeared
+in the B9 kernel log. At 16.946 Mbps H.264 lost 150–152 at the first
+cut. With four credits the next picture was 153. With three, the three
+missing pictures consumed every credit. HEVC lost picture 1 and resumed
+at 2. The HEVC gap preceded the first scheduled polling hold. At 10 Mbps
+both codecs missed 1, 2 and 4 during the bounded observation.
+
+Comparing decoded luma against regenerated detail frames confirmed
+the H.264 jump to 153 and HEVC jump to 2. The opening pictures at
+16.946 Mbps occupied 498,563 and 514,631 bytes respectively, about
+14 average frame budgets each. These observations support checking
+rate control. They do not locate the loss within the encoder path.
+
+In the older Zenith B17 workload, 68 missing H.264 and 23 missing
+HEVC outputs on the stock settings matched zero-byte, status-zero
+callbacks by frame ID. The adaptive QP tests returned all 2,400 packets
+per case. The workload and bitrates differed. B10 checks the B9 input
+directly before considering any policy change.
+
+### Running B10
+
+Run `bash pf06-sidecar-b10.sh --build-only` for unprivileged preflight
+or `bash pf06-sidecar-b10.sh --temporary-module` for the full test.
+Keep the host running with all clients disconnected and the terminal
+open. The full test requires sudo, matching kernel-devel, a signed stock
+t2-sidecar module with srcversion `126C975CE87957D83360B91`, the local
+DKMS signing identity and access to the kernel journal. The launcher
+checks source digests. The helper builds a disposable copy of the pinned
+KaiT2en driver, signs it locally and swaps only the idle Sidecar module.
+It never forces an unload, installs a module or changes host settings.
+
+Each codec runs the same B9 detail input at 720p60, four credits and
+16.946 Mbps. The control omits MinAllowedFrameQP. Trials request
+24, 30 and 38 for H.264 or 24, 30 and 35 for HEVC. Count validated
+T2 replies before the video callback can discard empty payloads.
+Compare status-zero empty IDs with the exact missing input indexes.
+Incomplete or conflicting evidence stays inconclusive. A successful
+property call alone cannot establish the actual slice QP.
+
+Restore the original module before software decoding. The exit handler
+also attempts recovery on errors and catchable interruptions. Verify
+`RESTORED=yes` and a usable Sidecar node. If restoration fails or the
+process is killed during the switch, reboot before using Sidecar.
+The archive includes filtered logs, traces, streams and replies.tsv.
+Local luma PSNR uses the same generated reference for each complete
+decoded stream. Independently check streams without a local decoder.
+The matrix includes control failures in its exit status. Inspect each
+case separately. Preserve Intel-first routing, AMD fallback and the
+20 Mbps network setting. B10 hardware results remain pending.
