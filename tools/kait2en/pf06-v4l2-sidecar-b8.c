@@ -131,7 +131,43 @@ static void detail(uint8_t *dst, unsigned frame) {
         }
     }
 }
-struct record { uint64_t tag, accepted, received; int key; };
+// Sample the same 64 by 36 luma grid in both arms before submission.
+enum { STEP = 20, SAMPLES = WIDTH / STEP * (HEIGHT / STEP), CUT_SUM = 40 * SAMPLES };
+struct detector { uint8_t last[SAMPLES]; int valid; };
+static unsigned difference(struct detector *d, const uint8_t *input) {
+    unsigned sum = 0, k = 0;
+    for (unsigned y = STEP/2; y < HEIGHT; y += STEP) {
+        for (unsigned x = STEP/2; x < WIDTH; x += STEP) {
+            uint8_t value = input[y * WIDTH + x];
+            sum += (unsigned)abs((int)value - d->last[k]);
+            d->last[k++] = value;
+        }
+    }
+    if (d->valid) return sum;
+    d->valid = 1;
+    return 0;
+}
+
+static int cut_selftest(void) {
+    struct detector d = {0};
+    static uint8_t image[WIDTH * HEIGHT * 3 / 2];
+    unsigned cuts = 0, max_normal = 0, min_cut = 255 * SAMPLES;
+    for (unsigned i = 0; i < PRESSURE_FRAMES; ++i) {
+        detail(image, i);
+        unsigned sum = difference(&d, image);
+        int expected = i == 150 || i == 300 || i == 450;
+        if ((sum >= CUT_SUM) != expected) return 1;
+        if (expected) {
+            ++cuts;
+            if (sum < min_cut) min_cut = sum;
+        } else if (sum > max_normal) max_normal = sum;
+    }
+    printf("PF06 B11 detector cuts=%u max_motion=%.3f min_cut=%.3f threshold=%.1f\n",
+           cuts, (double)max_normal/SAMPLES, (double)min_cut/SAMPLES, (double)CUT_SUM/SAMPLES);
+    return cuts != 3;
+}
+
+struct record { uint64_t tag, accepted, received; int key, request; unsigned sum; };
 static int locate(const struct record *r, unsigned n, uint64_t tag) {
     for (unsigned i = 0; i < n; ++i) if (r[i].tag == tag) return (int)i;
     return -1;
@@ -152,6 +188,7 @@ static void stats(const struct record *r, unsigned sent) {
 }
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc == 2 && !strcmp(argv[1], "--cut-selftest")) return cut_selftest();
     if (argc == 2 && !strcmp(argv[1], "--selftest")) {
         if (frame_tag(123, 0, 567) != 3050000 || frame_tag(123, 1, 567) != 1000567 ||
             interval(97,1) != 66667 || interval(97,0) != 16667 || interval(17,1) != 33333 || !forced(503,0) || forced(0,0) || !forced(73,1) || !forced(263,1) || !forced(503,1) || forced(173,1)) return 1;
@@ -164,12 +201,15 @@ int main(int argc, char **argv) {
         if (first != p[0] || p[0] < 16 || p[0] > 235) { free(p); return 1; }
         free(p); puts("PF06 B8/B9 selftest pass"); return 0;
     }
-    if (argc != 9) { fprintf(stderr,"Usage: %s DEVICE h264|hevc fixed|jitter|bars|detail nominal|elapsed 3|4 BITRATE fast|frame|hold PREFIX\n",argv[0]); return 4; }
+    if (argc != 9) { fprintf(stderr,"Usage: %s DEVICE h264|hevc fixed|jitter|bars|detail|observe|cutidr nominal|elapsed 3|4 BITRATE fast|frame|hold PREFIX\n",argv[0]); return 4; }
     unsigned codec = !strcmp(argv[2], "h264") ? 1 : !strcmp(argv[2], "hevc") ? 2 : 0;
     int jitter = !strcmp(argv[3],"jitter"), elapsed = !strcmp(argv[4],"elapsed");
     unsigned credit = !strcmp(argv[5],"3") ? 3 : !strcmp(argv[5],"4") ? 4 : 0;
     unsigned bitrate = !strcmp(argv[6],"16946000") ? 16946000 : !strcmp(argv[6],"10000000") ? 10000000 : 0;
-    int textured = !strcmp(argv[3],"detail");
+    int cut_idr = !strcmp(argv[3],"cutidr");
+    int measure = cut_idr || !strcmp(argv[3],"observe");
+    int textured = measure || !strcmp(argv[3],"detail");
+    if (measure && (credit != 4 || bitrate != 16946000 || strcmp(argv[7],"fast"))) return 4;
     int pressure = textured || !strcmp(argv[3],"bars");
     int hold = !strcmp(argv[7],"hold");
     unsigned target = pressure ? PRESSURE_FRAMES : FRAMES;
@@ -195,11 +235,13 @@ int main(int argc, char **argv) {
     if (pf_t2_credit(s) < credit) { puts("PF06 insufficient native queue credit"); fatal=1; goto done; }
     // The only bridge state change: lower the output-credit limit for one A/B arm.
     s->credit=credit;
-    printf("PF06 %s codec=%s cadence=%s tag=%s credit=%u raw=%u cap=%u bitrate=%u poll=%s frames=%u\n",pressure ? "B9" : "B8",argv[2],argv[3],argv[4],credit,s->raw.count,s->cap.count,bitrate,argv[7],target);
+    printf("PF06 %s codec=%s cadence=%s tag=%s credit=%u raw=%u cap=%u bitrate=%u poll=%s frames=%u\n",measure ? "B11" : pressure ? "B9" : "B8",argv[2],argv[3],argv[4],credit,s->raw.count,s->cap.count,bitrate,argv[7],target);
     input=malloc(s->input_size); packet=malloc(s->packet_capacity);
     if(!input || !packet) { fatal=1; goto done; }
     uint64_t start=now_us(), next=start, progress=start, observe_until=0, next_poll=start;
     int prepared=0;
+    struct detector detector = {0};
+    unsigned sum = 0;
     unsigned hold_start=40, holds=0;
     uint64_t release_at=0;
     while(!interrupted && received < target) {
@@ -228,7 +270,7 @@ int main(int argc, char **argv) {
             }
             records[i].received=at; records[i].key=key; ++received;
             if(!gap) ++ordered;
-            if(i==0 || forced((unsigned)i,pressure)) {
+            if(i==0 || records[i].request) {
                 printf("PF06 KEY frame=%d flag=%d latency_us=%" PRIu64 "\n",i,key,at-records[i].accepted);
                 if(!key) ++keyfail; else if(i) ++recovery;
             }
@@ -245,15 +287,21 @@ int main(int argc, char **argv) {
         // Prepare before the deadline. Avoid accumulating fill time on each period.
         if (pressure && !prepared && sent<target) {
             if (textured) detail(input,sent); else fill(input,sent);
+            // Retain the same decision across EAGAIN retries.
+            if (measure) sum = difference(&detector, input);
             prepared=1;
             continue;
         }
         if(sent<target && s->pending<credit && now>=next) {
             if(!prepared) { fill(input,sent); prepared=1; }
             now=now_us(); tag=frame_tag(sent,elapsed,now-start);
-            rc=pf_t2_submit(s,input,s->input_size,tag,forced(sent,pressure));
+            int request = forced(sent,pressure) || (cut_idr && sum >= CUT_SUM);
+            rc=pf_t2_submit(s,input,s->input_size,tag,request);
             if(rc==0) {
-                records[sent]=(struct record){.tag=tag,.accepted=now}; ++sent;
+                records[sent]=(struct record){.tag=tag,.accepted=now,.request=request,.sum=sum};
+                if (measure && sum >= CUT_SUM)
+                    printf("PF06 CUT frame=%u mean_delta=%.3f request=%d\n",sent,(double)sum/SAMPLES,request);
+                ++sent;
                 if (pressure) {
                     // Never compensate a stall with a burst of compressed intervals.
                     next=now+16667;
@@ -300,8 +348,12 @@ int main(int argc, char **argv) {
     if (snprintf(name,sizeof(name),"%s-frames.tsv",argv[8]) >= (int)sizeof(name)) { fatal=1; goto done; }
     FILE *frames=fopen(name,"wx");
     if(!frames) { fatal=1; goto done; }
-    fprintf(frames,"frame\ttag_us\tsubmit_us\treceive_us\tkey\n");
-    for(unsigned i=0;i<sent;++i) fprintf(frames,"%u\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%d\n",i,records[i].tag,records[i].accepted,records[i].received,records[i].key);
+    fprintf(frames,"frame\ttag_us\tsubmit_us\treceive_us\tkey%s\n", measure ? "\tluma_sad\trequest" : "");
+    for (unsigned i = 0; i < sent; ++i) {
+        fprintf(frames,"%u\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%d",i,records[i].tag,records[i].accepted,records[i].received,records[i].key);
+        if (measure) fprintf(frames,"\t%u\t%d",records[i].sum,records[i].request);
+        fputc('\n',frames);
+    }
     if(fclose(frames)<0) fatal=1;
 done:
     if(s) close_rc=pf_t2_close(s);
@@ -309,7 +361,7 @@ done:
     if(fclose(stream)<0) fatal=1;
     if(fclose(trace)<0) fatal=1;
     free(input); free(packet);
-    int result=interrupted ? 5 : fatal ? 4 : gap || stall || !drained ? 2 : keyfail || recovery!=3 ? 3 : 0;
+    int result=interrupted ? 5 : fatal ? 4 : gap || stall || !drained ? 2 : keyfail || recovery!=(cut_idr ? 6u : 3u) ? 3 : 0;
     printf("PF06 SUMMARY submitted=%u received=%u ordered=%u bytes=%zu peak=%u gap=%u stall=%u drain=%u forced=%u keyfail=%u close_rc=%d rc=%d\n",sent,received,ordered,bytes,peak,gap,stall,drained,recovery,keyfail,close_rc,result);
     return result;
 }

@@ -13,7 +13,7 @@ MacBook Pro, Radeon Navi14 and Intel graphics, two Android clients.
 | PF-04 | Release retained GNOME RemoteDesktop input session after final stream | Build 10 opt-in: single-client EIS stop and indicator clearance confirmed; multi-client/reconnect checks pending |
 | PF-04b | Virtual microphone lifecycle and local audio default restoration | Build 11: available local source restored in a single-client hardware test; missing-source fallback and multi-client regression pending |
 | PF-05 | Encoder capability and GPU selection; Intel VAAPI HEVC stability | Build 17: Intel-first happy path hardware-validated; AMD native H.26x verified, physical failover untested; persistent activation confirmed; true HDR/4:4:4 not negotiated |
-| PF-06 | Apple T2 Sidecar H.264/HEVC integration | B9 reproduced loss on all eight detail cases offline. B10 checks empty replies and minimum frame QP. The B7 detach remains open. |
+| PF-06 | Apple T2 Sidecar H.264/HEVC integration | B10 matched all 18 missing pictures to empty T2 replies. B11 tests keyframes at scene changes. The B7 detach remains open. |
 | PF-07 | PyroWave tuning and reliability | Open: functional baseline, tuning and measurement pending |
 | PF-08 | Fedora RPM packaging, update and rollback | Experimental CI artifacts and rollback available; final validation and distribution pending |
 
@@ -1090,3 +1090,60 @@ decoded stream. Independently check streams without a local decoder.
 The matrix includes control failures in its exit status. Inspect each
 case separately. Preserve Intel-first routing, AMD fallback and the
 20 Mbps network setting. B10 hardware results remain pending.
+
+## PF-06 B10 results and B11 scene changes (2026-12-24)
+
+On Build 23, kernel 7.3.9, the instrumented driver recorded 1,828 frame
+replies for 1,828 submitted and reclaimed buffers. All 18 missing pictures
+had a matching frame ID, status 0 and zero payload before the V4L2 callback.
+All 1,810 nonempty captures decoded with FFmpeg 7.1.6. No queue error or
+unexpected detach occurred. The stock driver returned on /dev/video3
+and the host reported zero sessions. The test stops on the first gap,
+so these counts cannot estimate the live loss rate.
+
+| Codec | Minimum QP | First missing input indexes | Ordered prefix |
+| --- | --- | --- | --- |
+| H.264 | omitted | 150, 151, 152 | 150 |
+| H.264 | 24 | 150, 151, 152 | 150 |
+| H.264 | 30 | 150, 151 | 150 |
+| H.264 | 38 | none | 600 |
+| HEVC | omitted | 1 | 1 |
+| HEVC | 24 | 150, 151, 152 | 150 |
+| HEVC | 30 | 150, 151, 153 | 150 |
+| HEVC | 35 | 450, 451, 453 | 450 |
+
+Opening slice QP was 18 for both controls. It matched each requested
+floor in the other six streams. Only H.264 at QP 38 completed the run,
+at 59.59 submissions/s and 5.375 Mbps. IDRs appeared at 0, 73, 193,
+263, 383 and 503. For frames 0–149, native FFmpeg H.264 luma PSNR
+was 35.269 dB at QP 24 and 25.081 dB at QP 38. Avoid a permanent high
+floor. The cause of the T2's empty replies remains under investigation.
+
+On the same 600 captured access units, OpenH264 2.6.0 reproduced Fedora's
+entire error table and 15.508 dB score. FFmpeg's native H.264 decoder
+measured 25.008 dB using the same reference and comparison code. Per-frame
+luma errors agreed only at each IDR and the following picture. Track
+the decoder discrepancy separately from empty replies and Android quality.
+
+### Running B11
+
+Use `bash pf06-sidecar-b11.sh --temporary-module` with the B10 precautions
+above. The launcher also supports `--build-only`. B11 reuses the B10
+driver patch and Build 23 native bridge. No installed package or
+routing changes. Keep Intel first and AMD as the fallback.
+
+Compare QP 24 and 30 on both codecs. Both arms sample a 64×36 grid
+of luma values from each prepared frame. A mean absolute change of
+at least 40 marks a cut on this synthetic workload. The detector uses
+the current and previous inputs only. The control observes cuts. The
+other arm requests an IDR on that same input. Both retain the scheduled
+requests at 73, 263 and 503. Reverse the order for the QP 30 pair.
+Keep 720p60, 16.946 Mbps, four credits, poll timing, first-gap stop and
+strict timestamp matching. Check the encoded NAL types at 150, 300 and
+450 and record missing requests even in partial streams. Defer software
+validation when the matching native FFmpeg decoder is unavailable.
+
+The detector self-test found exactly the three cuts with no extra
+triggers. Mock capture tests exercised both codecs, dropped frames
+and direct IDR checks. The B10 report reproduced byte for byte.
+B11 hardware testing and live validation remain pending.

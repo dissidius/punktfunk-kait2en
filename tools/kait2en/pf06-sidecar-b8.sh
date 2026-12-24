@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PF06 transport tests. Only B10 with --b10-temporary-module switches the driver.
+# PF06 transport tests. Only an explicit temporary-module option switches the driver.
 set -Eeuo pipefail
 umask 077
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -7,7 +7,8 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 stage=B8; target=900
 if [[ $# == 1 && $1 == --b9 ]]; then stage=B9; target=600
 elif [[ $# == 1 && ( $1 == --b10-temporary-module || $1 == --b10-build-only ) ]]; then stage=B10; target=600
-elif (( $# )); then fail "Usage: $0 [--b9|--b10-build-only|--b10-temporary-module]"; fi
+elif [[ $# == 1 && ( $1 == --b11-temporary-module || $1 == --b11-build-only ) ]]; then stage=B11; target=600
+elif (( $# )); then fail "Use --b9 or the B10/B11 launcher."; fi
 for c in cc ffprobe ffmpeg python3 timeout flock tar tee systemctl journalctl punktfunk-host fuser; do
     command -v "$c" >/dev/null || fail "Missing $c."
 done
@@ -46,7 +47,7 @@ finish() {
     trap - EXIT
     trap '' INT TERM HUP
     set +e
-    if [[ $stage == B10 ]] && declare -F b10_cleanup >/dev/null; then
+    if [[ $stage == B10 || $stage == B11 ]] && declare -F b10_cleanup >/dev/null; then
         b10_cleanup || rc=1
         kernel_slice "$start" > "$out/kernel-through-restore.log"
     else
@@ -127,6 +128,7 @@ fi
 cp "$src" "$bridge" "$out/"
 cc -std=c11 -O2 -Wall -Wextra -Werror "$out/pf06-v4l2-sidecar-b8.c" -o "$out/probe"
 "$out/probe" --selftest
+if [[ $stage == B11 ]]; then "$out/probe" --cut-selftest; fi
 ffmpeg -hide_banner -decoders > "$out/ffmpeg-decoders.txt" 2>&1 || true
 printf 'case\tnative_rc\tsubmitted\treceived\tordered\tdecode\tverdict\n' > "$out/summary.tsv"
 cat > "$out/validate.py" <<'PYVALIDATE'
@@ -171,6 +173,13 @@ with open(prefix+"."+codec, "rb") as stream:
             keys.append(i)
     require(not stream.read(1), "trailing bytes")
 requested = {0,173,503,733} if count == 900 else {0,73,263,503}
+if poll in ("cutidr","observe"):
+    cuts = {150,300,450}
+    found = {i for i,f in enumerate(frames) if int(f["luma_sad"]) >= 40*64*36}
+    require(found == cuts, "scene detector coverage")
+    if poll == "cutidr":
+        requested |= cuts
+    require({i for i,f in enumerate(frames) if int(f["request"])} == requested - {0}, "force requests")
 print("PF06 bitstream IDR indexes:", keys)
 require(requested.issubset(keys), "missing requested IDR")
 require(all((int(cap[i]["flags"],16) & 8) and int(frames[i]["key"]) for i in requested), "missing keyframe flag")
@@ -221,6 +230,10 @@ validate_case() {
         else
             if [[ "$codec" == h264 ]]; then decoder_pattern='^[[:space:]]*V[^[:space:]]*[[:space:]]+(h264|libopenh264)[[:space:]]'
             else decoder_pattern='^[[:space:]]*V[^[:space:]]*[[:space:]]+(hevc|libde265)[[:space:]]'; fi
+            if [[ $stage == B11 ]]; then
+                # OpenH264 and native FFmpeg decode the B10 P pictures differently.
+                decoder_pattern="^[[:space:]]*V[^[:space:]]*[[:space:]]+$codec[[:space:]]"
+            fi
             if grep -Eq "$decoder_pattern" "$out/ffmpeg-decoders.txt"; then
                 timeout --kill-after=2s 90s ffprobe -v error -f "$codec" -select_streams v:0 -show_streams -show_frames -show_entries stream=codec_name,width,height,pix_fmt:frame=key_frame -of json "$prefix.$codec" > "$prefix-decode.json" 2> "$prefix-ffprobe.log" || probe_rc=$?
                 timeout --kill-after=2s 90s ffmpeg -nostdin -v error -xerror -hwaccel none -f "$codec" -i "$prefix.$codec" -f null - > "$prefix-decode.log" 2>&1 || decode_rc=$?
@@ -256,7 +269,7 @@ run_case() {
     echo "===== $label ($target frames, 720p, SDR 8-bit 4:2:0) ====="
     timeout --kill-after=5s 50s "$out/probe" "$dev" "$codec" "$cadence" "$tag" "$credit" "$bitrate" "$poll" "$prefix" > "$prefix-native.log" 2>&1 || native=$?
     cat "$prefix-native.log"
-    if [[ $stage == B10 ]]; then
+    if [[ $stage == B10 || $stage == B11 ]]; then
         for ((attempt=0;attempt<10;attempt++)); do
             kernel_slice "$case_start" > "$prefix-kernel.log"
             if grep -q 'PF06_B10 close ' "$prefix-kernel.log"; then break; fi
@@ -267,7 +280,7 @@ run_case() {
     fi
     inventory > "$prefix-video-nodes.txt"
     summary=$(grep '^PF06 SUMMARY ' "$prefix-native.log" | tail -n1 || true)
-    if [[ $stage == B10 ]]; then
+    if [[ $stage == B10 || $stage == B11 ]]; then
         printf '%s\t%s\t%s\t%s\n' "$label" "$codec" "$native" "$8" >> "$out/arms.tsv"
     else
         validate_case "$label" "$codec" "$native" "$poll"
@@ -283,15 +296,23 @@ run_case() {
     grep -q ' close_rc=0 ' <<< "$summary" || fail "No clean native close."
     sleep 2
 }
-if [[ $stage == B10 ]]; then
+if [[ $stage == B10 || $stage == B11 ]]; then
     source "$here/pf06-b10-module.sh"
     b10_matrix "$1"
-    if [[ $1 == --b10-build-only ]]; then exit 0; fi
+    if [[ $1 == --b10-build-only || $1 == --b11-build-only ]]; then exit 0; fi
     b10_restore || fail "Stock Sidecar restoration needs attention."
     while IFS=$'\t' read -r label codec native qp; do
-        validate_case "$label" "$codec" "$native" fast
+        check=fast
+        if [[ $stage == B11 ]]; then
+            check=${label#*-}
+            check=${check%%-*}
+        fi
+        validate_case "$label" "$codec" "$native" "$check"
     done < "$out/arms.tsv"
     b10_report
+    if [[ $stage == B11 ]]; then
+        echo "Full decode and luma comparison need native FFmpeg decoders. Archive any pending streams."
+    fi
 else
 for codec in h264 hevc; do
     if [[ $stage == B9 ]]; then

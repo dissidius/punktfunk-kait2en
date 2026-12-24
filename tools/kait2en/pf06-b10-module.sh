@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourced by the PF06 harness. Only --b10-temporary-module calls b10_load.
+# Sourced by the PF06 harness. B10 and B11 share the same driver patch.
 b10_stock=126C975CE87957D83360B91
 b10_sys=/sys/module/t2_sidecar
 b10_param=$b10_sys/parameters/pf06_min_qp
@@ -143,24 +143,38 @@ b10_cleanup() {
     fi
     return "$failed"
 }
+b10_arm() {
+    local codec=$1 qp=$2 mode=$3 label=qp$2
+    if [[ $qp == -1 ]]; then label=control; fi
+    check_idle; check_node
+    b10_test_loaded || fail "Temporary module changed during $stage."
+    [[ $(cat "$b10_sys/refcnt") == 0 ]] || fail "Sidecar is in use."
+    printf '%s\n' "$qp" | sudo tee "$b10_param" >/dev/null
+    [[ $(sudo cat "$b10_param") == "$qp" ]] || fail "QP parameter readback mismatch."
+    run_case "$codec" "$mode" elapsed 4 16946000 fast "$label" "$qp"
+}
 b10_matrix() {
-    local codec qp limit label
+    local codec qp limit
     b10_build
     b10_quality_build
-    if [[ $1 == --b10-build-only ]]; then echo "Build check complete. No driver switch."; return; fi
+    if [[ $1 == --b10-build-only || $1 == --b11-build-only ]]; then
+        echo "Build check complete. No driver switch."
+        return
+    fi
+    [[ $1 == --b10-temporary-module || $1 == --b11-temporary-module ]] || fail "Missing module opt-in."
     b10_load
     : > "$out/arms.tsv"
     for codec in h264 hevc; do
-        if [[ $codec == h264 ]]; then limit=38; else limit=35; fi
-        for qp in -1 24 30 "$limit"; do
-            if [[ $qp == -1 ]]; then label=control; else label=qp$qp; fi
-            check_idle; check_node
-            b10_test_loaded || fail "Temporary module changed during B10."
-            [[ $(cat "$b10_sys/refcnt") == 0 ]] || fail "Sidecar is in use."
-            printf '%s\n' "$qp" | sudo tee "$b10_param" >/dev/null
-            [[ $(sudo cat "$b10_param") == "$qp" ]] || fail "QP parameter readback mismatch."
-            run_case "$codec" detail elapsed 4 16946000 fast "$label" "$qp"
-        done
+        if [[ $stage == B11 ]]; then
+            # Reverse the order in the second pair.
+            b10_arm "$codec" 24 observe
+            b10_arm "$codec" 24 cutidr
+            b10_arm "$codec" 30 cutidr
+            b10_arm "$codec" 30 observe
+        else
+            if [[ $codec == h264 ]]; then limit=38; else limit=35; fi
+            for qp in -1 24 30 "$limit"; do b10_arm "$codec" "$qp" detail; done
+        fi
     done
 }
 b10_quality_build() {
@@ -193,13 +207,15 @@ C
 }
 b10_report() {
     local label native sent received ordered decoded verdict prefix codec rc=0
+    local -a decoder=()
     cp "$here/pf06-b10-report.py" "$out/"
     while IFS=$'\t' read -r label native sent received ordered decoded verdict; do
         [[ $verdict == pass ]] || continue
         prefix=$out/$label
         codec=${label%%-*}
+        if [[ $stage == B11 ]]; then decoder=(-c:v "$codec"); fi
         if timeout --kill-after=2s 90s ffmpeg -nostdin -v error -xerror -hwaccel none \
-            -f "$codec" -i "$prefix.$codec" -pix_fmt yuv420p -fps_mode passthrough -f rawvideo - \
+            -f "$codec" "${decoder[@]}" -i "$prefix.$codec" -pix_fmt yuv420p -fps_mode passthrough -f rawvideo - \
             2>"$prefix-quality.log" | "$out/quality" > "$prefix-quality.tsv.partial"; then
             mv "$prefix-quality.tsv.partial" "$prefix-quality.tsv"
         else
@@ -207,7 +223,7 @@ b10_report() {
             incomplete=$((incomplete+1))
         fi
     done < "$out/summary.tsv"
-    python3 "$out/pf06-b10-report.py" "$out" || rc=$?
+    python3 "$out/pf06-b10-report.py" "$out" "$stage" || rc=$?
     if (( rc != 0 )); then incomplete=$((incomplete+1)); fi
-    echo "B10 counts every failed case, including the unchanged control. Check RESTORED and replies.tsv."
+    echo "$stage counts control failures too. Check RESTORED and replies.tsv."
 }
