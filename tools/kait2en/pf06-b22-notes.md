@@ -30,3 +30,13 @@ not a full-rate encoder pass. Streams without local software decoders
 remain pending independent validation. The archive includes partial
 evidence on a failure. The hardware test is still required before any
 live integration can be considered.
+
+## B22 revision 1 (2026-12-24)
+
+The first B22 run stopped before compiling/loading its temporary module:
+the final session.c checksum was derived from the B14 source instead of
+the B18 rate-limit-patched source. Reproduced the complete stock → B10 →
+B13 → B14 → B18 → B22 patch sequence, verified the intended one-line
+session.c change and pinned the resulting SHA256. The patch hunk now
+references the B18 line number. No diagnostic behavior or matrix changes.
+The hash safeguard remains mandatory and prints computed hashes on failure.

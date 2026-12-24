@@ -72,8 +72,8 @@ e59b2f60e63076691a6e755f528de69ac5a2bcbe96a4f8358fa1130a456596a6  bplist.c
 f540ca37ac2cf35b1ab5fdf147165b959af994d5154429d3771d94e7e2594182  session.c
 RATELIMIT
         git apply --no-index "$out/pf06-b22-empty.patch" || exit 1
-        sha256sum -c - <<'EMPTY' || exit 1
-83224d8b740217057c6b1afcab5fe331f08da0206630ae3f4232636e41933266  session.c
+        sha256sum -c - <<'EMPTY' || { sha256sum session.c sidecar.h video.c; exit 1; }
+cdd74748ba835d56c522ff5645616d8ebd78abf5678427763482c9da2996ba18  session.c
 82ba9aab5643edc48a3a97ed70b2ba7d9861a68b8f7a7a58d1106c31ede6ae58  sidecar.h
 5f6218b40815240e01f4e0e1e44f8839279ebddce1a5b9ebf66d4d26fcbb4943  video.c
 EMPTY
