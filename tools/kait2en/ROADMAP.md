@@ -1601,3 +1601,27 @@ eligibility envelope remains unchanged. Live validation is pending:
 compare HEVC then H.264 at the same 20 Mbps client setting with
 motion, detail and scene transitions. Restore stock and remove the
 temporary host override even on failure.
+
+### Running B17
+
+Use Build 24 from CI run 51600935565 (host source commit
+3bd61bf0362e07e6717b76bbe9b6728d5ed29df7). The installer verifies
+the exact successful CI run, artifact provenance, SHA256 and
+package release before installation. Build 23 rollback is retained.
+Run `pf06-sidecar-b17-live.sh --temporary-module` with the host
+running and no clients. The launcher downloads the exact B16
+helper and patch hashes, compiles and signs only the disposable
+module, verifies root parameter readback and temporarily opts the
+host into the guarded test. Use one Honor Magic 6 Pro for both
+HEVC and H.264 cases (in that order), 1080p60, fixed 20 Mbps, no
+HDR, 10-bit SDR or 4:4:4. Include at least 90 seconds of motion in
+each two-minute case. The verification checks one expected open
+and close, at least 1800 matched pictures, bounded pending output,
+no empty/error firmware replies, no fallback or reset, and the
+kernel floor/guard/ramp ACKs. Stop after any failed case. Capture
+screenshots during motion. The final trap restores the stock
+module and port trace before restarting the original host. Upload
+the installer and B17 live tar.gz archives. Syntax checks, nine
+live-verifier fixtures, seven installer-metadata fixtures and
+three cleanup-order/archive fixtures passed locally; actual
+compiled host and device validation remain pending.
