@@ -191,6 +191,7 @@ pub(crate) fn open(
         anyhow::ensure!(matches!(codec, Codec::H264 | Codec::H265), "Sidecar experiment requires H.264 or HEVC");
         match crate::t2_sidecar::SidecarEncoder::open(p) {
             Ok(enc) => return Ok((Box::new(enc), "t2-sidecar")),
+            Err(e) if crate::t2_sidecar::b25_test_requested() => return Err(e),
             Err(e) => tracing::warn!(error = %format!("{e:#}"), ?codec, width, height, fps, bitrate_bps,
                 "PF06 Sidecar open declined; using selected VAAPI encoder"),
         }

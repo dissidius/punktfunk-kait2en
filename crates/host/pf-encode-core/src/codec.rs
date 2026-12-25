@@ -70,6 +70,13 @@ pub struct EncodedFrame {
     pub chunk_aligned: bool,
 }
 
+/// An ordered completion of one submitted frame. A firmware skip retires the
+/// input without an access unit; it does not take a wire frame index.
+pub enum EncodeCompletion {
+    Picture(EncodedFrame),
+    Skipped,
+}
+
 /// One slice-boundary chunk of an encoded AU, from [`Encoder::poll_chunk`].
 /// Chunks of one AU concatenate to the bytes [`Encoder::poll`] would return;
 /// every cut is an Annex-B NAL start. AU metadata is authoritative on the
@@ -322,6 +329,11 @@ pub trait Encoder: Send {
     /// Kept across rebuilds; `None` clears it. Default: ignored, the AU waits for the next tick.
     fn set_au_wake(&mut self, _wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {}
     fn poll(&mut self) -> Result<Option<EncodedFrame>>;
+    /// Ordered whole-frame completion for callers that account for explicit
+    /// firmware skips. Other backends maintain their original poll contract.
+    fn poll_completion(&mut self) -> Result<Option<EncodeCompletion>> {
+        Ok(self.poll()?.map(EncodeCompletion::Picture))
+    }
     /// Raw OS handle, signalled while [`poll`](Self::poll) / [`poll_chunk`](Self::poll_chunk)
     /// would return without blocking, so a caller can park on it instead of sampling. Auto-reset:
     /// a caller that observes the signal owes the matching poll, and the handle names the oldest

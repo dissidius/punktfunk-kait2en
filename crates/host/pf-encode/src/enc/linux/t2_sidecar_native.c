@@ -220,8 +220,8 @@ int pf_t2_submit(struct pf_t2 *s,const uint8_t *input,size_t len,uint64_t tag,in
     return 0;
 }
 
-// Returns one detached AU, zero when not ready, two for clean end of stream.
-int pf_t2_poll(struct pf_t2 *s,uint8_t *dst,size_t capacity,size_t *len,uint64_t *tag,int *key) {
+// Returns 1 for an AU, 0 for not ready, 2 for EOS, 3 for an explicit skip.
+int pf_t2_poll(struct pf_t2 *s,uint8_t *dst,size_t capacity,size_t *len,uint64_t *tag,int *key,int allow_empty) {
     if(!s||!dst||!len||!tag||!key||capacity<s->packet_capacity||s->failed)return -EINVAL;
     if(s->eos)return 2;
     if(!s->cap.started)return 0;
@@ -235,16 +235,22 @@ int pf_t2_poll(struct pf_t2 *s,uint8_t *dst,size_t capacity,size_t *len,uint64_t
     *len=p.bytesused-p.data_offset;
     int last=!!(b.flags&V4L2_BUF_FLAG_LAST);
     if(last&&!s->stopping)return poison(s,-EPROTO);
-    if(*len) {
+    // Only the verified diagnostic module exposes successful empty replies.
+    int empty=!*len && !last;
+    if(empty && (!allow_empty || p.bytesused || p.data_offset ||
+        (b.flags & (V4L2_BUF_FLAG_KEYFRAME|V4L2_BUF_FLAG_PFRAME|
+                    V4L2_BUF_FLAG_BFRAME))))
+        return poison(s,-EPROTO);
+    if(*len || empty) {
         if(b.timestamp.tv_sec<0 || b.timestamp.tv_usec<0 || b.timestamp.tv_usec>=1000000 ||
            (uint64_t)b.timestamp.tv_sec>INT64_MAX/1000000) return poison(s,-EPROTO);
         *tag=(uint64_t)b.timestamp.tv_sec*1000000+(uint64_t)b.timestamp.tv_usec;
         unsigned j=0;while(j<MAX_PENDING&&s->tags[j]!=*tag)++j;
         if(!*tag||j==MAX_PENDING||!s->pending)return poison(s,-EPROTO);
-        memcpy(dst,(uint8_t*)s->cap.buffers[b.index].ptr+p.data_offset,*len);
+        if(*len) memcpy(dst,(uint8_t*)s->cap.buffers[b.index].ptr+p.data_offset,*len);
         *key=!!(b.flags&V4L2_BUF_FLAG_KEYFRAME);
         s->tags[j]=0;--s->pending;
-    } else if(!last) return poison(s,-EPROTO);
+    }
     if(!last) {
         if((rc=capture_q(s,b.index))<0)return poison(s,rc);
     } else {
@@ -252,7 +258,7 @@ int pf_t2_poll(struct pf_t2 *s,uint8_t *dst,size_t capacity,size_t *len,uint64_t
         s->eos=1;
     }
     if((rc=reclaim(s))<0)return rc;
-    return *len?1:2;
+    return empty?3:*len?1:2;
 }
 
 // Drain after every submitted timestamp has returned, as in the hardware probe.

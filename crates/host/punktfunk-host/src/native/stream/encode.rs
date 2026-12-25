@@ -614,7 +614,7 @@ impl StreamState {
         while !self.clock.inflight.is_empty() {
             if self.facts.streamed_wire && self.live.enc.supports_chunked_poll() {
                 match self.poll_chunked(stamps) {
-                    Polled::Au => continue,
+                    Polled::Au | Polled::Skipped => continue,
                     Polled::Nothing => break,
                     Polled::SendGone => {
                         send_gone = true;
@@ -627,7 +627,7 @@ impl StreamState {
                 }
             }
             match self.poll_whole(stamps) {
-                Polled::Au => {}
+                Polled::Au | Polled::Skipped => {}
                 Polled::Nothing => break,
                 Polled::SendGone => {
                     send_gone = true;
@@ -821,7 +821,7 @@ impl StreamState {
     /// Poll one whole AU into the send thread.
     fn poll_whole(&mut self, st: &Stamps) -> Polled {
         let t_wait = std::time::Instant::now();
-        let polled = self.live.enc.poll();
+        let polled = self.live.enc.poll_completion();
         let wait_elapsed = t_wait.elapsed();
         self.note_encode_chain(st, wait_elapsed);
         let wait_us = if st.measure {
@@ -834,7 +834,10 @@ impl StreamState {
             push_stage(&mut self.diag.st_wait, us, self.facts.perf);
         }
         let au = match polled {
-            Ok(Some(au)) => au,
+            Ok(Some(crate::encode::EncodeCompletion::Picture(au))) => au,
+            Ok(Some(crate::encode::EncodeCompletion::Skipped)) => {
+                return self.retire_firmware_skip();
+            }
             Ok(None) => return Polled::Nothing,
             Err(e) => return Polled::Failed(e),
         };
@@ -878,6 +881,21 @@ impl StreamState {
         self.clock.au_seq = self.clock.au_seq.wrapping_add(1);
         self.sent += 1;
         Polled::Au
+    }
+
+    /// A skip consumes the oldest capture, not a wire index or an AU sample.
+    fn retire_firmware_skip(&mut self) -> Polled {
+        if self.vr.is_some() || self.clock.wire_frame_open {
+            return Polled::Failed(anyhow::anyhow!("firmware skip outside flat whole-frame stream"));
+        }
+        let Some((capture_ns, _)) = self.clock.inflight.pop_front() else {
+            return Polled::Failed(anyhow::anyhow!("firmware skip without an owed frame"));
+        };
+        self.clock.watchdog.on_au();
+        self.au_done_ns = now_ns();
+        tracing::info!(capture_ns, next_wire_index = self.clock.au_seq,
+            "PF06 host retired firmware skip");
+        Polled::Skipped
     }
 
     /// One access unit's service time to the headroom: the input copy and `encoding`, the
@@ -1407,10 +1425,21 @@ impl StreamState {
         // A stopped session still ships what it encoded; only a sender that stopped taking
         // ends the drain early.
         let give_up_at = std::time::Instant::now() + super::send::SEND_JOIN_GRACE;
-        while let Some((cap_ns, sub_ns)) = self.clock.inflight.pop_front() {
-            let Ok(Some(au)) = self.live.enc.poll() else {
+        while let Some(&(cap_ns, sub_ns)) = self.clock.inflight.front() {
+            if std::time::Instant::now() >= give_up_at {
                 break;
+            }
+            let au = match self.live.enc.poll_completion() {
+                Ok(Some(crate::encode::EncodeCompletion::Picture(au))) => au,
+                Ok(Some(crate::encode::EncodeCompletion::Skipped)) => {
+                    if matches!(self.retire_firmware_skip(), Polled::Skipped) {
+                        continue;
+                    }
+                    break;
+                }
+                _ => break,
             };
+            self.clock.inflight.pop_front();
             let flags = if au.keyframe {
                 (FLAG_PIC | FLAG_SOF) as u32
             } else {
@@ -1498,6 +1527,8 @@ pub(super) struct Stamps {
 enum Polled {
     /// One AU went to the send thread.
     Au,
+    /// An explicit firmware skip retired a capture without sending.
+    Skipped,
     /// No output ready.
     Nothing,
     SendGone,
@@ -1506,6 +1537,44 @@ enum Polled {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kait2en_selftest_firmware_skip_keeps_wire_indexes_contiguous() {
+        let mut f = super::super::swap::tests::fake();
+        f.st.clock.inflight.clear();
+        f.st.clock.inflight.push_back((101, 201));
+        f.st.clock.inflight.push_back((102, 202));
+        let seq = f.st.clock.au_seq;
+        let sent = f.st.sent;
+        struct Skip;
+        impl crate::encode::Encoder for Skip {
+            fn submit(&mut self, _: &crate::capture::CapturedFrame) -> anyhow::Result<()> { Ok(()) }
+            fn poll(&mut self) -> anyhow::Result<Option<crate::encode::EncodedFrame>> {
+                panic!("must use ordered completion API");
+            }
+            fn poll_completion(&mut self) -> anyhow::Result<Option<crate::encode::EncodeCompletion>> {
+                Ok(Some(crate::encode::EncodeCompletion::Skipped))
+            }
+            fn flush(&mut self) -> anyhow::Result<()> { Ok(()) }
+        }
+        f.st.live.enc = Box::new(Skip);
+        let stamps = super::Stamps {
+            queue_us: 0, cap_us: 0, submit_us: 0,
+            submit_elapsed: std::time::Duration::ZERO,
+            repeat: false, measure: false, owed: false,
+        };
+        assert!(matches!(f.st.poll_whole(&stamps), super::Polled::Skipped));
+        assert_eq!(f.st.clock.inflight.front(), Some(&(102, 202)));
+        assert_eq!(f.st.clock.au_seq, seq);
+        assert_eq!(f.st.sent, sent);
+        f.st.clock.wire_frame_open = true;
+        assert!(matches!(f.st.retire_firmware_skip(), super::Polled::Failed(_)));
+        assert_eq!(f.st.clock.inflight.len(), 1);
+        f.st.clock.wire_frame_open = false;
+        assert!(matches!(f.st.retire_firmware_skip(), super::Polled::Skipped));
+        assert!(matches!(f.st.retire_firmware_skip(), super::Polled::Failed(_)));
+        assert_eq!(f.st.clock.au_seq, seq);
+    }
+
     /// An in-place reset closes a frame the wire had open and stamps the keyframe cooldown,
     /// as a swap does.
     #[test]

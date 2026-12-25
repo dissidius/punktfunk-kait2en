@@ -39,6 +39,7 @@ unsafe extern "C" {
         len: *mut usize,
         tag: *mut u64,
         key: *mut libc::c_int,
+        allow_empty: libc::c_int,
     ) -> libc::c_int;
     fn pf_t2_stop(handle: *mut c_void) -> libc::c_int;
     fn pf_t2_close(handle: *mut c_void) -> libc::c_int;
@@ -88,6 +89,11 @@ struct Packet {
     keyframe: bool,
 }
 
+enum Completion {
+    Picture(Packet),
+    Skipped(u64),
+}
+
 struct Sidecar {
     handle: Option<NonNull<c_void>>,
     input_size: usize,
@@ -96,6 +102,7 @@ struct Sidecar {
     credit: usize,
     last_tag: u64,
     eos: bool,
+    allow_empty: bool,
 }
 
 impl Sidecar {
@@ -114,6 +121,7 @@ impl Sidecar {
             credit: 0,
             last_tag: 0,
             eos: false,
+            allow_empty: false,
         };
         // SAFETY: owned live handle; read-only queries.
         let (capacity, credit) = unsafe {
@@ -145,26 +153,39 @@ impl Sidecar {
         Ok(true)
     }
 
-    fn poll(&mut self) -> Result<Option<Packet>> {
+    fn poll_completion(&mut self) -> Result<Option<Completion>> {
         let (mut len, mut tag, mut key) = (0, 0, 0);
         // SAFETY: the handle is live and exclusive; the output slice and scalar pointers are
         // valid for the call. The bridge detaches bytes before requeueing the capture buffer.
         let rc = unsafe {
-            pf_t2_poll(self.raw(), self.packet.as_mut_ptr(), self.packet.len(), &mut len, &mut tag, &mut key)
+            pf_t2_poll(self.raw(), self.packet.as_mut_ptr(), self.packet.len(), &mut len, &mut tag, &mut key, i32::from(self.allow_empty))
         };
         match status(rc, "poll Sidecar output")? {
             0 => Ok(None),
             1 => {
                 ensure!(len > 0 && len <= self.packet.len(), "invalid Sidecar packet length");
                 let pts_ns = self.pending.remove(&tag).context("unmatched Sidecar timestamp")?;
-                Ok(Some(Packet { data: self.packet[..len].to_vec(), pts_ns, keyframe: key != 0 }))
+                Ok(Some(Completion::Picture(Packet { data: self.packet[..len].to_vec(), pts_ns, keyframe: key != 0 })))
             }
             2 => {
                 ensure!(self.pending.is_empty(), "Sidecar EOS with missing frames");
                 self.eos = true;
                 Ok(None)
             }
+            3 => {
+                ensure!(self.allow_empty && len == 0 && key == 0, "invalid Sidecar skip");
+                let pts_ns = self.pending.remove(&tag).context("unmatched Sidecar skip timestamp")?;
+                Ok(Some(Completion::Skipped(pts_ns)))
+            }
             rc => bail!("unexpected Sidecar poll status {rc}"),
+        }
+    }
+
+    fn poll(&mut self) -> Result<Option<Packet>> {
+        match self.poll_completion()? {
+            Some(Completion::Picture(packet)) => Ok(Some(packet)),
+            Some(Completion::Skipped(_)) => bail!("Sidecar skip in strict self-test"),
+            None => Ok(None),
         }
     }
 
@@ -330,7 +351,7 @@ mod tests {
 }
 
 // Live Sidecar encoder: CPU RGB -> studio-range BT.709 NV12, then V4L2.
-use crate::{Codec, EncodedFrame, Encoder, OpenParams};
+use crate::{Codec, EncodeCompletion, EncodedFrame, Encoder, OpenParams};
 use pf_frame::{CapturedFrame, FramePayload, PixelFormat};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -343,6 +364,75 @@ unsafe impl Send for Sidecar {}
 
 static LIVE_BUSY: AtomicBool = AtomicBool::new(false);
 static QP38_TEST_FAILED: AtomicBool = AtomicBool::new(false);
+static B25_TEST_FAILED: AtomicBool = AtomicBool::new(false);
+
+const B25_TEST_MODULE: &str = "8977AEC5928261484B07C8E";
+
+pub(crate) fn b25_test_requested() -> bool {
+    std::env::var_os("PUNKTFUNK_KAIT2EN_SIDECAR_B25_TEST").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+}
+
+fn b25_module_matches() -> bool {
+    fs::read_to_string("/sys/module/t2_sidecar/srcversion")
+        .is_ok_and(|s| s.trim() == B25_TEST_MODULE)
+        && Path::new("/sys/module/t2_sidecar/parameters/pf06_report_empty").exists()
+}
+
+// The launcher verifies the root-only module parameters. Firmware skips are
+// accepted only in this exact diagnostic profile, never on a stock driver.
+const SKIP_WINDOW: usize = 120;
+const SKIP_MAX: usize = 5;
+const SKIP_RUN_MAX: usize = 2;
+
+#[derive(Default)]
+struct SkipBudget {
+    window: VecDeque<bool>,
+    skips: usize,
+    run: usize,
+}
+
+impl SkipBudget {
+    fn record(&mut self, skipped: bool) -> Result<()> {
+        if self.window.len() == SKIP_WINDOW && self.window.pop_front() == Some(true) {
+            self.skips -= 1;
+        }
+        self.window.push_back(skipped);
+        if skipped {
+            self.skips += 1;
+            self.run += 1;
+        } else {
+            self.run = 0;
+        }
+        ensure!(self.run <= SKIP_RUN_MAX && self.skips <= SKIP_MAX,
+            "Sidecar firmware skip budget exceeded (run={}, recent={})", self.run, self.skips);
+        Ok(())
+    }
+}
+
+// Sample the same 64×36 luma grid as the hardware diagnostic. Limit
+// scene-triggered keyframes to one per 30 accepted inputs.
+#[derive(Default)]
+struct SceneDetector {
+    previous: Vec<u8>,
+    last_key_request: u64,
+}
+
+impl SceneDetector {
+    fn detect(&self, nv12: &[u8], submitted: u64) -> (Vec<u8>, bool) {
+        let mut sample = Vec::with_capacity(64 * 36);
+        for y in (15..1080).step_by(30) {
+            for x in (15..1920).step_by(30) {
+                sample.push(nv12[y * 1920 + x]);
+            }
+        }
+        let cut = self.previous.len() == sample.len()
+            && submitted.saturating_sub(self.last_key_request) >= 30
+            && sample.iter().zip(&self.previous)
+                .map(|(&a, &b)| usize::from(a.abs_diff(b))).sum::<usize>() >= 40 * sample.len();
+        (sample, cut)
+    }
+}
 
 // This profile is for the B17 temporary-module harness only. It is not
 // a general relaxation of the existing Sidecar eligibility envelope.
@@ -400,8 +490,11 @@ fn live_eligible_for(p: &OpenParams, qp38_test: bool, module_matches: bool) -> b
 }
 
 pub(crate) fn live_eligible(p: &OpenParams) -> bool {
-    let test = qp38_test_requested();
-    live_eligible_for(p, test, test && qp38_module_matches())
+    let qp38 = qp38_test_requested();
+    let b25 = b25_test_requested();
+    if qp38 && b25 { return false; }
+    live_eligible_for(p, qp38 || b25,
+        (qp38 && qp38_module_matches()) || (b25 && b25_module_matches()))
 }
 
 fn rgb_layout(format: PixelFormat) -> Option<(usize, usize, usize)> {
@@ -455,6 +548,11 @@ fn rgb_nv12(input: &[u8], output: &mut [u8], w: usize, h: usize, format: PixelFo
 
 const LIVE_WAIT: Duration = Duration::from_millis(300);
 const LIVE_READY_MAX: usize = 8;
+
+fn check_required_keyframe(required: bool, keyframe: bool, skipped: bool) -> Result<()> {
+    ensure!(!required || (!skipped && keyframe), "Sidecar required keyframe missing");
+    Ok(())
+}
 // Limit the lifetime total, not just consecutive stalls after successful AUs.
 const LIVE_RESET_MAX: u32 = 5;
 
@@ -473,7 +571,7 @@ pub(crate) struct SidecarEncoder {
     node: PathBuf,
     params: OpenParams,
     nv12: Vec<u8>,
-    ready: VecDeque<EncodedFrame>,
+    ready: VecDeque<EncodeCompletion>,
     forced: BTreeSet<u64>,
     submitted: u64,
     collected: u64,
@@ -487,31 +585,42 @@ pub(crate) struct SidecarEncoder {
     next_submit: Option<Instant>,
     draining: bool,
     qp38_test: bool,
+    b25_test: bool,
+    total_skipped: u64,
+    skip_budget: SkipBudget,
+    scene: SceneDetector,
     _lease: LiveLease,
 }
 
 impl SidecarEncoder {
     pub(crate) fn open(p: &OpenParams) -> Result<Self> {
         let qp38_test = qp38_test_requested();
+        let b25_test = b25_test_requested();
         ensure!(
             live_eligible(p),
-            "Sidecar mode outside validated SDR envelope or B17 temporary module missing"
+            "Sidecar mode outside validated SDR envelope or temporary module missing"
         );
         let lease = LiveLease::acquire()?;
         ensure!(!qp38_test || !QP38_TEST_FAILED.load(Ordering::Acquire),
             "PF06 Sidecar QP38 test stopped after encoder fault");
+        ensure!(!b25_test || !B25_TEST_FAILED.load(Ordering::Acquire),
+            "PF06 Sidecar B25 test stopped after encoder fault");
         let session = (|| {
             let node = discover()?;
-            let session = Self::open_session(&node, p)?;
+            let mut session = Self::open_session(&node, p)?;
+            session.allow_empty = b25_test;
             Ok::<_, anyhow::Error>((node, session))
         })();
         if qp38_test && session.is_err() {
             QP38_TEST_FAILED.store(true, Ordering::Release);
         }
+        if b25_test && session.is_err() {
+            B25_TEST_FAILED.store(true, Ordering::Release);
+        }
         let (node, session) = session?;
         tracing::info!(
             node = %node.display(), codec = ?p.codec, width = p.width, height = p.height,
-            fps = p.fps, bitrate_bps = p.bitrate_bps, qp38_test,
+            fps = p.fps, bitrate_bps = p.bitrate_bps, qp38_test, b25_test,
             "PF06 Sidecar live encoder opened"
         );
         Ok(Self {
@@ -533,6 +642,10 @@ impl SidecarEncoder {
             next_submit: None,
             draining: false,
             qp38_test,
+            b25_test,
+            total_skipped: 0,
+            skip_budget: SkipBudget::default(),
+            scene: SceneDetector::default(),
             _lease: lease,
         })
     }
@@ -548,34 +661,59 @@ impl SidecarEncoder {
 
     fn collect_one(&mut self) -> Result<bool> {
         let expected = self.session()?.pending.first_key_value().map(|(_, stamp)| *stamp);
-        let Some(packet) = self.session()?.poll()? else { return Ok(false) };
-        ensure!(self.ready.len() < LIVE_READY_MAX, "Sidecar detached AU queue full");
-        if let Err(error) = check_live_order(expected, packet.pts_ns) {
+        let Some(completion) = self.session()?.poll_completion()? else { return Ok(false) };
+        ensure!(self.ready.len() < LIVE_READY_MAX, "Sidecar completion queue full");
+        let (stamp, keyframe) = match &completion {
+            Completion::Picture(packet) => (packet.pts_ns, packet.keyframe),
+            Completion::Skipped(stamp) => (*stamp, false),
+        };
+        if let Err(error) = check_live_order(expected, stamp) {
             tracing::warn!(
-                expected_ns = ?expected, actual_ns = packet.pts_ns,
+                expected_ns = ?expected, actual_ns = stamp,
                 submitted = self.submitted, collected = self.collected,
-                pending = self.submitted - self.collected, keyframe = packet.keyframe,
+                pending = self.submitted - self.collected, keyframe,
                 "PF06 Sidecar timestamp gap"
             );
             return Err(error);
         }
-        let forced = self.forced.remove(&packet.pts_ns);
-        ensure!(!forced || packet.keyframe, "Sidecar forced keyframe missing");
-        if forced {
-            tracing::debug!(frame = self.collected, "PF06 Sidecar keyframe confirmed");
-        }
+        let forced = self.forced.remove(&stamp);
+        let frame = self.collected;
         self.collected += 1;
         self.total_collected += 1;
-        self.ready.push_back(EncodedFrame {
-            data: packet.data,
-            pts_ns: packet.pts_ns - 1_000_000_000,
-            keyframe: packet.keyframe,
-            recovery_anchor: false,
-            recovery_point: false,
-            recovery_close: false,
-            chunk_aligned: false,
-        });
+        match completion {
+            Completion::Skipped(_) => {
+                self.total_skipped += 1;
+                ensure!(self.b25_test, "Sidecar skip outside B25");
+                check_required_keyframe(forced, false, true)?;
+                self.skip_budget.record(true)?;
+                tracing::info!(frame, stamp, drops = self.total_skipped,
+                    "PF06 Sidecar explicit firmware skip");
+                self.ready.push_back(EncodeCompletion::Skipped);
+            }
+            Completion::Picture(packet) => {
+                check_required_keyframe(forced, keyframe, false)?;
+                if self.b25_test { self.skip_budget.record(false)?; }
+                if forced {
+                    tracing::debug!(frame, "PF06 Sidecar keyframe confirmed");
+                }
+                self.ready.push_back(EncodeCompletion::Picture(EncodedFrame {
+                    data: packet.data,
+                    pts_ns: stamp - 1_000_000_000,
+                    keyframe,
+                    recovery_anchor: false,
+                    recovery_point: false,
+                    recovery_close: false,
+                    chunk_aligned: false,
+                }));
+            }
+        }
         Ok(true)
+    }
+
+    fn test_failed(&self) {
+        if self.b25_test {
+            B25_TEST_FAILED.store(true, Ordering::Release);
+        }
     }
 
     fn stop_session(&mut self) -> Result<()> {
@@ -598,10 +736,7 @@ impl SidecarEncoder {
         }
         Ok(())
     }
-}
-
-impl Encoder for SidecarEncoder {
-    fn submit(&mut self, frame: &CapturedFrame) -> Result<()> {
+    fn submit_frame(&mut self, frame: &CapturedFrame) -> Result<()> {
         ensure!(!self.draining, "Sidecar session is draining");
         ensure!((frame.width,frame.height) == (self.params.width,self.params.height),
             "Sidecar capture dimensions changed");
@@ -619,7 +754,13 @@ impl Encoder for SidecarEncoder {
             }
         }
         let deadline = Instant::now() + LIVE_WAIT;
-        let need_key = self.submitted == 0 || self.force_next;
+        let (scene_sample, cut) = if self.b25_test {
+            ensure!(self.can_submit(), "Sidecar submitted without credit");
+            self.scene.detect(&self.nv12, self.submitted)
+        } else {
+            (Vec::new(), false)
+        };
+        let need_key = self.submitted == 0 || self.force_next || cut;
         loop {
             ensure!(Instant::now() < deadline, "Sidecar output credit timeout");
             let now = Instant::now();
@@ -628,9 +769,16 @@ impl Encoder for SidecarEncoder {
             let stamp = live_stamp(now.duration_since(self.epoch));
             let session = self.session.as_mut().context("Sidecar session closed")?;
             // The first input is an automatic IDR; request only subsequent recovery IDRs.
-            if session.submit(&self.nv12, stamp, self.force_next && self.submitted != 0)? {
+            if session.submit(&self.nv12, stamp, need_key && self.submitted != 0)? {
                 self.next_submit = Some(now + Duration::from_nanos(1_000_000_000 / u64::from(self.params.fps)));
                 if need_key { self.forced.insert(stamp); }
+                if self.b25_test {
+                    self.scene.previous = scene_sample;
+                    if need_key { self.scene.last_key_request = self.submitted; }
+                    if cut {
+                        tracing::debug!(frame = self.submitted, "PF06 Sidecar scene keyframe requested");
+                    }
+                }
                 self.force_next = false;
                 self.submitted += 1;
                 self.total_submitted += 1;
@@ -645,9 +793,9 @@ impl Encoder for SidecarEncoder {
         }
     }
 
-    fn request_keyframe(&mut self) { self.force_next = true; }
-
-    fn poll(&mut self) -> Result<Option<EncodedFrame>> {
+    fn poll_ordered(&mut self) -> Result<Option<EncodeCompletion>> {
+        ensure!(!self.b25_test || !B25_TEST_FAILED.load(Ordering::Acquire),
+            "PF06 Sidecar B25 test stopped after encoder fault");
         if let Some(au) = self.ready.pop_front() { return Ok(Some(au)) }
         if self.collected == self.submitted { return Ok(None) }
         let deadline = Instant::now() + LIVE_WAIT;
@@ -656,6 +804,42 @@ impl Encoder for SidecarEncoder {
             if !self.block_poll { return Ok(None) }
             ensure!(Instant::now() < deadline, "Sidecar pending AU timeout");
             std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+}
+
+impl Encoder for SidecarEncoder {
+    fn submit(&mut self, frame: &CapturedFrame) -> Result<()> {
+        let result = self.submit_frame(frame);
+        if result.is_err() { self.test_failed(); }
+        result
+    }
+
+    fn request_keyframe(&mut self) { self.force_next = true; }
+
+    fn can_submit(&self) -> bool {
+        if !self.b25_test { return true; }
+        let Some(session) = self.session.as_ref() else { return false; };
+        let outstanding = (self.submitted - self.collected) as usize + self.ready.len();
+        let limit = if self.submitted < 4 || self.block_poll { 1 } else { session.credit };
+        !self.draining && !B25_TEST_FAILED.load(Ordering::Acquire) && outstanding < limit
+    }
+
+    fn poll_completion(&mut self) -> Result<Option<EncodeCompletion>> {
+        let result = self.poll_ordered();
+        if result.is_err() { self.test_failed(); }
+        result
+    }
+
+    fn poll(&mut self) -> Result<Option<EncodedFrame>> {
+        match self.poll_completion()? {
+            Some(EncodeCompletion::Picture(au)) => Ok(Some(au)),
+            Some(EncodeCompletion::Skipped) => {
+                self.test_failed();
+                bail!("Sidecar skip requires native whole-frame completion caller")
+            }
+            None => Ok(None),
         }
     }
 
@@ -674,6 +858,11 @@ impl Encoder for SidecarEncoder {
     }
 
     fn reset(&mut self) -> bool {
+        if self.b25_test {
+            self.test_failed();
+            tracing::warn!("PF06 Sidecar B25 test stopped after encoder fault");
+            return false;
+        }
         if self.qp38_test {
             QP38_TEST_FAILED.store(true, Ordering::Release);
             tracing::warn!("PF06 Sidecar QP38 test stopped after encoder fault");
@@ -716,7 +905,9 @@ impl Encoder for SidecarEncoder {
     fn flush(&mut self) -> Result<()> {
         if self.draining { return Ok(()) }
         self.draining = true;
-        self.stop_session()
+        let result = self.stop_session();
+        if result.is_err() { self.test_failed(); }
+        result
     }
 }
 
@@ -724,8 +915,10 @@ impl Drop for SidecarEncoder {
     fn drop(&mut self) {
         // No receiver remains for outstanding AUs. Drain only if everything is
         // already collected; a failed/abandoned session closes without waiting.
-        if self.session.is_some() && !self.draining && self.submitted == self.collected {
+        if self.session.is_some() && !self.draining && self.submitted == self.collected
+            && !(self.b25_test && B25_TEST_FAILED.load(Ordering::Acquire)) {
             if let Err(e) = self.stop_session() {
+                self.test_failed();
                 if self.qp38_test {
                     QP38_TEST_FAILED.store(true, Ordering::Release);
                     tracing::warn!(error = %e, "PF06 Sidecar QP38 teardown drain");
@@ -736,6 +929,7 @@ impl Drop for SidecarEncoder {
         }
         if let Some(session) = self.session.take() {
             if let Err(e) = session.close() {
+                self.test_failed();
                 if self.qp38_test {
                     QP38_TEST_FAILED.store(true, Ordering::Release);
                 }
@@ -747,6 +941,9 @@ impl Drop for SidecarEncoder {
             submitted = self.total_submitted, collected = self.total_collected,
             abandoned = self.abandoned, resets = self.resets,
             pending = self.submitted - self.collected, ready = self.ready.len(),
+            skipped = self.total_skipped, pictures = self.total_collected - self.total_skipped,
+            b25_test = self.b25_test,
+            b25_failed = self.b25_test && B25_TEST_FAILED.load(Ordering::Acquire),
             "PF06 Sidecar live encoder closed"
         );
     }
@@ -756,6 +953,43 @@ impl Drop for SidecarEncoder {
 mod live_tests {
     use super::*;
     use crate::ChromaFormat;
+
+    #[test]
+    fn kait2en_selftest_sidecar_skip_budget() {
+        assert!(check_required_keyframe(true, false, true).is_err());
+        assert!(check_required_keyframe(true, false, false).is_err());
+        assert!(check_required_keyframe(true, true, false).is_ok());
+        assert!(check_required_keyframe(false, false, true).is_ok());
+        let mut budget = SkipBudget::default();
+        assert!(budget.record(true).is_ok());
+        assert!(budget.record(true).is_ok());
+        assert!(budget.record(true).is_err());
+        let mut budget = SkipBudget::default();
+        for _ in 0..5 {
+            budget.record(true).unwrap();
+            budget.record(false).unwrap();
+        }
+        assert!(budget.record(true).is_err());
+        let mut budget = SkipBudget::default();
+        for _ in 0..5 {
+            budget.record(true).unwrap();
+            for _ in 0..119 { budget.record(false).unwrap(); }
+        }
+        assert!(budget.record(true).is_ok());
+    }
+
+    #[test]
+    fn kait2en_selftest_sidecar_scene_detector() {
+        let mut detector = SceneDetector::default();
+        let image = vec![16; 1920 * 1080 * 3 / 2];
+        let (sample, cut) = detector.detect(&image, 0);
+        assert!(!cut);
+        detector.previous = sample;
+        let changed = vec![235; image.len()];
+        assert!(!detector.detect(&changed, 29).1);
+        assert!(detector.detect(&changed, 30).1);
+        assert!(!detector.detect(&image, 30).1);
+    }
 
     #[test]
     fn kait2en_selftest_sidecar_live_csc() {

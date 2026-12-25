@@ -4,7 +4,7 @@
 
 use crate::env_knobs::Knobs;
 use crate::{
-    validate_dimensions, Acked, AuChunk, ChromaFormat, Codec, EncodedFrame, Encoder, EncoderCaps,
+    validate_dimensions, Acked, AuChunk, ChromaFormat, Codec, EncodeCompletion, EncodedFrame, Encoder, EncoderCaps,
     OpenParams, Resolved,
 };
 use anyhow::Result;
@@ -149,6 +149,9 @@ impl Encoder for TrackedEncoder {
     }
     fn poll(&mut self) -> Result<Option<EncodedFrame>> {
         self.inner.poll()
+    }
+    fn poll_completion(&mut self) -> Result<Option<EncodeCompletion>> {
+        self.inner.poll_completion()
     }
     fn ready_event(&self) -> Option<isize> {
         self.inner.ready_event()
