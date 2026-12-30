@@ -41,11 +41,10 @@ import kotlinx.coroutines.withContext
 
 /**
  * How long a host's advertised actions stay fresh before this screen asks again — the desktop's
- * `pf_client_core::host_actions::TTL`. Long on purpose: what it governs (whether this device
- * holds the Host-power grant, whether the box can suspend) changes when an operator edits
- * access, not minute to minute, and every refresh is a TLS handshake against an idle host.
+ * `pf_client_core::host_actions::TTL`. "Release kept screens" comes and goes with the screens a
+ * stream leaves behind.
  */
-private const val HOST_ACTIONS_TTL_MS = 300_000L
+private const val HOST_ACTIONS_TTL_MS = 20_000L
 
 /**
  * The Hosts tab: discovery, trust and the dial itself.
@@ -213,7 +212,7 @@ fun ConnectScreen(
             appLifecycle?.withStarted {}
             val now = android.os.SystemClock.elapsedRealtime()
             for (kh in ctl.savedHosts) {
-                if (!kh.paired || kh.fpHex.isEmpty()) continue
+                if (!kh.answers) continue
                 if (!kh.isOnline(ctl.reachable)) {
                     running = running - kh.fpHex
                     lastRunning.remove(kh.fpHex)
@@ -418,7 +417,12 @@ fun ConnectScreen(
         connecting = false,
         playing = running[kh.fpHex]?.nowPlaying(),
         wakes = settings.autoWakeEnabled && kh.mac.isNotEmpty(),
+        inviteEnded = kh.invite?.ended,
     )
+
+    // A join saves its host, replaces an invite or marks one as ended.
+    val joinFlow = remember { JoinFlow.shared(context) }
+    LaunchedEffect(joinFlow.stage) { ctl.refreshHosts() }
 
     if (detail != null) {
         val kh = detail
@@ -443,7 +447,7 @@ fun ConnectScreen(
                 back = { detailId = null },
                 connect = { ctl.connect(kh.address, kh.port, saved = kh) },
                 // The fetch authenticates with the pinned identity, so only a paired host browses.
-                browse = if (kh.paired) ({ onOpenLibrary(kh, null) }) else null,
+                browse = if (kh.answers) ({ onOpenLibrary(kh, null) }) else null,
                 switchProfile = if (kh.canSwitchProfile(multiProfile)) ({ switchProfile(kh) }) else null,
                 bind = { id -> write { HostRecords.bindPreset(knownHostStore, it, id, null) } },
                 togglePin = { id -> write { HostRecords.togglePin(knownHostStore, it, id) } },
@@ -496,6 +500,7 @@ fun ConnectScreen(
             onConnectDiscovered = { dh -> ctl.connect(dh.host, dh.port, dh) },
             onDetails = { kh -> detailId = kh.id },
             onWake = { kh -> ctl.wakeHost(kh) },
+            onUseAsController = { kh -> ctl.useAsController(kh) },
             onSwitchProfile = { kh -> switchProfile(kh) },
             multiProfile = multiProfile,
             screens = screens,
@@ -549,6 +554,12 @@ fun ConnectScreen(
             onDismiss = { ask.answer.complete(null) },
         )
     }
+    ctl.takeoverAsk?.let { ask ->
+        TakeoverDialog(ask.question) { yes ->
+            ctl.takeoverAsk = null
+            ask.answer.complete(yes)
+        }
+    }
     ctl.seatWait?.let { w ->
         SeatWaitDialog(w, onCancel = { w.cancelled.complete(Unit); ctl.seatWait = null })
     }
@@ -600,6 +611,7 @@ fun ConnectScreen(
         onConfirmLinkConnect = ctl::confirmLinkConnect,
         onDismissLinkConnect = { ctl.pendingLinkConnect = null },
         awaitingHostName = ctl.awaitingHostName,
+        awaitingCode = ctl.awaitingCode,
         onCancelApproval = ctl::cancelApproval,
         speedTest = speedTest,
         speedTestTarget = speedTestTarget,

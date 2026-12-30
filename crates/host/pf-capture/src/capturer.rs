@@ -391,6 +391,7 @@ pub struct SessionFacts {
     /// The most the session's rate can climb to without a re-open: it sizes the AU heap.
     pub peak_bitrate_bps: u64,
     pub slices: u32,
+    pub single_reference: bool,
     /// Slice-chunk target in bytes; `None` sends whole access units.
     pub wire_chunk: Option<usize>,
     pub wire_seq_base: u32,
@@ -427,6 +428,9 @@ pub struct DriverEncodeParams {
     /// H.264/HEVC slices per frame the client takes:
     /// [`pf_driver_proto::encode::SetEncodeRequest::slices`].
     pub slices: u32,
+    /// The client's decoder keeps one reference picture:
+    /// [`pf_driver_proto::encode::SET_ENCODE_FLAG_SINGLE_REFERENCE`].
+    pub single_reference: bool,
     /// Slice-chunk target; `0` = whole access units.
     pub wire_chunk_bytes: u32,
     /// Ordered preference, 0-terminated, as `pf_driver_proto::encode::backend` numbers it.
@@ -438,10 +442,11 @@ pub struct DriverEncodeParams {
 impl DriverEncodeParams {
     /// `SET_ENCODE` for a session: the resolved backend first, then Media Foundation, so a
     /// missing `amfrt64.dll` or a declined native open does not end an H.26x session. MF only
-    /// inside its 8-bit 4:2:0 ceiling: the plan is negotiated, so a wider one would open and
-    /// then refuse every frame. PyroWave pairs only with itself; software is refused. The
-    /// whole surface at its own size sends no framing, so that request is a v9 host's. The
-    /// heap's rate is the peak, or the opening rate when that is higher.
+    /// for H.264 and HEVC inside its 8-bit 4:2:0 ceiling: it encodes no AV1, and the plan is
+    /// negotiated, so a wider one would open and then refuse every frame. PyroWave pairs only
+    /// with itself; software is refused. The whole surface at its own size sends no framing, so
+    /// that request is a v9 host's. The heap's rate is the peak, or the opening rate when that is
+    /// higher.
     pub fn for_session(facts: SessionFacts) -> Result<Self> {
         use pf_driver_proto::encode::{backend as be, codec as cc};
         let backend = match facts.codec {
@@ -453,7 +458,10 @@ impl DriverEncodeParams {
                 ),
             },
         };
-        let mf_fits = !facts.hdr && !facts.chroma.is_444() && facts.bit_depth <= 8;
+        let mf_fits = facts.codec != Codec::Av1
+            && !facts.hdr
+            && !facts.chroma.is_444()
+            && facts.bit_depth <= 8;
         let fallback =
             u32::from(!matches!(backend, be::PYROWAVE | be::MEDIA_FOUNDATION) && mf_fits)
                 * be::MEDIA_FOUNDATION;
@@ -487,6 +495,7 @@ impl DriverEncodeParams {
             sdr_fp16: !facts.hdr && facts.colour.sdr_fp16,
             full_range: facts.full_range,
             slices: facts.slices,
+            single_reference: facts.single_reference,
             wire_chunk_bytes: facts.wire_chunk.unwrap_or(0) as u32,
             backends: [backend, fallback, 0, 0],
             wire_seq_base: facts.wire_seq_base,
@@ -570,6 +579,7 @@ mod tests {
             bitrate_bps: 20_000_000,
             peak_bitrate_bps: 0,
             slices: 1,
+            single_reference: false,
             wire_chunk: None,
             wire_seq_base: 7,
         }
@@ -617,6 +627,11 @@ mod tests {
                 "h264 nvenc sdr",
                 facts(Codec::H264, Some(be::NVENC), false, 8),
                 [be::NVENC, be::MEDIA_FOUNDATION],
+            ),
+            (
+                "av1 nvenc sdr",
+                facts(Codec::Av1, Some(be::NVENC), false, 8),
+                [be::NVENC, 0],
             ),
             (
                 "hevc amf hdr",

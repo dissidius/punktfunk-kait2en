@@ -87,6 +87,8 @@ public struct GameEntry: Codable, Hashable, Identifiable, Sendable {
     public var tags: [String]?
     /// Maximum simultaneous local players.
     public var players: Int?
+    /// What the rating boards gave it; `nil` when the host has no rating.
+    public var ageRatings: AgeRatings?
     /// Host play stats; `nil` until the host has launched the title once.
     public var stats: GameStats?
     /// A title a plugin installs; `nil` is installed, as every other title is.
@@ -98,6 +100,7 @@ public struct GameEntry: Codable, Hashable, Identifiable, Sendable {
         case id, store, title, art, role, icon, platform
         case developer, publisher, genres, description, tags, players, stats, install, overrides
         case releaseYear = "release_year"
+        case ageRatings = "age_ratings"
     }
 
     /// Whether this entry opens a launcher rather than a game.
@@ -326,20 +329,37 @@ public enum LibraryError: LocalizedError {
     /// a host reinstalled/re-keyed since. Distinct from `unreachable` because the remedy is
     /// completely different: re-pair, don't go hunting the network.
     case pinMismatch
+    /// The same, where this device holds only the host's P-256 pin: the host moved to ML-DSA-87
+    /// without it.
+    case pairAgain
+    /// The host has no ML-DSA-87 certificate.
+    case hostNeedsUpdate
     case http(Int)
     case unreachable(String)
     /// A library entry's art URL is not something we will load (only http/https, or inline base64).
     case badArtURL
 
-    /// A phrase, never a sentence. Every caller supplies the frame — the library
-    /// screen's "Couldn't load the library — ", `SendLogs`' "Couldn't send logs — ",
-    /// `HostPower`'s "\(label) failed — ". A sentence here reads as a second headline.
+    /// Whether a new pairing is the way out.
+    public var pairsAgain: Bool {
+        switch self {
+        case .pinMismatch, .pairAgain: return true
+        default: return false
+        }
+    }
+
+    /// A phrase: every caller supplies the frame, the library screen's "Couldn't load the
+    /// library — ", `HostPower`'s "\(label) failed — ". Only `pairAgain` and `hostNeedsUpdate`
+    /// are the sentences a refused connect shows, which `LibraryLoad.failure` leaves unframed.
     public var errorDescription: String? {
         switch self {
         case .unauthorized:
             return String(localized: L10n.errorMgmtNotPaired)
         case .pinMismatch:
             return String(localized: L10n.errorMgmtPinMismatch)
+        case .pairAgain:
+            return String(localized: L10n.rejectPairAgain)
+        case .hostNeedsUpdate:
+            return String(localized: L10n.rejectHostNeedsUpdate)
         case .http(let code):
             return L10n.errorMgmtRefused(code: String(code))
         case .badArtURL:
@@ -547,8 +567,8 @@ public enum GameEndOutcome: Equatable, Sendable {
 }
 
 /// One action a host offers THIS device, from `/api/v1/actions` (`design/host-actions.md` §3.2).
-/// The host's built-ins are `power.sleep`, `power.reboot`, `power.shutdown`, `host.restart` and
-/// `display.next`.
+/// The host's built-ins are `power.sleep`, `power.reboot`, `power.shutdown`, `host.restart`,
+/// `host.update`, `display.next` and `display.release`.
 ///
 /// Unknown ids are expected and fine: the client renders ``title`` verbatim for anything it has
 /// no local wording for, which is what lets a later host add actions with no client release.
@@ -743,7 +763,7 @@ public enum LibraryClient {
     }
 
     /// An `ApiError` body's `code`.
-    private struct Coded: Decodable { let code: String? }
+    struct Coded: Decodable { let code: String? }
 
     /// The host's catalog as `profile` plays it, walked over ``send(_:to:method:body:)``'s lanes
     /// (``catalog(as:_:)``). Host art keeps the host-relative path it arrives as, so a cached
@@ -920,7 +940,7 @@ public enum LibraryClient {
     ///
     /// Returning normally means the host ACCEPTED it: 202 for a power action, which then ends
     /// every session and acts about a second later, so that is the last word the client gets;
-    /// 200 for `display.next`, which ends nothing. A refusal throws with the host's own sentence
+    /// 200 for `display.next` and `display.release`, which end no stream. A refusal throws with the host's own sentence
     /// ("Another device is streaming from this host, …"). The body stays empty: the id is the
     /// whole request.
     public static func invokeAction(id: String, on target: MgmtTarget) async throws {
@@ -973,6 +993,7 @@ public enum LibraryClient {
     /// stream port's answer stands, except 401, 403 and 405: a host that predates stamping the
     /// client certificate on its tunnel refuses the paired lane there, and one before 0.47
     /// carries no `PUT` or `PATCH`. That refusal stands only when HTTPS can't be reached either.
+    /// A ``verdict(_:from:)`` ends the call at once.
     static func send(
         _ path: String, to target: MgmtTarget, method: String = "GET",
         body: (data: Data, contentType: String)? = nil
@@ -984,20 +1005,29 @@ public enum LibraryClient {
                     method, path, body: body?.data, contentType: body?.contentType, to: target)
                 guard [401, 403, 405].contains(response.status) else { return response }
                 refused = response
-            } catch MgmtTransportError.pinMismatch {
-                throw LibraryError.pinMismatch
             } catch {
+                if let verdict = verdict(error, from: target) { throw verdict }
                 // The stream port carried nothing; HTTPS may.
             }
         }
         do {
             return try await MgmtTransport.request(
                 method, path, body: body?.data, contentType: body?.contentType, to: target)
-        } catch MgmtTransportError.pinMismatch {
-            throw LibraryError.pinMismatch
         } catch {
+            if let verdict = verdict(error, from: target) { throw verdict }
             if let refused { return refused }
             throw transportFailure(error)
+        }
+    }
+
+    /// What a failure says about the host itself, which is the same on either port; nil for one
+    /// the other port may get past.
+    static func verdict(_ error: Error, from target: MgmtTarget) -> LibraryError? {
+        switch error {
+        case MgmtTransportError.pinMismatch:
+            return target.pin == target.name ? .pairAgain : .pinMismatch
+        case MgmtTransportError.hostNeedsUpdate: return .hostNeedsUpdate
+        default: return nil
         }
     }
 

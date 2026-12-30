@@ -129,8 +129,8 @@ pub(crate) fn session_topology(
 }
 
 /// Whether a session on `compositor` plays on the desk, the desktop that holds the box's
-/// monitors, where a device's own screen takes a role: not a `seat`'s own session
-/// ([`pf_paths::seat::HostRole::runs_seat_session`]), not a compositor the host starts itself
+/// monitors, where a device's own screen takes a role: not a `seat`'s
+/// ([`pf_paths::seat::HostRole::never_a_monitor`]), not a compositor the host starts itself
 /// (gamescope), not a macOS without virtual displays (its own screen is the main display), and
 /// heads that read (`physical`) list a physical monitor. Heads that cannot be read keep it.
 pub(crate) fn on_the_desk(
@@ -159,10 +159,106 @@ pub(crate) fn desk(compositor: Option<Compositor>, read_heads: bool) -> bool {
         target_os = "windows",
         target_os = "macos"
     )) && on_the_desk(
-        pf_paths::seat::role().runs_seat_session(),
+        pf_paths::seat::role().never_a_monitor(),
         compositor,
         physical,
     )
+}
+
+/// What a device that joins the desk streams while nobody does: the desk's main monitor while it
+/// is on, else the first that is, else the main one a game stream has `off`. Its own screen off
+/// the desk ([`on_the_desk`]) and with every monitor off.
+fn desk_target(
+    seat: bool,
+    compositor: Option<Compositor>,
+    heads: &[PhysicalMonitor],
+    off: Option<&str>,
+) -> DisplayTarget {
+    let on = || heads.iter().filter(|m| m.enabled && !m.managed);
+    let held = || heads.iter().find(|m| Some(m.connector.as_str()) == off);
+    let main = (on().find(|m| m.primary))
+        .or_else(|| on().next())
+        .or_else(held);
+    match main.filter(|_| on_the_desk(seat, compositor, Some(true))) {
+        Some(m) => DisplayTarget::Monitor(m.connector.clone()),
+        None => DisplayTarget::Own,
+    }
+}
+
+/// [`screen_target`] for a session on `compositor` that joins no stream. A device that joins the
+/// desk ([`policy::ClientOverlay::joins_desk`]) gets the desk's monitor when nothing names a
+/// screen for it. Blocking for that device: one read of the monitors.
+pub(crate) fn set_screen(
+    compositor: Option<Compositor>,
+    fp: Option<&str>,
+    may_choose: bool,
+) -> (DisplayTarget, bool) {
+    if !policy::prefs().get().joins_desk(fp) || !names_no_screen(fp, may_choose) {
+        return screen_target(fp, may_choose);
+    }
+    let seat = pf_paths::seat::role().never_a_monitor();
+    let heads = heads(compositor).unwrap_or_default();
+    let off = registry::main_monitor_off();
+    (desk_target(seat, compositor, &heads, off.as_deref()), false)
+}
+
+/// The mirrors in `streamed` that keep their monitor from the device `me`. A device that shares a
+/// monitor ([`DisplayPolicy::shares_monitor`]) is kept off none, and keeps nobody off its own.
+fn holding(
+    policy: &policy::DisplayPolicy,
+    me: Option<&str>,
+    mut streamed: Vec<(String, Option<String>)>,
+) -> Vec<(String, Option<String>)> {
+    let shares = policy.shares_monitor(me);
+    streamed.retain(|(_, by)| !shares && !policy.shares_monitor(by.as_deref()));
+    streamed
+}
+
+/// What a device invited to share the screen gets if it connects now.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SharedScreen {
+    /// The stream that is live, with the name of the device it belongs to.
+    Stream(Option<String>),
+    /// This monitor, by its description.
+    Monitor(String),
+    /// A new screen of its own.
+    New,
+}
+
+/// [`SharedScreen`] now. Blocking: a compositor read while nobody streams.
+pub(crate) fn shared_screen() -> SharedScreen {
+    if let Some(owner) = admission::streaming() {
+        return SharedScreen::Stream(stream_label(owner));
+    }
+    let compositor = live_compositor();
+    let heads = heads(compositor).unwrap_or_default();
+    let target = if names_no_screen(None, false) {
+        let seat = pf_paths::seat::role().never_a_monitor();
+        desk_target(seat, compositor, &heads, None)
+    } else {
+        screen_target(None, false).0
+    };
+    let target = own_or_main(target);
+    match &target {
+        DisplayTarget::Monitor(c)
+            if mirrors(&target) && unavailable(c, Some(&heads), &[], None).is_none() =>
+        {
+            let named = monitors::resolve(&heads, c).map(|m| m.description.clone());
+            SharedScreen::Monitor(named.unwrap_or_else(|_| c.clone()))
+        }
+        _ => SharedScreen::New,
+    }
+}
+
+/// The name of the device whose stream another one joins, `owner` by its certificate. A Moonlight
+/// stream's row has no certificate, so the live sessions name that one.
+fn stream_label(owner: Option<[u8; 32]>) -> Option<String> {
+    if let Some(fp) = policy::fp_hex(owner) {
+        return Some(device_label(&fp));
+    }
+    let mut live = crate::session_status::snapshot().into_iter();
+    live.find(|s| s.plane == crate::events::Plane::Gamestream)?
+        .client_name
 }
 
 /// The role an own screen takes under `topology`. Without a main screen (`primary` false)
@@ -214,8 +310,8 @@ pub(crate) fn device_label(fp: &str) -> String {
 }
 
 /// [`resolve_screen`] for the device `fp`, against the heads of `compositor`. `relight` gets the
-/// name of a wanted monitor that is off, and says whether it lit it. On a macOS with no virtual
-/// displays a session's own screen is the main display, so the pick names it.
+/// name of a wanted monitor that is off, and says whether it lit it. The pick names what an own
+/// screen is here ([`own_or_main`]).
 fn pick(
     compositor: Option<Compositor>,
     fp: Option<&str>,
@@ -223,17 +319,22 @@ fn pick(
     relight: impl FnOnce(&str) -> bool,
 ) -> ScreenPick {
     let picked = pick_target(compositor, fp, wanted, relight);
-    #[cfg(target_os = "macos")]
-    if matches!(picked.target, DisplayTarget::Own) && !creates_displays() {
-        return ScreenPick {
-            target: DisplayTarget::Monitor(monitors::main_display()),
-            ..picked
-        };
+    ScreenPick {
+        target: own_or_main(picked.target),
+        ..picked
     }
-    picked
 }
 
-/// [`pick`] before a macOS without virtual displays names its main display.
+/// `target`, with the main display for an own screen on a macOS without virtual displays.
+fn own_or_main(target: DisplayTarget) -> DisplayTarget {
+    #[cfg(target_os = "macos")]
+    if matches!(target, DisplayTarget::Own) && !creates_displays() {
+        return DisplayTarget::Monitor(monitors::main_display());
+    }
+    target
+}
+
+/// [`pick`] before [`own_or_main`].
 fn pick_target(
     compositor: Option<Compositor>,
     fp: Option<&str>,
@@ -262,7 +363,8 @@ fn pick_target(
             Some(Vec::new())
         }
     };
-    let reason = unavailable_now(want, listed, &streamed_monitors(), fp, relight);
+    let held = holding(&policy::prefs().get(), fp, streamed_monitors());
+    let reason = unavailable_now(want, listed, &held, fp, relight);
     let Some(reason) = reason else {
         return ScreenPick {
             target,
@@ -383,6 +485,107 @@ mod tests {
             unavailable("DP-1", Some(&heads), &unnamed, Some("aa")),
             None
         );
+    }
+
+    /// The desk's main monitor while it is on, else the first that is. A seat, a compositor the
+    /// host starts itself, a screen of ours and a desk with every monitor off give none.
+    #[test]
+    fn the_desk_s_monitor_is_the_main_one_that_is_on() {
+        let main = |connector: &str, enabled| PhysicalMonitor {
+            primary: true,
+            ..head(connector, enabled)
+        };
+        let ours = PhysicalMonitor {
+            managed: true,
+            ..main("Virtual-1", true)
+        };
+        let desk = [head("DP-1", true), main("DP-2", true)];
+        let dark = [ours.clone(), main("DP-2", false), head("DP-3", true)];
+        let off = [ours, main("DP-2", false)];
+        let monitor = |c: &str| DisplayTarget::Monitor(c.into());
+        for (heads, seat, held, want) in [
+            (&desk[..], false, None, monitor("DP-2")),
+            (&dark[..], false, Some("DP-2"), monitor("DP-3")),
+            (&off[..], false, None, DisplayTarget::Own),
+            (&off[..], false, Some("DP-2"), monitor("DP-2")),
+            (&off[..], false, Some("DP-9"), DisplayTarget::Own),
+            (&[][..], false, None, DisplayTarget::Own),
+            (&desk[..], true, None, DisplayTarget::Own),
+        ] {
+            assert_eq!(desk_target(seat, None, heads, held), want, "{heads:?}");
+        }
+        #[cfg(target_os = "linux")]
+        for (compositor, want) in [
+            (Compositor::Kwin, monitor("DP-2")),
+            (Compositor::Gamescope, DisplayTarget::Own),
+        ] {
+            assert_eq!(desk_target(false, Some(compositor), &desk, None), want);
+        }
+    }
+
+    /// A second device set to a streamed monitor gets its own screen, also where every device
+    /// joins streams. One invited to the shared screen streams the monitor too, and leaves it to
+    /// the device it belongs to.
+    #[test]
+    fn only_an_invited_device_shares_a_streamed_monitor() {
+        use policy::{ClientOverlay, DisplayPolicy, ModeConflict};
+        let mut p = DisplayPolicy::default();
+        let mut row = ClientOverlay::default();
+        row.mode_conflict = Some(ModeConflict::Join);
+        p.clients.insert("joins".into(), row.clone());
+        row.joins_desk = Some(true);
+        p.clients.insert("friend".into(), row.clone());
+        p.clients.insert("another friend".into(), row);
+        let heads = [head("DP-1", true)];
+        let taken = |by: &str, me: &str| {
+            let streamed = vec![("DP-1".to_string(), Some(by.to_string()))];
+            let held = holding(&p, Some(me), streamed);
+            unavailable("DP-1", Some(&heads), &held, Some(me)).is_some()
+        };
+        assert!(taken("owner", "second") && taken("owner", "joins"));
+        assert!(taken("joins", "owner"));
+        assert!(!taken("owner", "friend") && !taken("friend", "another friend"));
+        assert!(!taken("friend", "owner"), "the friend left it to the owner");
+    }
+
+    /// The desk's monitor is for a device that joins the desk while nothing names a screen for
+    /// it. One that only joins streams gets its own.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_named_screen_comes_before_the_desk_s_monitor() {
+        const TEST: &str = "a_named_screen_comes_before_the_desk_s_monitor";
+        if !crate::session_launch::launch_rows::in_scratch_child(module_path!(), TEST) {
+            return;
+        }
+        let set = |host: Option<DisplayTarget>, own: Option<DisplayTarget>| {
+            let stored = policy::prefs().update(|p| {
+                p.screen = host.clone();
+                for device in ["friend", "second"] {
+                    let row = p.clients.entry(device.into()).or_default();
+                    row.mode_conflict = Some(policy::ModeConflict::Join);
+                    row.joins_desk = (device == "friend").then_some(true);
+                    row.screen = own.clone();
+                }
+                true
+            });
+            assert!(stored.unwrap());
+        };
+        let target = |device| set_screen(None, Some(device), false).0;
+        let tv = DisplayTarget::Monitor("HDMI-A-9".into());
+        set(None, None);
+        // A Linux test reads no monitors; macOS lists the ones it has.
+        let desk = desk_target(false, None, &heads(None).unwrap_or_default(), None);
+        assert_eq!(
+            (target("friend"), target("second")),
+            (desk, DisplayTarget::Own)
+        );
+        set(Some(tv.clone()), None);
+        assert_eq!(
+            (target("friend"), target("second")),
+            (tv.clone(), tv.clone())
+        );
+        set(Some(tv), Some(DisplayTarget::Own));
+        assert_eq!(target("friend"), DisplayTarget::Own);
     }
 
     /// How long [`connect`] waits for the monitor.

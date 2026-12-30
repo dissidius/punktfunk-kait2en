@@ -11,7 +11,8 @@ use crate::{
 };
 use pf_client_core::connect::ConnectOutcome;
 use pf_client_core::console::{OverlayAction, PointerButton, PointerInput, SessionPhase};
-use pf_client_core::menu_nav::{MenuDir, MenuEvent, MenuPulse, PadBattery, PadInfo, PadLink};
+use pf_client_core::haptics::{self, Feel, Hands};
+use pf_client_core::menu_nav::{MenuDir, MenuEvent, PadBattery, PadInfo, PadLink};
 use pf_client_core::trust::{KnownHosts, Settings};
 use punktfunk_core::config::GamepadPref;
 use punktfunk_core::input::MAX_PADS;
@@ -258,12 +259,60 @@ impl From<PresetJson> for PresetEntry {
     }
 }
 
+/// The shortest motor run a shell is handed: it lengthens one for a pad it knows is slower.
+const SHELL_MOTOR_FLOOR_MS: u16 = 20;
+
+/// A cue for a shell that plays haptics itself: `cue` is [`MenuPulse::name`], `hands` is
+/// `"pad"` or `"body"`, `pan` runs from -1 (left hand) to 1. `beats` are for a player that
+/// takes a strength `i` and a sharpness `s`; `motors` are the same cue for one that drives a
+/// heavy `low` and a light `high` motor. Times are ms, levels 0..=1. `key` is [`Feel::key`],
+/// for a player that asks for the cue's PCM.
+///
+/// [`MenuPulse::name`]: pf_client_core::menu_nav::MenuPulse::name
+fn feel_json(feel: &Feel) -> String {
+    let beats: Vec<String> = haptics::beats(feel)
+        .iter()
+        .map(|b| {
+            format!(
+                r#"{{"at":{},"len":{},"i":{:.3},"s":{:.3}}}"#,
+                b.at_ms, b.len_ms, b.intensity, b.sharpness
+            )
+        })
+        .collect();
+    let motors: Vec<String> = haptics::motors(feel, SHELL_MOTOR_FLOOR_MS)
+        .iter()
+        .map(|m| {
+            let level = |x: u16| f32::from(x) / 65535.0;
+            format!(
+                r#"{{"at":{},"ms":{},"low":{:.3},"high":{:.3}}}"#,
+                m.at_ms,
+                m.ms,
+                level(m.low),
+                level(m.high)
+            )
+        })
+        .collect();
+    let hands = match feel.hands {
+        Hands::Pad => "pad",
+        Hands::Body => "body",
+    };
+    format!(
+        r#"{{"feel":{{"cue":"{}","hands":"{}","pan":{:.1},"key":"{}","beats":[{}],"motors":[{}]}}}}"#,
+        feel.cue.name(),
+        hands,
+        feel.pan,
+        feel.key(),
+        beats.join(","),
+        motors.join(",")
+    )
+}
+
 /// What the console raised for the host.
 pub enum Event {
     Action(OverlayAction),
-    Pulse(MenuPulse),
+    Feel(Feel),
     Editing(bool),
-    /// The field an `Editing(true)` opens, raised just before it.
+    /// The field an `Editing(true)` opens for the host's own keyboard, raised just before it.
     EditField(crate::screens::EditField),
     /// What the console's focus now reads as. Raised only when it changes; the host hands it
     /// to the screen reader.
@@ -273,7 +322,7 @@ pub enum Event {
 }
 
 impl Event {
-    /// `{"action": <OverlayAction>}`, `{"pulse": "move"|"confirm"|"boundary"}`,
+    /// `{"action": <OverlayAction>}`, `{"feel": …}` as [`feel_json`] writes it,
     /// `{"editing": bool}`, `{"edit_text": <EditField>}`, `{"announce": "…"}` or
     /// `{"settings": <Settings>}`.
     pub fn to_json(&self) -> String {
@@ -282,14 +331,7 @@ impl Event {
                 "{{\"action\":{}}}",
                 serde_json::to_string(a).unwrap_or_else(|_| "null".into())
             ),
-            Event::Pulse(p) => format!(
-                "{{\"pulse\":\"{}\"}}",
-                match p {
-                    MenuPulse::Move => "move",
-                    MenuPulse::Confirm => "confirm",
-                    MenuPulse::Boundary => "boundary",
-                }
-            ),
+            Event::Feel(f) => feel_json(f),
             Event::Editing(e) => format!("{{\"editing\":{e}}}"),
             Event::EditField(f) => format!(
                 "{{\"edit_text\":{}}}",
@@ -337,10 +379,13 @@ impl Published {
         while let Some(a) = console.take_action() {
             emit(Event::Action(a));
         }
+        while let Some(f) = console.take_feel() {
+            emit(Event::Feel(f));
+        }
         let editing = console.editing();
         self.field(
             editing,
-            editing.then(|| console.edit_field()).flatten(),
+            editing.then(|| console.system_field()).flatten(),
             &mut emit,
         );
         let announce = console.focus_announcement();
@@ -451,7 +496,8 @@ pub fn key_code(code: u8) -> Option<Key> {
 }
 
 /// 0 connecting, 1 streaming, 2 failed, 3 ended (an empty `message` is a clean end),
-/// 4 reconnecting, 6 awaiting the host operator's approval. 5 and 7 are retired: a refusal the
+/// 4 reconnecting, 6 awaiting the host operator's approval (`message` is the code the operator
+/// sees, empty where [`Push::DeviceCode`] brings it). 5 and 7 are retired: a refusal the
 /// host typed goes as [`Push::DialEnd`].
 pub fn phase_code(code: u8, message: &str) -> Option<SessionPhase<'_>> {
     Some(match code {
@@ -462,7 +508,7 @@ pub fn phase_code(code: u8, message: &str) -> Option<SessionPhase<'_>> {
             (!message.is_empty()).then(|| message.into()),
         )),
         4 => SessionPhase::Reconnecting(message),
-        6 => SessionPhase::AwaitingApproval,
+        6 => SessionPhase::AwaitingApproval(message),
         _ => return None,
     })
 }
@@ -536,6 +582,12 @@ pub enum Push {
     DialEnd = 25,
     /// `{"fp_hex", "id", "answer": SeatWake}`: a `WakeProfile` that did not start its seat.
     SeatWake = 26,
+    /// `{"req", "phase": PadSessionPhase | null}` under the `PadSession` command's `req`: the
+    /// pad session moved on, or with `null` ended.
+    PadSession = 27,
+    /// Any JSON: the stream under the console has its first picture. Saying it again changes
+    /// nothing.
+    FirstPicture = 28,
 }
 
 impl Push {
@@ -568,6 +620,8 @@ impl Push {
         Push::DeviceCode,
         Push::DialEnd,
         Push::SeatWake,
+        Push::PadSession,
+        Push::FirstPicture,
     ];
 
     /// The kind a host's code names; `None` past the last.
@@ -617,6 +671,12 @@ impl DialEndJson {
 struct SpeedJson {
     key: String,
     phase: crate::SpeedPhase,
+}
+
+#[derive(serde::Deserialize)]
+struct PadSessionJson {
+    req: RequestKey,
+    phase: Option<crate::PadSessionPhase>,
 }
 
 #[derive(serde::Deserialize)]
@@ -698,6 +758,14 @@ pub fn apply_push(
         Push::SeatWake => {
             parse::<SeatWakeJson>(json).map(|v| console.set_seat_wake(&v.fp_hex, &v.id, v.answer))
         }
+        Push::PadSession => parse::<PadSessionJson>(json).map(|v| match v.phase {
+            Some(phase) => console.advance_pad_session(&v.req, phase),
+            None => console.end_pad_session(&v.req),
+        }),
+        Push::FirstPicture => {
+            console.set_first_picture();
+            Some(())
+        }
     };
     applied.map(|()| Routed::Done)
 }
@@ -735,6 +803,7 @@ pub fn slots_for_test(
         ("speed", json(c.speed().map(|s| s.phase))),
         ("notice", json(c.take_notice())),
         ("launch_refused", json(c.take_launch_refused())),
+        ("first_picture", json(c.take_first_picture())),
         ("device_code", json(c.take_device_code())),
         ("licenses", json(c.licenses().as_deref())),
         ("pad_test", json(c.take_pad_test())),
@@ -829,7 +898,7 @@ mod tests {
             (d.name.as_str(), d.code.as_deref()),
             ("Pixel", Some("K7Q-4M2"))
         );
-        assert_eq!(d.version, crate::VERSION);
+        assert_eq!(d.version, "9.8.7-ci65");
         let screen = |full, safe| Some(DeviceScreen { full, safe });
         assert_eq!(d.screen, screen((2400, 1080), (2320, 1080)));
         assert!(d.native_mode.is_none());
@@ -840,6 +909,7 @@ mod tests {
             serde_json::json!({"device_name": "TV", "gpu_cache_bytes": 0, "settings": {}});
         let d = device_of(bare.clone());
         assert!(d.av1_ok && d.code.is_none() && d.screen.is_none());
+        assert_eq!(d.version, crate::VERSION);
         assert!(!(d.tv || d.spatial || d.fallback_ui || d.system_keyboard || d.hides));
         assert!(!(d.pyrowave_ok || d.hdr_no_headroom));
         bare["screen"] = serde_json::json!([2400, 1080]);
@@ -928,9 +998,17 @@ mod tests {
 
     #[test]
     fn events_read_as_the_host_parses_them() {
+        let step = Feel {
+            pan: -1.0,
+            ..Feel::pad(pf_client_core::menu_nav::MenuPulse::Move)
+        };
         assert_eq!(
-            Event::Pulse(MenuPulse::Boundary).to_json(),
-            r#"{"pulse":"boundary"}"#
+            Event::Feel(step).to_json(),
+            concat!(
+                r#"{"feel":{"cue":"move","hands":"pad","pan":-1.0,"key":"move 0 -1 1","#,
+                r#""beats":[{"at":0,"len":0,"i":0.450,"s":0.750}],"#,
+                r#""motors":[{"at":0,"ms":30,"low":0.000,"high":0.202}]}}"#
+            )
         );
         assert_eq!(Event::Editing(true).to_json(), r#"{"editing":true}"#);
         assert_eq!(
@@ -986,7 +1064,7 @@ mod tests {
                 ("failed", Some(SessionPhase::Ended(o))) => o == O::ConnectFailed(m()),
                 ("ended", Some(SessionPhase::Ended(o))) => o == O::Ended(Some(m())),
                 ("reconnecting", Some(SessionPhase::Reconnecting(msg))) => msg == "m",
-                ("awaiting_approval", Some(SessionPhase::AwaitingApproval)) => true,
+                ("awaiting_approval", Some(SessionPhase::AwaitingApproval(_))) => true,
                 ("retired", None) => true,
                 _ => panic!("phase code {code} names {name}"),
             };
@@ -1186,6 +1264,34 @@ mod tests {
         assert_eq!(Push::from_code(names.len() as u8), None);
         let (h, store) = model();
         assert!(apply_push(&h, &store, Push::Hosts, "not json").is_none());
+    }
+
+    /// A pad session push moves the card its command raised, `null` drops it, and a push under
+    /// another request moves nothing.
+    #[test]
+    fn a_pad_session_push_moves_its_own_card() {
+        use crate::{model::PadSessionStatus, PadSessionPhase};
+        let store = SnapshotStore::new(Settings::default(), Vec::new());
+        let h = crate::ConsoleHandles::new();
+        let sample = vectors()["pushes"]["pad_session"].clone();
+        let req: RequestKey = serde_json::from_value(sample["req"].clone()).unwrap();
+        h.console.put_pad_session(Some(PadSessionStatus {
+            req,
+            name: "Desk".into(),
+            phase: PadSessionPhase::Connecting,
+            sound: None,
+        }));
+        let push = |json: serde_json::Value| {
+            apply_push(&h, &store, Push::PadSession, &json.to_string()).expect("it parses");
+            let card = h.console.pad_session_unless(&None).flatten();
+            card.map(|p| p.phase)
+        };
+        let other = serde_json::json!({"req": {"host": "ab12", "epoch": 7}, "phase": null});
+        assert_eq!(push(other), Some(PadSessionPhase::Connecting));
+        let leave = Some("Hold Start and Select to leave.".to_string());
+        assert_eq!(push(sample.clone()), Some(PadSessionPhase::Live { leave }));
+        let ended = serde_json::json!({"req": sample["req"], "phase": null});
+        assert_eq!(push(ended), None);
     }
 
     /// A failed dial reads as core's outcome: a known refusal by its reason, a token this build

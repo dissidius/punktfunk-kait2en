@@ -39,6 +39,8 @@ export interface HostView {
   fp: string;
   /** What the host is advertising right now, if anything — what request access would pin. */
   advertisedFp: string;
+  /** The ML-DSA-87 fingerprint beside it; "" from an older host. */
+  advertisedPq: string;
   paired: boolean;
   online: boolean;
   /**
@@ -100,10 +102,12 @@ function samePin(a: string | undefined, b: string | undefined): boolean | null {
  * the fingerprints do, as `KnownHost::names` in pf-client-core: the fingerprint pair or the
  * ML-DSA-87 pair agreeing is a match, and a pair that disagrees with none agreeing is not. The
  * address decides only when neither pair has both sides: the other OS of a dual-boot box
- * answers at the same lease.
+ * answers at the same lease. A host only ever joined through an invite, whose `fp_hex` starts
+ * with `pq:`, is no advert's: anyone on the network may advertise its public pin.
  */
 export function advertMatchesSaved(a: DiscoveredHost, s: SavedHost): boolean {
   if (a.saved_id && s.id) return a.saved_id === s.id;
+  if (s.fp_hex.startsWith("pq:")) return false;
   const name = samePin(s.fp_hex, a.fp);
   const pin = samePin(s.pq_pin, a.pq);
   if (name || pin) return true;
@@ -153,6 +157,7 @@ export function mergeHosts(saved: SavedHost[], discovered: DiscoveredHost[]): Ho
       port: advert?.port ?? s.port,
       fp: s.fp_hex,
       advertisedFp: advert?.fp ?? "",
+      advertisedPq: advert?.pq ?? "",
       paired: s.paired,
       // The probe decides, not the advert: a suspending host sends no mDNS goodbye, so its
       // record lingers for up to 75 minutes — green pip, hidden Wake row, asleep machine.
@@ -180,6 +185,7 @@ export function mergeHosts(saved: SavedHost[], discovered: DiscoveredHost[]): Ho
       // No record, so nothing is pinned — whatever it advertises is an OFFER, not a pin.
       fp: "",
       advertisedFp: a.fp,
+      advertisedPq: a.pq ?? "",
       paired: false, // no record, so no pairing: an older CLI may still say otherwise
       online: true,
       wakeable: false, // no record, so no MAC

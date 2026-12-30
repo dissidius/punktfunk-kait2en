@@ -7,7 +7,7 @@ import XCTest
 
 final class ScreenOwnerTests: XCTestCase {
     private static let phases: [SessionPhase] = [
-        .idle, .connecting, .awaitingTrust(fingerprint: Data([1])), .streaming,
+        .idle, .connecting, .awaitingTrust(HostPins(name: Data([1]), pq: nil)), .streaming, .controlling,
     ]
 
     private func owner(
@@ -17,7 +17,8 @@ final class ScreenOwnerTests: XCTestCase {
     ) -> ScreenOwner {
         let connected: Bool
         switch phase {
-        case .idle, .connecting: connected = false
+        // `live` is a stream's connection, which a pad session has none of.
+        case .idle, .connecting, .controlling: connected = false
         case .awaitingTrust, .streaming: connected = true
         }
         return ScreenOwner.resolve(
@@ -29,7 +30,7 @@ final class ScreenOwnerTests: XCTestCase {
     /// A session lost at the trust prompt never hands its redial the host's fingerprint.
     func testALossAtTheTrustPromptPinsNothing() {
         let live = Data([7]), dialed = Data([9])
-        XCTAssertNil(SessionPhase.awaitingTrust(fingerprint: live).lossRedialPin(dialed: nil, live: live))
+        XCTAssertNil(SessionPhase.awaitingTrust(HostPins(name: live, pq: nil)).lossRedialPin(dialed: nil, live: live))
         XCTAssertEqual(SessionPhase.streaming.lossRedialPin(dialed: nil, live: live), live)
         XCTAssertEqual(SessionPhase.streaming.lossRedialPin(dialed: dialed, live: live), live)
         XCTAssertEqual(SessionPhase.connecting.lossRedialPin(dialed: dialed, live: live), dialed)
@@ -65,6 +66,15 @@ final class ScreenOwnerTests: XCTestCase {
         XCTAssertTrue(streaming.showsError)
     }
 
+    /// A pad session has its own screen: no home, no console, and the app says its errors.
+    func testAPadSessionTakesTheScreenFromBothHomes() {
+        for console in [false, true] {
+            let o = owner(console: console, .controlling, error: true)
+            XCTAssertFalse(o.showsHome || o.showsConsole || o.consoleOwnsScreen)
+            XCTAssertTrue(o.showsError)
+        }
+    }
+
     /// The launch hold keeps the console over the stream, which takes no input.
     func testTheLaunchHoldStaysOverTheStream() {
         let o = owner(.streaming, hold: true, error: true)
@@ -87,7 +97,7 @@ final class ScreenOwnerTests: XCTestCase {
 
     /// A trust card is the stream view's, so the hold gives way to it.
     func testTheHoldGivesWayToATrustCard() {
-        let o = owner(.awaitingTrust(fingerprint: Data([1])), hold: true, error: true)
+        let o = owner(.awaitingTrust(HostPins(name: Data([1]), pq: nil)), hold: true, error: true)
         XCTAssertFalse(o.consoleOwnsScreen)
         XCTAssertFalse(o.showsHome)
         XCTAssertFalse(o.streamTakesInput)
@@ -136,7 +146,7 @@ final class ScreenOwnerTests: XCTestCase {
             XCTAssertFalse(o.showsConsole, label)
         }
         if o.showsError { XCTAssertTrue(error && !o.consoleOwnsScreen, label) }
-        XCTAssertTrue(live || o.showsHome, "nothing mounted: \(label)")
+        XCTAssertTrue(live || phase == .controlling || o.showsHome, "nothing mounted: \(label)")
         XCTAssertEqual(o.showsConsole, console && o.showsHome, label)
         if trust { XCTAssertFalse(o.streamTakesInput || o.consoleOwnsScreen, label) }
         if hold { XCTAssertFalse(o.streamTakesInput, label) }

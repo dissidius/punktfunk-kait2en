@@ -27,8 +27,9 @@ object NativeBridge {
     /**
      * Connect as [ConnectRequest.toJson] describes. Returns an opaque session handle, or `0` on
      * failure ([nativeTakeLastError] says why). Pair with exactly one [nativeClose].
+     * [takeOver]: the player said yes to taking the profile from whoever uses it, for this dial.
      */
-    external fun nativeConnect(requestJson: String): Long
+    external fun nativeConnect(requestJson: String, takeOver: Boolean): Long
 
     /**
      * [nativeConnect] for a profile on a person's own account. [promptsUnlock]: this app asks for
@@ -39,6 +40,7 @@ object NativeBridge {
      */
     external fun nativeConnectWithUnlock(
         requestJson: String,
+        takeOver: Boolean,
         promptsUnlock: Boolean,
         kind: Int,
         secret: ByteArray?,
@@ -72,10 +74,24 @@ object NativeBridge {
     ): ByteArray?
 
     /**
-     * True while the dial [nativeConnect] is blocked on has been parked by the host for its
-     * operator's approval. The dial then waits for the verdict; show the approval wait.
+     * The device code to show while the host's operator decides about the [nativeConnect] or
+     * [nativeRequestAccess] in flight, `""` until the host asks and once [nativeCancelDial] ended
+     * it. The host lists this device under that code: show no other one, and none before.
      */
-    external fun nativeDialPending(): Boolean
+    external fun nativePendingCode(): String
+
+    /**
+     * Ends the [nativeConnect] or [nativeRequestAccess] in flight, which then fails with
+     * "timeout". `false` with none to end.
+     */
+    external fun nativeCancelDial(): Boolean
+
+    /**
+     * What the host on [handle] told this device as it let it in through an invite:
+     * `{"rejoin","host_name"}`, the token for the next join as 32 hex and the host's own name,
+     * which may be empty. Empty text for a connect without an invite. The token is a secret.
+     */
+    external fun nativeJoined(handle: Long): String
 
     /** 64-hex SHA-256 of the cert the host presented on [handle]; valid after a successful connect. */
     external fun nativeHostFingerprint(handle: Long): String
@@ -168,11 +184,18 @@ object NativeBridge {
     external fun nativeStartStatus(handle: Long): Int
 
     /**
-     * Run the SPAKE2 PIN ceremony, presenting [certPem]/[keyPem] and offering the ML-DSA-87
-     * identity [pqCertPem]/[pqKeyPem] when both are set. Returns the host's verified fingerprint
-     * (64-hex) to persist + pin, then, when the host answered the offer, ` 1 ` (pending) or ` 2 `
-     * (confirmed) and its ML-DSA-87 pin (64-hex): `parsePaired` reads it. `""` on failure (wrong
-     * PIN / MITM / unreachable). Blocking — call off the main thread.
+     * A whole video frame has arrived. It was received, not shown: under the console's launch hold
+     * there is no decoder. Poll it until it is true. Cheap; safe on the UI thread.
+     */
+    external fun nativeFrameArrived(handle: Long): Boolean
+
+    /**
+     * Run the SPAKE2 PIN ceremony on the ML-DSA-87 identity [pqCertPem]/[pqKeyPem], or on
+     * [certPem]/[keyPem], which a host may refuse, when that is empty. Returns the host's
+     * verified fingerprint (64-hex) to persist + pin, then ` 2 ` (confirmed) and its ML-DSA-87
+     * pin (64-hex): `parsePaired` reads it. `""` on failure (wrong PIN / MITM / unreachable), with
+     * the token `host-needs-update` for a host with no ML-DSA-87 certificate. Blocking — call off
+     * the main thread.
      */
     external fun nativePair(
         host: String,
@@ -187,9 +210,10 @@ object NativeBridge {
 
     /**
      * Ask for access with no PIN and wait (up to `pf_client_core::trust::REQUEST_ACCESS_TIMEOUT`)
-     * for the host's operator to approve. [pinHex] is the host's advertised fingerprint; a host
-     * that advertised none pairs by PIN, and `""` comes back for it at once. Otherwise returns
-     * what [nativePair] does, to persist as paired, or `""` with the cause in
+     * for the host's operator to approve; [nativePendingCode] has the code to show meanwhile.
+     * [pinHex] and [pqPinHex] are the advert's `fp` and `pq`, the second `""` when it has none; a
+     * host that advertised no `fp` pairs by PIN, and `""` comes back for it at once. Otherwise
+     * returns what [nativePair] does, to persist as paired, or `""` with the cause in
      * [nativeTakeLastError]. Never streams. Blocking — call off the main thread.
      */
     external fun nativeRequestAccess(
@@ -200,6 +224,7 @@ object NativeBridge {
         pqCertPem: String,
         pqKeyPem: String,
         pinHex: String,
+        pqPinHex: String,
         name: String,
     ): String
 
@@ -239,7 +264,7 @@ object NativeBridge {
         standard: Int,
     )
 
-    /** One `pf.display` line in the log ring above, as written: the displays and fold features. */
+    /** One `pf.display` line in the log ring above, as written: displays, sound outputs, fold features. */
     external fun nativeLogDisplay(line: String)
 
     /**
@@ -336,9 +361,11 @@ object NativeBridge {
 
     /**
      * `method path` with [body] over the host's stream port as this device, refusing any host
-     * but [pinHex]. An empty [contentType] sends none. The reply as two bytes of big-endian
-     * status, then its body; null when the port carried nothing, so HTTPS may. One connection
-     * per host serves every call. Blocking; never on the main thread.
+     * but [pinHex]. The identity is the ML-DSA-87 one, and [pinHex] the host's saved ML-DSA-87
+     * pin, else its P-256 one. An empty [contentType] sends none. The reply as two bytes of
+     * big-endian status, then its body; `[0, 1]` when the host has no ML-DSA-87 certificate and
+     * needs an update; null when the port carried nothing, so HTTPS may. One connection per host
+     * serves every call. Blocking; never on the main thread.
      */
     external fun nativeMgmtRequest(
         host: String,
@@ -356,8 +383,9 @@ object NativeBridge {
     /**
      * [nativeMgmtRequest]'s arguments, sent over HTTPS to the host's management port on core's
      * pinned TLS, which Android's own has no ML-DSA-87 certificates to match. The reply as two
-     * bytes of big-endian status, then its body; `[0, 0]` when the host is not the pinned one;
-     * null when it did not answer. At most four calls to one host run at once, and the rest wait.
+     * bytes of big-endian status, then its body; `[0, 1]` as there; `[0, 0]` when the host is not
+     * the pinned one, or moved to ML-DSA-87 while [pinHex] is its P-256 pin, so the device pairs
+     * again; null when it did not answer. At most four calls to one host run at once, and the rest wait.
      * Blocking; never on the main thread.
      */
     external fun nativeHttpsRequest(
@@ -453,6 +481,13 @@ object NativeBridge {
      * [nativeStartAudio]). Cheap (one atomic store); UI-safe.
      */
     external fun nativeSetLowLatencyMode(enabled: Boolean)
+
+    /**
+     * The "Low-latency audio" switch, for every output native opens from now on: a session's,
+     * the rate check inside [nativeConnect] and the console's sounds. Off, stereo plays through
+     * the system mixer, as surround always does. One atomic store, safe on the main thread.
+     */
+    external fun nativeSetLowLatencyAudio(enabled: Boolean)
 
     /**
      * The MediaCodec MIME the host resolved for this session (`"video/hevc"` / `"video/avc"` /
@@ -610,9 +645,9 @@ object NativeBridge {
     external fun nativeVideoNoPicture(handle: Long): Int
 
     /**
-     * The background keep-alive's video drain: pop access units and discard them while no decode
-     * thread runs. Without it the frame queue stands, the client jumps to live and asks the host
-     * for a keyframe every two seconds for as long as the app is away. Idempotent; no-op on `0`.
+     * The video drain of a stream that is off screen, for while no decode thread runs: ask the
+     * host to send no video, then pop and discard what an older host sends all the same. The pause
+     * ends when the next [nativeStartVideo] has its decoder up. Idempotent; no-op on `0`.
      */
     external fun nativeVideoDrain(handle: Long, on: Boolean)
 
@@ -621,7 +656,8 @@ object NativeBridge {
      * 2 Normal, 3 Detailed) in the Advanced vocabulary when [advanced]: one `<role>\t<text>` per
      * line, or `null` when no decode thread runs. [panelHz] is the rate this app may render at and
      * [panelModeHz] the panel's active mode (0 = unknown); [preset] closes the first line. Poll
-     * ~1 Hz; each call closes the window.
+     * ~1 Hz; each call closes the window and keeps it for [nativeVideoStatsPanel] and
+     * [nativeVideoStatsSample].
      */
     external fun nativeVideoStatsLines(
         handle: Long,
@@ -631,6 +667,19 @@ object NativeBridge {
         panelModeHz: Float,
         preset: String?,
     ): String?
+
+    /**
+     * The window [nativeVideoStatsLines] closed last as a structure to lay out, for [tier] and
+     * [advanced] as there: the records `hud::encode_panel` of the core describes. `null` before the
+     * first window and at Off. A copy; it never closes a window.
+     */
+    external fun nativeVideoStatsPanel(handle: Long, tier: Int, advanced: Boolean): String?
+
+    /**
+     * The charge of the device this app runs on, for the overlay: [percent] 0 to 100, negative when
+     * it has no battery, and whether it is [onPower], also when full. Holds until the next call.
+     */
+    external fun nativeSetDeviceBattery(handle: Long, percent: Int, onPower: Boolean)
 
     /**
      * Gate per-frame stats sampling on the HUD being visible: while disabled the decode thread
@@ -683,15 +732,36 @@ object NativeBridge {
      * HAL's game-audio routing. No-op if already started. Best-effort — a failure leaves video
      * streaming.
      *
-     * [isTv] steers the AAudio open ladder: a TV box starts at Shared rather than betting the
-     * audio plane on an Exclusive/MMAP path whose routing we cannot verify from inside the
-     * process. Passed from `FEATURE_LEANBACK` (same source as [nativeStartVideo]) because the
-     * native side's own `ro.build.characteristics` check is not answered by every TV device.
+     * [isTv] steers the AAudio open ladder: a TV never asks for Exclusive. Which output stereo
+     * plays on is [nativeSetLowLatencyAudio]'s. Passed from `FEATURE_LEANBACK` (same source as
+     * [nativeStartVideo]) because the native side's own `ro.build.characteristics` check is not
+     * answered by every TV device.
      */
     external fun nativeStartAudio(handle: Long, lowLatencyMode: Boolean, isTv: Boolean)
 
+    /**
+     * Find out with silence, once per app start, whether the output really plays lossless surround
+     * in more than 16 bits; sessions then open in what works. Returns at once. [channels] is the
+     * setting, the rest as in [nativeStartAudio].
+     */
+    external fun nativeTestSurround(channels: Int, lowLatencyMode: Boolean, isTv: Boolean)
+
     /** Stop + join the audio thread and close AAudio, without closing the session. No-op on `0`. */
     external fun nativeStopAudio(handle: Long)
+
+    /**
+     * Whether this is a pad session whose host sends its sound when asked ([nativeRequestAudio]).
+     * Settled at the handshake. False in a stream, toward an older host or on a `0` handle.
+     */
+    external fun nativeTakesAudioAsks(handle: Long): Boolean
+
+    /**
+     * Ask a pad session's host to send its sound, or with false to stop. Its own speakers keep
+     * playing. Ask before [nativeStartAudio] and tell it to stop after [nativeStopAudio]: an ask
+     * drops the packets an earlier playback left behind. False = nothing was asked, because the
+     * host takes no ask or the session is over. UI-safe.
+     */
+    external fun nativeRequestAudio(handle: Long, wanted: Boolean): Boolean
 
     /**
      * Start mic uplink: AAudio input → Opus (48 kHz mono, 10 ms) → host (`send_mic` / 0xCB), all in
@@ -772,14 +842,14 @@ object NativeBridge {
 
     /**
      * Start pad audio for a Bluetooth DualSense on wire pad [pad]: its native renderer hands every
-     * output report to [link]. Declares the pad's render capability as [nativeStartPadAudio] does,
+     * output report to [link]'s `write`. Declares the pad's render capability as [nativeStartPadAudio] does,
      * and [nativeStopPadAudio] ends it. False when there is nothing to render or another pad's
      * renderer runs.
      */
     external fun nativeStartPadAudioBt(
         handle: Long,
         pad: Int,
-        link: DsBluetooth.Link,
+        link: DsBtPad,
         haptics: Boolean,
         speaker: Boolean,
     ): Boolean
@@ -821,6 +891,29 @@ object NativeBridge {
      * the main thread. Returns sample frames written, or negative on failure.
      */
     external fun nativePadAudioSelfTest(fd: Int, seconds: Int, hz: Int): Int
+
+    /**
+     * Open a wired DualSense for the console's cues. False when its audio stream does not open. The
+     * connection behind [fd] is this call's alone and stays open until [nativePadCuesClose]
+     * returns. [FeelPlayer]'s thread is the one caller of this and the next three.
+     */
+    external fun nativePadCuesOpen(fd: Int): Boolean
+
+    /**
+     * Open a Bluetooth DualSense for the console's cues, whose reports go out through [pad]. It
+     * writes nothing until a cue plays.
+     */
+    external fun nativePadCuesOpenBt(pad: DsBtPad): Boolean
+
+    /**
+     * Play the cue named [key] ([Feel.key]) on that pad in place of the one still playing: on its
+     * voice coils with [coils], on its speaker at [speakerPercent]. With neither, the pad falls
+     * silent. False when nothing plays it: no pad is open, or it has gone.
+     */
+    external fun nativePadCue(key: String, coils: Boolean, speakerPercent: Int): Boolean
+
+    /** Close that pad and join the thread that drives it. */
+    external fun nativePadCuesClose()
 
     /**
      * Is a mic capture actually RUNNING — i.e. did [nativeStartMic] open a stream, and has
@@ -1055,6 +1148,27 @@ object NativeBridge {
      */
     external fun nativeNextClip(handle: Long): String?
 
+    // ---- File sends: the app opens what a person picked, the core sends it ----
+
+    /** `0` when this session may send files, else the `FILE_*` status that says why not. */
+    external fun nativeFileGate(handle: Long): Int
+
+    /**
+     * Send the files of [picked], a line `<fd>:<name>` each. The descriptors are the native
+     * side's from here on, whatever it returns: the send's id, or -1 when none started.
+     */
+    external fun nativeSendFiles(handle: Long, picked: String): Int
+
+    /** Stop the send [send]. Its `ended` line follows; files that landed stay. */
+    external fun nativeCancelFiles(handle: Long, send: Int)
+
+    /**
+     * The next event of this session's sends, or null when there is none. Never blocks.
+     * `progress:<send>:<sent>:<total>` · `ended:<send>:<end>:<items>:<n>:<first><folder>`,
+     * where `<n>` counts the chars of `<first>`.
+     */
+    external fun nativeNextFile(handle: Long): String?
+
     // ---- Gamepad: each controller forwarded on its own wire pad index (0..15, low byte of flags) ----
     // The pad index is assigned per Android device by GamepadRouter. The core folds the
     // per-transition events into seq'd GamepadState snapshots keyed on this index and owns the
@@ -1131,6 +1245,12 @@ object NativeBridge {
     external fun nativePlayers(event: String): String
 
     /**
+     * A `punktfunk://` link's fields as JSON, or why it was refused
+     * ([io.unom.punktfunk.kit.link.DeepLinks.read]); null when [url] is no valid text.
+     */
+    external fun nativeParseLink(url: String): String?
+
+    /**
      * One raw HID input report from a client-captured controller (the as-is Steam Controller 2
      * passthrough), forwarded verbatim on the rich-input plane. [buf] is a DIRECT ByteBuffer whose
      * first [len] bytes are the report, id byte first (0x42/0x45/0x47 state, 0x43 battery, …);
@@ -1199,6 +1319,13 @@ object NativeBridge {
         accelZ: Int,
     )
 
+    /**
+     * A client-captured controller's own [battery] in percent and its [PadStatus] flags
+     * (`RichInput::PadStatus`), which the host's virtual pad reports as its own. Send on change
+     * and again every 15 s: a datagram can be lost ([PadStatusGate]).
+     */
+    external fun nativeSendPadStatus(handle: Long, pad: Int, battery: Int, flags: Int)
+
     // ---- Host→client gamepad feedback: Rust pulls block ~100ms, Kotlin renders (see GamepadFeedback) ----
 
     /**
@@ -1248,9 +1375,13 @@ object NativeBridge {
      * presets: [{id, name, overrides}], known_hosts: <KnownHosts>, entry: {} | {"library":
      * <HostRow>}, …}`; `CreateOptions` in `crates/client/pf-console-ui/src/bridge.rs` lists the
      * rest. Returns a handle (its render thread parked until a surface arrives), or `0` on a bad
-     * options document. EGL/Skia failures arrive later as a `{"dead": …}` event.
+     * options document. EGL/Skia failures arrive later as a `{"dead": …}` event. [assets] holds
+     * the menu's sound fonts.
      */
-    external fun nativeConsoleCreate(optionsJson: String): Long
+    external fun nativeConsoleCreate(
+        optionsJson: String,
+        assets: android.content.res.AssetManager,
+    ): Long
 
     /** The SurfaceView's surface is up. */
     external fun nativeConsoleSurfaceCreated(handle: Long, surface: android.view.Surface)
@@ -1359,16 +1490,27 @@ object NativeBridge {
         const val DEVICE_CODE = 24
         const val DIAL_END = 25
         const val SEAT_WAKE = 26
+        const val PAD_SESSION = 27
+        const val FIRST_PICTURE = 28
     }
 
     /**
-     * Block until the next event: `{"action": <OverlayAction>}`, `{"pulse": "move" | "confirm" |
-     * "boundary"}`, `{"editing": bool}`, `{"edit_text": <EditField>}`,
+     * Block until the next event: `{"action": <OverlayAction>}`, `{"feel": <cue>}` ([Feel.from]
+     * reads it), `{"editing": bool}`, `{"edit_text": <EditField>}`,
      * `{"announce": "<focused row>"}` (speak it), `{"settings": <Settings>}` (persist it),
      * `{"cmds": [<ConsoleCmd>]}` (run them), `{"gles": 2 | 3}`, `{"dead": "<why>"}`. `""` for an
      * unknown handle. Call from a thread of its own.
      */
     external fun nativeConsoleNextEvent(handle: Long): String
+
+    /** The cue named [key] ([Feel.key]) for two voice coils: interleaved stereo PCM at [rate] Hz. */
+    external fun nativeFeelCoils(key: String, rate: Int): ShortArray
+
+    /**
+     * The cue named [key] ([Feel.key]) as a Steam pad's pulse trains, five numbers each: the start
+     * in ms, the side (0 left, 1 right, 2 both), µs on, µs off, the count.
+     */
+    external fun nativeFeelPulses(key: String): IntArray
 
     /** One title's poster, encoded (JPEG/PNG bytes). */
     external fun nativeConsoleLibraryArt(handle: Long, id: String, bytes: ByteArray)

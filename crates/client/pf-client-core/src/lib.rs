@@ -42,15 +42,18 @@ pub mod gamepad;
 // The advert fold and the saved-host match, without mDNS, so every target folds the same way.
 #[cfg(portable)]
 pub mod host_list;
-// The pad decisions without SDL (routing, feedback, DualSense packets), so their tests run on the Mac too.
+// The pad decisions without SDL (routing, feedback, menu cues), so their tests run on the Mac too.
 #[cfg(all(test, target_vendor = "apple"))]
 #[path = "gamepad"]
 mod gamepad {
-    mod ds5;
+    mod cue;
     mod feedback;
     mod numbers;
     mod route;
 }
+// Raw DualSense effects packets, for every client whose pads are SDL's.
+#[cfg(portable)]
+pub mod ds5;
 // Player numbers on controllers: the rules every pad stack shares, and the remembered order.
 #[cfg(portable)]
 pub mod players;
@@ -60,6 +63,8 @@ pub mod sides;
 // Menu-event synthesizer and pad descriptors. Desktop `gamepad` re-exports them; Android feeds the same synthesizer from Kotlin samples (`design/android-skia-console-port.md`).
 #[cfg(portable)]
 pub mod menu_nav;
+#[cfg(portable)]
+pub mod menu_sound;
 // Audio-format vocabulary (`session` re-exports). Split out so the platform-bound modules stay platform-bound.
 #[cfg(portable)]
 pub mod audio_format;
@@ -86,6 +91,9 @@ pub mod library_cache;
 pub mod art_cache;
 /// A network check's findings in words, for every shell.
 pub mod findings;
+// A file send in words: why one can't start, how far it is, how it ended.
+#[cfg(all(portable, not(target_family = "wasm")))]
+pub mod file_send;
 // Host power actions (`design/host-actions.md`). Android gets the row type and labels; ureq needs `fetch` (Android uses OkHttp).
 #[cfg(portable)]
 pub mod host_actions;
@@ -111,6 +119,9 @@ pub mod connect;
 // Connect plans, the session spawn + stdout contract, the blocking wake (`design/client-architecture-split.md`). Re-exports `connect`.
 #[cfg(desktop)]
 pub mod orchestrate;
+// What a parent writes to a running session's stdin, and the session's answers.
+#[cfg(desktop)]
+pub mod session_control;
 // Session grant snapshot, overlay chip, and AccessUpdate toast (`design/per-client-access.md`).
 // Presentation only; Apple/Android mirror the rules.
 #[cfg(fetch)]
@@ -142,6 +153,9 @@ pub mod shortcuts;
 // A Switch Pro's rumble reports from the host, paced for SDL's effect call.
 #[cfg(portable)]
 pub mod switch_rumble;
+// The console's haptic cues: how each one feels, and a renderer per kind of actuator.
+#[cfg(portable)]
+pub mod haptics;
 // DualSense voice-coil + speaker on the pad's 4-ch device (0xD1 plane): correlation, per-session renderer, tier-A registry the gamepad worker feeds.
 #[cfg(desktop)]
 pub mod pad_audio;
@@ -154,6 +168,9 @@ mod sc2_capture;
 // Override catalog + connect-time resolver (`design/client-settings-profiles.md`). Bindings live on `trust`'s host records.
 #[cfg(portable)]
 pub mod presets;
+// A pad session's dial: this device as a controller for a host, with no picture.
+#[cfg(desktop)]
+pub mod pad_session;
 #[cfg(desktop)]
 pub mod session;
 // The `Settings` model and the preset resolver; `trust` re-exports them.
@@ -177,6 +194,13 @@ pub mod hide;
 // The unlock of a profile on a person's own account: prompt, device key, refusal.
 #[cfg(portable)]
 pub mod unlock;
+// Terminal unlock prompt for `--as` on Linux, shared by `punktfunk` and `punktfunk-session`.
+#[cfg(desktop)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only Linux prompts")
+)]
+pub mod unlock_prompt;
 // The `host_sort` / `host_grouping` order every shell on a device shares.
 #[cfg(portable)]
 pub mod host_order;
@@ -205,10 +229,14 @@ pub use pf_client_video::video_pyrowave;
 #[cfg(all(desktop, target_os = "linux"))]
 pub use pf_client_video::video_vaapi_native;
 #[cfg(any(desktop, all(feature = "d3d11va", windows)))]
-pub use pf_client_video::{video_color, video_csc_spv, video_types, video_vk};
+pub use pf_client_video::{video_color, video_csc_spv, video_types, video_upscale, video_vk};
 #[cfg(all(feature = "d3d11va", windows))]
 pub use pf_client_video::{video_d3d11, video_d3d11_native};
 
+#[cfg(all(desktop, target_os = "linux"))]
+pub mod nvidia_flatpak;
+#[cfg(all(desktop, target_os = "linux"))]
+pub mod screen_hold;
 #[cfg(all(desktop, target_os = "linux"))]
 pub mod wifi_lock;
 pub mod wol;

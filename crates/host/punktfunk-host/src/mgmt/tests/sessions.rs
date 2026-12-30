@@ -92,6 +92,50 @@ async fn the_last_session_route_answers_before_and_after_a_session() {
     assert!(mine.get("frames_sent").is_none(), "{mine}");
 }
 
+/// A pad session is listed under `controllers`, never as a session, and the per-session stop
+/// ends it by its id.
+#[tokio::test]
+async fn a_pad_session_is_listed_apart_and_stops_by_its_id() {
+    use crate::session_status::pads;
+    let _serial = crate::session_status::tests::REGISTRY.lock().await;
+    let app = test_app(test_state(), None);
+    let life = crate::lifecycle::Lifecycle::new();
+    let controls = crate::session_status::SessionControls::open();
+    let gamepad = punktfunk_core::quic::GRANT_GAMEPAD;
+    controls.grants.store(gamepad, Ordering::Relaxed);
+    let id = crate::session_status::next_id();
+    let _listed = pads::register(pads::PadSession {
+        id,
+        life: life.clone(),
+        controls,
+        client: "aabbccddeeff".into(),
+        client_name: Some("Phone".into()),
+        plane: crate::events::Plane::Native,
+        started: std::time::Instant::now(),
+    });
+
+    let (status, body) = send(&app, get_req("/api/v1/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    let row = body["controllers"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("pad session {id} is listed: {body}"));
+    assert_eq!(row["client_name"], "Phone");
+    assert_eq!(row["access_level"], "controller");
+    let sessions = body["sessions"].as_array().expect("a list");
+    assert!(sessions.iter().all(|s| s["id"] != id), "no session: {body}");
+    assert_eq!(body["active_sessions"], sessions.len());
+
+    let del = axum::http::Request::delete(format!("/api/v1/session/{id}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, del).await.0, StatusCode::NO_CONTENT);
+    let stopped = crate::events::SessionEndReason::StoppedByOperator;
+    assert_eq!(life.reason(), Some(stopped));
+}
+
 /// With two clients on one host, stopping one leaves the other streaming, and the id-less
 /// `DELETE /session` takes both.
 #[tokio::test]
@@ -506,6 +550,7 @@ async fn status_reflects_runtime_state() {
         host_audio: false,
         peer_ip: None,
         owner_fp: None,
+        gamepad: Default::default(),
     });
     state.gs.streaming.store(true, Ordering::SeqCst);
 
@@ -514,6 +559,33 @@ async fn status_reflects_runtime_state() {
     assert_eq!(body["session"]["width"], 2560);
     assert_eq!(body["session"]["fps"], 120);
     assert!(!body.to_string().contains("gcm"));
+}
+
+/// A launcher still opening reads `launching`, which holds a client's cover over the stream. The
+/// host can't end a launcher, so not even the operator is offered it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_launcher_that_is_opening_is_not_offered_to_end() {
+    use crate::gamelease::{LauncherWindows, WindowSource};
+    let _serial = crate::session_status::tests::REGISTRY.lock().await;
+    let app = test_app(test_state(), None);
+    for launcher in [true, false] {
+        let mut req = crate::gamelease::tests::req("steam:ui", Default::default(), true);
+        req.launcher = launcher;
+        req.window = LauncherWindows::never()
+            .filter(|_| launcher)
+            .map(WindowSource::Launcher);
+        let lease = crate::gamelease::open(req, Box::new(|| {}));
+        let _session = crate::session_status::register(crate::session_status::Registration {
+            game: Some(lease.shared()),
+            ..crate::session_status::Registration::fake("test-client")
+        });
+        let (_, body) = send(&app, get_req("/api/v1/status")).await;
+        let row = &body["games"][0];
+        let state = if launcher { "launching" } else { "running" };
+        assert_eq!(row["state"], state, "{row}");
+        assert_eq!(row["endable"] == true, !launcher, "{row}");
+    }
 }
 
 #[tokio::test]
@@ -534,6 +606,7 @@ async fn stop_session_clears_runtime_state() {
         host_audio: false,
         peer_ip: None,
         owner_fp: None,
+        gamepad: Default::default(),
     });
     // A Moonlight row, and a stand-in for its video loop: the loop ends as `host_ended` the
     // moment `streaming` drops, so the stop's own reason must already be set by then.
@@ -593,6 +666,35 @@ async fn stop_session_for_power_closes_as_power() {
     assert!(closing.has_changed().unwrap() && later.has_changed().unwrap());
     assert!(*later.borrow_and_update(), "the second stop closes typed");
     crate::power::set_closing(false);
+}
+
+/// A door taking a seat over for another device ends the seat host's sessions as taken, not
+/// as a quit: the desktop and its game stay for the device taking over. A controller's session
+/// goes on: it holds no screen.
+#[tokio::test]
+async fn stop_session_for_a_take_over_ends_as_stolen() {
+    use crate::events::SessionEndReason;
+    use crate::session_status::pads;
+    let _registry = crate::session_status::tests::REGISTRY.lock().await;
+    let app = test_app(test_state(), None);
+    let (_g, live) = crate::session_status::tests::fake_session("aabbccddeeff");
+    let pad = crate::lifecycle::Lifecycle::new();
+    let _pad = pads::register(pads::PadSession {
+        id: crate::session_status::next_id(),
+        life: pad.clone(),
+        controls: crate::session_status::SessionControls::open(),
+        client: "112233445566".into(),
+        client_name: None,
+        plane: crate::events::Plane::Native,
+        started: std::time::Instant::now(),
+    });
+    let del = axum::http::Request::delete("/api/v1/session?reason=taken&by=c0ffee")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, del).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(live.reason(), Some(SessionEndReason::Stolen));
+    assert!(!live.quit_flag().load(Ordering::SeqCst));
+    assert_eq!(pad.reason(), None, "the controller stays");
 }
 
 /// A paired device with the launch grant, and its call from this machine: the rest of the

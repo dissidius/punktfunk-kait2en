@@ -34,6 +34,7 @@ use punktfunk_core::quic::GrantClass;
 mod abr_share;
 mod audio_policy;
 mod games;
+pub(crate) mod pads;
 pub use abr_share::{share_for, AbrShare};
 pub use audio_policy::{apply_audio_policy, AudioSessions};
 #[cfg(feature = "gamestream")]
@@ -316,8 +317,14 @@ pub struct SessionCounters {
     /// Per-minute link health ([`crate::link_health`]). Drained by the control task, not by
     /// the summary: these are window deltas, the rest of this block is session totals.
     pub link: crate::link_health::LinkCounters,
+    /// Per-minute encoder quantizer histogram ([`crate::telemetry::encoder_qp`]). Drained by
+    /// the control task beside `link`.
+    pub encoder_qp: crate::telemetry::encoder_qp::QpCounters,
     /// What the shared-path governor reads and writes for this session.
     pub share: AbrShare,
+    /// The device that took this session's place, by fingerprint, `None` within for one that
+    /// has none. Set before the session ends, so its close can name that device.
+    pub taken_by: OnceLock<Option<String>>,
 }
 
 impl SessionCounters {
@@ -333,6 +340,7 @@ impl SessionCounters {
         ] {
             c.store(0, Ordering::Relaxed);
         }
+        self.encoder_qp.reset();
     }
 
     /// One motion arrival. `stalled` is [`crate::native::motion_cadence`]'s own verdict, so
@@ -453,6 +461,8 @@ pub struct SessionSnapshot {
     pub hdr: bool,
     /// Sharing another session's display rather than owning one.
     pub join: bool,
+    /// The description of the host monitor it streams. `None` = a virtual display.
+    pub monitor: Option<String>,
     pub muted: bool,
     /// Live `GRANT_*` mask, after any per-session re-point.
     pub grants: u32,
@@ -503,7 +513,8 @@ fn with_session<T>(id: u64, f: impl FnOnce(&LiveSession) -> T) -> Option<T> {
     registry().iter().find(|s| s.id == id).map(f)
 }
 
-fn next_id() -> u64 {
+/// The next session id. A pad session takes its id here too, so one id names one session.
+pub(crate) fn next_id() -> u64 {
     static ID: AtomicU64 = AtomicU64::new(1);
     ID.fetch_add(1, Ordering::Relaxed)
 }
@@ -833,6 +844,7 @@ pub fn snapshot() -> Vec<SessionSnapshot> {
                 client: s.client.clone(),
                 hdr: s.hdr,
                 join: s.join,
+                monitor: crate::vdisplay::streamed_to(s.controls.fingerprint.as_deref()),
                 muted: s.controls.muted.load(Ordering::SeqCst),
                 grants: s.controls.grants.load(Ordering::Relaxed),
                 uptime_s: s.started.elapsed().as_secs(),
@@ -880,9 +892,11 @@ pub(crate) fn session_client_label(
 ///
 /// Match is the registry client label: the fingerprint's 12-hex prefix.
 /// An anonymous/TOFU session carries an IP label and never matches.
-/// Returns how many sessions were signalled.
+/// Returns how many sessions were signalled, the device's pad sessions among them.
 pub fn stop_by_fingerprint(fp_hex: &str) -> usize {
-    let mut n = 0;
+    let mut n = pads::end(SessionEndReason::StoppedByOperator, |s| {
+        is_client(&s.client, fp_hex)
+    });
     for s in registry().iter() {
         if s.client.len() == 12 && fp_hex.starts_with(s.client.as_str()) {
             s.life.end(SessionEndReason::StoppedByOperator);
@@ -904,6 +918,14 @@ pub fn is_client(label: &str, fp_hex: &str) -> bool {
 /// while someone else is streaming. An anonymous session always counts.
 pub fn other_client_live(fp_hex: &str) -> bool {
     registry().iter().any(|s| !is_client(&s.client, fp_hex))
+}
+
+/// Whether a device other than `fp_hex` streams as `profile` now.
+pub fn other_device_plays_as(profile: &str, fp_hex: Option<&str>) -> bool {
+    registry().iter().any(|s| {
+        (s.controls.profile.as_ref()).is_some_and(|p| p.id == profile)
+            && s.controls.fingerprint.as_deref() != fp_hex
+    })
 }
 
 /// Whether `fp_hex` owns a live session: its own display, not a join onto another's.
@@ -928,6 +950,27 @@ pub fn stolen(stops: &[Arc<AtomicBool>]) {
     }
 }
 
+/// [`stolen`] for device `by` ([`SessionCounters::taken_by`]).
+pub fn taken(stops: &[Arc<AtomicBool>], by: Option<&str>) {
+    for s in registry()
+        .iter()
+        .filter(|s| stops.iter().any(|v| Arc::ptr_eq(v, s.life.stop_flag())))
+    {
+        let _ = s.counters.taken_by.set(by.map(str::to_owned));
+    }
+    stolen(stops);
+}
+
+/// [`taken`] for every live session: a door gave this seat to device `by`
+/// (`DELETE /session?reason=taken`). A pad session holds no screen and stays.
+pub fn take_all(by: Option<&str>) {
+    let stops: Vec<_> = registry()
+        .iter()
+        .map(|s| Arc::clone(s.life.stop_flag()))
+        .collect();
+    taken(&stops, by);
+}
+
 /// End every session on `plane` for `why`, for a plane whose one session has no per-session
 /// flag (compat). Called before that plane's own teardown, so `why` is the reason its
 /// summary keeps.
@@ -941,17 +984,19 @@ pub fn end_on(plane: crate::events::Plane, why: SessionEndReason) {
 ///
 /// A deliberate end, like a client's own Stop: the display skips keep-alive linger and
 /// end-game-on-session-end sees intent. The summary says `stopped_by_operator`; the
-/// client only ever sees `host_ended`.
+/// client only ever sees `host_ended`. Pad sessions end with them.
 pub fn stop_all_quit() {
+    pads::end(SessionEndReason::StoppedByOperator, |_| true);
     for s in registry().iter() {
         s.life.end(SessionEndReason::StoppedByOperator);
     }
 }
 
-/// Tear down ONE live session deliberately (`DELETE /session/{id}`).
+/// Tear down ONE live session or pad session deliberately (`DELETE /session/{id}`).
 /// `false` = no such session. The same end as [`stop_all_quit`].
 pub fn stop_quit(id: u64) -> bool {
     with_session(id, |s| s.life.end(SessionEndReason::StoppedByOperator)).is_some()
+        || pads::end(SessionEndReason::StoppedByOperator, |s| s.id == id) != 0
 }
 
 /// Force a keyframe on ONE live session (`POST /session/{id}/idr`).
@@ -967,10 +1012,10 @@ pub fn has_native_lanes(id: u64) -> Option<bool> {
     with_session(id, |s| s.plane != crate::events::Plane::Gamestream)
 }
 
-/// This session's management handles, cloned out so the caller acts without the
-/// registry lock. `None` = no such session (the routes' 404).
+/// This session's management handles, or this pad session's, cloned out so the caller acts
+/// without the registry lock. `None` = no such session (the routes' 404).
 pub fn controls(id: u64) -> Option<SessionControls> {
-    with_session(id, |s| s.controls.clone())
+    with_session(id, |s| s.controls.clone()).or_else(|| pads::controls(id))
 }
 
 /// Force a keyframe on every live session (`POST /session/idr`).
@@ -1089,7 +1134,7 @@ pub(crate) mod tests {
         (guard, life)
     }
 
-    fn fake_session(client: &str) -> (LiveSessionGuard, Lifecycle) {
+    pub(crate) fn fake_session(client: &str) -> (LiveSessionGuard, Lifecycle) {
         fake_session_with(
             client,
             Lifecycle::new(),
@@ -1267,6 +1312,25 @@ pub(crate) mod tests {
             "a steal is a drop, not a quit"
         );
         assert!(!other.stopping());
+    }
+
+    /// A take-over ends every session the way a steal ends its victims: as `stolen`, with the
+    /// display left to linger for the device taking over, which each close can name.
+    #[test]
+    fn a_take_over_ends_every_session_as_stolen() {
+        let _registry = registry_lock();
+        let counters = Arc::new(SessionCounters::default());
+        let (_g1, one) = fake_session_with("aabbccddeeff", Lifecycle::new(), Arc::clone(&counters));
+        let (_g2, two) = fake_session("112233445566");
+        take_all(Some("c0ffee"));
+        assert_eq!(counters.taken_by.get(), Some(&Some("c0ffee".to_string())));
+        for s in [&one, &two] {
+            assert_eq!(s.reason(), Some(SessionEndReason::Stolen));
+            assert!(
+                !s.quit_flag().load(Ordering::SeqCst),
+                "a take-over is not a quit"
+            );
+        }
     }
 
     /// The compat plane keeps one session and no per-session flag in admission, so a steal

@@ -71,6 +71,7 @@ pub fn push(
     findings.set_visible(false);
     let buttons = gtk::Box::builder()
         .spacing(12)
+        .margin_top(12)
         .halign(gtk::Align::Center)
         .build();
 
@@ -116,9 +117,7 @@ pub fn push(
                 canned(progress)
             } else {
                 pf_client_core::speed::run_network_check_with(
-                    &req.host.addr,
-                    req.host.port,
-                    req.host.pin(),
+                    &req.host,
                     identity,
                     pf_client_core::video::decodable_codecs(),
                     progress,

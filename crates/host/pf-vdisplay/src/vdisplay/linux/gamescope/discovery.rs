@@ -45,6 +45,11 @@ pub(crate) enum SteamGameWatch {
 
 /// `None` unless the first token is `steam` and a `steam://rungameid/<digits>` URI is present.
 pub(crate) fn steam_appid_from_launch(cmd: &str) -> Option<u32> {
+    gameid_from_launch(cmd)?.try_into().ok()
+}
+
+/// The `rungameid` value of a Steam launch: a store title's app id, or a shortcut's 64-bit id.
+fn gameid_from_launch(cmd: &str) -> Option<u64> {
     if cmd.split_whitespace().next() != Some("steam") {
         return None;
     }
@@ -135,16 +140,17 @@ fn root_atoms(display: &str) -> Option<(x11rb::rust_connection::RustConnection, 
     Some((conn, root))
 }
 
-/// One `CARDINAL` list from `display`'s root window. `None` once the display is gone.
+/// One `CARDINAL` list from `display`'s root window, its first 96 values: room for the 32 windows
+/// of [`focusable`]. `None` once the display is gone.
 fn root_cardinals(display: &str, name: &[u8]) -> Option<Vec<u32>> {
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
     let (conn, root) = root_atoms(display)?;
     let atom = conn.intern_atom(true, name).ok()?.reply().ok()?.atom;
     if atom == 0 {
-        return None; // never interned: this gamescope is not in --steam mode
+        return None; // never interned: this gamescope does not publish it
     }
     let prop = conn
-        .get_property(false, root, atom, AtomEnum::CARDINAL, 0, 16)
+        .get_property(false, root, atom, AtomEnum::CARDINAL, 0, 96)
         .ok()?
         .reply()
         .ok()?;
@@ -162,7 +168,7 @@ fn focused_app(display: &str) -> Option<u32> {
 /// it within a second of the game process going. The list also carries ids no game is running,
 /// so this only decides *going away* for an appid already seen focused.
 fn baselayer_has(display: &str, appid: u32) -> bool {
-    root_cardinals(display, b"GAMESCOPECTRL_BASELAYER_APPID").is_some_and(|v| v.contains(&appid))
+    root_cardinals(display, SHOWN_APPS).is_some_and(|v| v.contains(&appid))
 }
 
 /// Steam owns the box's own session: it is gamescope, a root of it carries Steam's baselayer
@@ -172,9 +178,9 @@ pub(crate) fn steam_owns_desk() -> bool {
     owns_desk(
         crate::detect_active_session().kind,
         || {
-            xwayland_cursor_targets(None).iter().any(|(display, _)| {
-                root_cardinals(display, b"GAMESCOPECTRL_BASELAYER_APPID").is_some()
-            })
+            xwayland_cursor_targets(None)
+                .iter()
+                .any(|(display, _)| root_cardinals(display, SHOWN_APPS).is_some())
         },
         || home.is_some_and(|h| home_steam_pid(std::path::Path::new(&h)).is_some()),
     )
@@ -187,6 +193,133 @@ fn owns_desk(
     steam: impl FnOnce() -> bool,
 ) -> bool {
     kind == crate::ActiveKind::Gaming && baselayer() && steam()
+}
+
+/// The apps gamescope shows, first choice first. Steam writes it.
+const SHOWN_APPS: &[u8] = b"GAMESCOPECTRL_BASELAYER_APPID";
+
+/// Show the running game that `cmd` launches, on the seat's gamescope. Steam answers its launch
+/// link with a page of its own while the game runs, so the host changes Steam's list of shown
+/// apps. Steam writes the list again once the person picks something there. `false` without a
+/// window of that game. Blocking: a `/proc` scan and X round trips.
+pub(crate) fn show_running_game(cmd: &str, seat: Option<&str>) -> bool {
+    let Some(app) = gameid_from_launch(cmd).map(shown_app_id) else {
+        return false;
+    };
+    let mut displays = xwayland_cursor_targets(seat).into_iter();
+    displays.any(|(display, _)| {
+        let read = |name| root_cardinals(&display, name);
+        let has_window = read(b"GAMESCOPE_FOCUSABLE_APPS").is_some_and(|a| a.contains(&app));
+        let (true, Some(list)) = (has_window, read(SHOWN_APPS)) else {
+            return false;
+        };
+        let shown = read(b"GAMESCOPE_FOCUSED_APP_GFX").and_then(|a| a.first().copied());
+        shown == Some(app) || set_root_cardinals(&display, SHOWN_APPS, &ahead_of(&list, app, shown))
+    })
+}
+
+/// The app id gamescope knows a `rungameid` value by. A shortcut's is the value's upper half.
+fn shown_app_id(gameid: u64) -> u32 {
+    u32::try_from(gameid).unwrap_or((gameid >> 32) as u32)
+}
+
+/// `list` with `app` right before `shown`, or first when `shown` is not in it.
+fn ahead_of(list: &[u32], app: u32, shown: Option<u32>) -> Vec<u32> {
+    let mut out: Vec<u32> = list.iter().copied().filter(|&id| id != app).collect();
+    let at = out.iter().position(|&id| Some(id) == shown).unwrap_or(0);
+    out.insert(at, app);
+    out
+}
+
+/// The root property that names the window gamescope shows, before any app id. 0 names none.
+const SHOWN_WINDOW: &[u8] = b"GAMESCOPECTRL_BASELAYER_WINDOW";
+
+/// The windows gamescope can show, each as its id, its app id and its process. Only the first
+/// Xwayland of a gamescope lists them, those of its other Xwaylands included.
+fn focusable(display: &str) -> Option<Vec<u32>> {
+    root_cardinals(display, b"GAMESCOPE_FOCUSABLE_WINDOWS")
+}
+
+/// The window of the process `pid` in a [`focusable`] list. gamescope sorts the list, so the
+/// first is the one it would show itself.
+fn window_of(pid: u32, focusable: &[u32]) -> Option<u32> {
+    let mut windows = focusable.chunks_exact(3);
+    windows.find(|w| w[2] == pid).map(|w| w[0])
+}
+
+/// A process's window held on the screen of the box's own Game Mode, over what Steam would show.
+/// Dropping it gives the choice back to Steam.
+pub struct HeldOnScreen {
+    display: String,
+    pid: u32,
+    window: u32,
+}
+
+impl HeldOnScreen {
+    /// Hold the window of the process `pid`. `None` while it has none in Game Mode.
+    pub fn show(pid: u32) -> Option<HeldOnScreen> {
+        if !steam_owns_desk() {
+            return None;
+        }
+        let mut displays = xwayland_cursor_targets(None).into_iter();
+        displays.find_map(|(display, _)| {
+            let window = window_of(pid, &focusable(&display)?)?;
+            set_shown_window(&display, window).then_some(HeldOnScreen {
+                display,
+                pid,
+                window,
+            })
+        })
+    }
+
+    /// The window is there and nothing else took its place. X gives a closed window's id to a
+    /// later game's window, so the process counts too.
+    pub fn holds(&self) -> bool {
+        let listed = focusable(&self.display).and_then(|list| window_of(self.pid, &list));
+        listed == Some(self.window) && self.is_shown()
+    }
+
+    fn is_shown(&self) -> bool {
+        root_cardinals(&self.display, SHOWN_WINDOW).is_some_and(|w| w.first() == Some(&self.window))
+    }
+}
+
+impl Drop for HeldOnScreen {
+    fn drop(&mut self) {
+        if self.is_shown() {
+            set_shown_window(&self.display, 0);
+        }
+    }
+}
+
+/// Let go of a window that a host which crashed left held. A later game's window can have the
+/// same id, and would cover Steam's own pages.
+pub(crate) fn release_left_on_screen() {
+    for (display, _) in xwayland_cursor_targets(None) {
+        let left = root_cardinals(&display, SHOWN_WINDOW).unwrap_or_default();
+        if left.first().is_some_and(|window| *window != 0) {
+            set_shown_window(&display, 0);
+        }
+    }
+}
+
+/// Have `display`'s gamescope show `window`. `false` when it was not told.
+fn set_shown_window(display: &str, window: u32) -> bool {
+    set_root_cardinals(display, SHOWN_WINDOW, &[window])
+}
+
+/// Write the `CARDINAL` list `name` to `display`'s root window. `false` when it was not written.
+fn set_root_cardinals(display: &str, name: &[u8], values: &[u32]) -> bool {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
+    let set = || {
+        let (conn, root) = root_atoms(display)?;
+        let atom = conn.intern_atom(false, name).ok()?.reply().ok()?.atom;
+        let sent =
+            conn.change_property32(PropMode::REPLACE, root, atom, AtomEnum::CARDINAL, values);
+        sent.ok()?.check().ok()
+    };
+    set().is_some()
 }
 
 /// Whether the focused app presents an HDR surface on `display`, from gamescope's
@@ -571,6 +704,12 @@ pub(crate) fn is_available() -> bool {
     .unwrap_or(false)
 }
 
+/// Whether the gamescope this host starts is installed. Starts no process, unlike [`is_available`].
+pub(crate) fn is_installed() -> bool {
+    // An absolute `gamescope_bin` replaces each `PATH` entry it is joined to.
+    which_in_path(gamescope_bin()).is_some()
+}
+
 /// An absolute path when one resolves, since the session-plus wrapper and the SteamOS PATH shim
 /// run outside this `PATH`. Rungs: `PUNKTFUNK_GAMESCOPE_BIN` (taken as given) →
 /// `punktfunk-gamescope` on `PATH`, then beside the host → stock `gamescope` on `PATH`, else the
@@ -788,19 +927,33 @@ pub(crate) fn gamescope_can_resize_output() -> bool {
     gamescope_patch_level() >= 19 && !flags_lost()
 }
 
+/// A Game Mode session takes `GAMESCOPE_SET_OUTPUT_MODE`: Steam's own Xwayland keeps the
+/// output's size (level 45) and the frame limit follows its rate (level 47). Below this a
+/// session asked for another mode is launched again.
+pub(crate) fn gamescope_can_resize_game_mode() -> bool {
+    gamescope_patch_level() >= 47 && !flags_lost()
+}
+
+/// A capture that attaches again gets a first frame of a window that stands still. A stream
+/// stops its capture while its gamescope is resized, and below this a still game would leave
+/// it without a picture.
+pub(crate) fn gamescope_resizes_under_a_stream() -> bool {
+    gamescope_patch_level() >= 57 && !flags_lost()
+}
+
 /// `--output-size-mm` and `GAMESCOPE_SET_OUTPUT_SIZE_MM`. Below this a gamescope refuses the
 /// flag and does not start.
 pub(crate) fn gamescope_takes_output_size() -> bool {
     gamescope_patch_level() >= 44 && !flags_lost()
 }
 
-/// The resize lands on the compositor's next pass, so this is tens of milliseconds. The
-/// fallback costs a cold spawn, which is Steam's 13–30 s boot again.
+/// The resize lands on the compositor's next pass, so this is tens of milliseconds. A connect
+/// that gives up here costs a cold spawn, which is Steam's 13–30 s boot again.
 const RESIZE_BUDGET: Duration = Duration::from_secs(2);
 
-/// Move a kept gamescope to `mode`, on `seat`'s own Xwayland. `false` leaves the caller its
-/// retire-and-spawn: no seat key, no display of that seat, a compositor that never interned the
-/// atom, or the budget spent.
+/// Move a running gamescope to `mode`, on `seat`'s own Xwayland, with no capture on it. `false`
+/// leaves it at the mode it has: no seat key, no display of that seat, a compositor that never
+/// interned the atom, or the budget spent.
 ///
 /// `seat` is required. Every gamescope on the box answers this atom, and resizing the first one
 /// found resizes another player's screen.
@@ -813,6 +966,15 @@ pub(crate) fn resize_kept_output(seat: Option<&str>, mode: crate::Mode) -> bool 
     xwayland_cursor_targets(Some(seat))
         .into_iter()
         .any(|(dpy, _xauth)| set_output_mode(&dpy, want))
+}
+
+/// The size the gamescope on `seat` runs at now, as it reports it. `None` for a gamescope below
+/// [`gamescope_can_resize_output`]: it reports none, and its flags still name its size.
+pub(super) fn live_output_size(seat: &str) -> Option<(u32, u32)> {
+    xwayland_cursor_targets(Some(seat))
+        .into_iter()
+        .find_map(|(dpy, _xauth)| root_cardinals(&dpy, b"GAMESCOPE_OUTPUT_MODE_FEEDBACK"))
+        .and_then(|mode| Some((*mode.first()?, *mode.get(1)?)))
 }
 
 /// Ask `display`'s gamescope for `want` (width, height, refresh in mHz) and wait for it to
@@ -839,25 +1001,32 @@ fn set_output_mode(display: &str, want: [u32; 3]) -> bool {
     if ask == 0 || feedback == 0 {
         return false;
     }
-    let sent = conn
-        .change_property32(PropMode::REPLACE, root, ask, AtomEnum::CARDINAL, &want)
-        .ok()
-        .and_then(|c| c.check().ok())
-        .is_some();
-    if !sent {
+    let send = |mode: &[u32]| {
+        conn.change_property32(PropMode::REPLACE, root, ask, AtomEnum::CARDINAL, mode)
+            .ok()
+            .and_then(|c| c.check().ok())
+            .is_some()
+    };
+    let applied = || -> Option<Vec<u32>> {
+        conn.get_property(false, root, feedback, AtomEnum::CARDINAL, 0, 3)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|p| p.value32().map(|v| v.collect()))
+    };
+    let before = applied().filter(|mode| mode.len() == want.len());
+    if !send(&want) {
         return false;
     }
     let deadline = Instant::now() + RESIZE_BUDGET;
     loop {
-        let applied: Option<Vec<u32>> = conn
-            .get_property(false, root, feedback, AtomEnum::CARDINAL, 0, 3)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .and_then(|p| p.value32().map(|v| v.collect()));
-        if applied.as_deref() == Some(&want[..]) {
+        if applied().as_deref() == Some(&want[..]) {
             return true;
         }
         if Instant::now() >= deadline {
+            // gamescope reads the atom when it gets to it: a late pass keeps the mode it has.
+            if let Some(before) = before {
+                send(&before);
+            }
             return false;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -1028,6 +1197,10 @@ fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
 /// A gamescope we didn't spawn, for this uid. Our own bare-spawns are children of this process
 /// (ppid walk), so one client's nested gamescope never makes the next client attach to it.
 pub fn foreign_gamescope_running() -> bool {
+    #[cfg(test)]
+    if let Some(shown) = crate::fake::shown_kind() {
+        return shown == crate::ActiveKind::Gaming;
+    }
     let our_pid = std::process::id();
     crate::proc::own_pids().any(|(pid, path)| {
         // Resolved name: nixpkgs wraps gamescope, so the kernel reports `.gamescope-wrap`.
@@ -1219,6 +1392,28 @@ mod live_probe {
 #[cfg(test)]
 mod tests {
     use super::{node_from_log, wayland_name_from_log};
+
+    /// A resumed game goes ahead of what is shown, be it another game or Steam's own page (769).
+    /// What Steam keeps in front of its own choice (413091) stays there.
+    #[test]
+    fn a_resumed_game_goes_ahead_of_the_app_shown_now() {
+        let ahead = |list: &[u32], shown| super::ahead_of(list, 1478500, shown);
+        let game = ahead(&[413091, 1170570, 769], Some(1170570));
+        assert_eq!(game, [413091, 1478500, 1170570, 769]);
+        let page = ahead(&[413091, 769, 1170570, 1478500], Some(769));
+        assert_eq!(page, [413091, 1478500, 769, 1170570]);
+        assert_eq!(ahead(&[769], None), [1478500, 769]);
+    }
+
+    #[test]
+    fn a_launch_names_the_app_gamescope_shows() {
+        let app = |cmd| super::gameid_from_launch(cmd).map(super::shown_app_id);
+        assert_eq!(app("steam steam://rungameid/1478500"), Some(1478500));
+        let shortcut = "steam steam://rungameid/13835058055282163712";
+        assert_eq!(app(shortcut), Some(3221225472));
+        assert_eq!(super::steam_appid_from_launch(shortcut), None);
+        assert_eq!(app("lutris lutris:rungameid/42"), None);
+    }
 
     /// Steam owns the desk only in a gamescope session whose root carries its atom and with this
     /// home's Steam running; a desktop never reads the X root.
@@ -1542,5 +1737,25 @@ mod tests {
         assert!(parse_version("gamescope version 3.16.22").unwrap() < MIN_GAMESCOPE_OVERLAY);
         assert!(parse_version("gamescope version 3.16.23").unwrap() >= MIN_GAMESCOPE_OVERLAY);
         assert!(parse_version("gamescope version 3.16.25").unwrap() >= MIN_GAMESCOPE_OVERLAY);
+    }
+
+    /// gamescope lists a window, its app and its process for each. The first window of the
+    /// process counts, and a list cut short ends before the cut one.
+    #[test]
+    fn a_process_is_shown_by_its_first_window() {
+        let list = [
+            69206017, 2206320, 438083, 16777254, 250820, 435057, 16777221, 250820, 435057,
+            35651657, 769, 348624,
+        ];
+        for (pid, len, want) in [
+            (438083, 12, Some(69206017)),
+            (435057, 12, Some(16777254)),
+            (348624, 12, Some(35651657)),
+            (348624, 11, None),
+            (769, 12, None),
+            (1, 12, None),
+        ] {
+            assert_eq!(super::window_of(pid, &list[..len]), want, "{pid} of {len}");
+        }
     }
 }

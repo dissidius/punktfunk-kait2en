@@ -736,7 +736,7 @@ fn change_order(rig: &Rig) {
     rig.scene("pn-menu-player", || {
         let pads = trio();
         let rows = vec![Row::Player, Row::Identify, Row::ChangeOrder, Row::Forget];
-        let menu = Screen::PadMenu(PadMenuScreen::new(&pads[1], rows));
+        let menu = Screen::PadMenu(crate::view::Hosted::of(PadMenuScreen::new(&pads[1], rows)));
         let (mut s, _c, _l) = rig.shell(vec![Screen::Home(HomeScreen::new()), menu]);
         rig.shot("pn-menu-player", &mut s, &pads, 60);
     });
@@ -758,7 +758,7 @@ fn change_order(rig: &Rig) {
             });
         }
         let rows = vec![Row::Player, Row::Identify, Row::ChangeOrder, Row::Forget];
-        let menu = Screen::PadMenu(PadMenuScreen::new(&pads[2], rows));
+        let menu = Screen::PadMenu(crate::view::Hosted::of(PadMenuScreen::new(&pads[2], rows)));
         let (mut s, _c, _l) = rig.shell(vec![Screen::Home(HomeScreen::new()), menu]);
         rig.shot("pn-menu-six", &mut s, &pads, 60);
     });
@@ -768,7 +768,7 @@ fn change_order(rig: &Rig) {
             ..p
         })
     };
-    let order = || Screen::ChangeOrder(ChangeOrderScreen::new());
+    let order = || Screen::ChangeOrder(crate::view::Hosted::of(ChangeOrderScreen));
     // Player 1 pressed; the worker waits on Player 2.
     rig.scene("pn-change-order", || {
         let pads = waiting(2);
@@ -979,7 +979,7 @@ fn add_controller(rig: &Rig) {
     });
 }
 
-/// "Not showing?": Android's grants, and Apple's Steam Controller switch.
+/// "Not showing?": Android's grants, and Apple's card while Bluetooth is refused.
 fn help(rig: &Rig) {
     use crate::platform::Platform;
     let pads = trio();
@@ -1004,40 +1004,18 @@ fn help(rig: &Rig) {
         rig.press(&mut b, &pads, down(), 3);
         rig.keep(&mut b, "pn-help-android-last-row");
     });
-    // A phone: the Steam Controller switch and, with access refused, the Settings app's row.
-    let phone = |s: &mut Shell, _: &ConsoleShared| {
-        s.device.platform = Platform::Apple;
-        s.device.screen = Some(crate::shell::DeviceScreen {
-            full: (2868, 1320),
-            safe: (2700, 1320),
-        });
-    };
-    rig.scene("pn-help-apple-switch-on", || {
-        let mut b = opened(&phone);
-        rig.keep(&mut b, "pn-help-apple-switch-on");
-    });
-    rig.scene("pn-help-apple-switch-off", || {
-        let mut b = opened(&phone);
-        crate::screens::settings::rows::set_extra_bool(
-            &mut b.s.settings,
-            "android.sc2_capture",
-            false,
-        );
-        rig.settle(&mut b.s, &mut b.surface, &pads);
-        rig.keep(&mut b, "pn-help-apple-switch-off");
-    });
+    // A phone whose player said no to Bluetooth: the card says what a Steam Controller needs.
     rig.scene("pn-help-apple-refused", || {
-        let mut b = opened(&phone);
-        b.console.set_bluetooth_off(true);
-        rig.settle(&mut b.s, &mut b.surface, &pads);
+        let mut b = rig.board(&pads, |s: &mut Shell, c: &ConsoleShared| {
+            s.device.platform = Platform::Apple;
+            s.device.screen = Some(crate::shell::DeviceScreen {
+                full: (2868, 1320),
+                safe: (2700, 1320),
+            });
+            c.set_bluetooth_off(true);
+        });
+        rig.press(&mut b, &pads, right(), pads.len() + 1);
         rig.keep(&mut b, "pn-help-apple-refused");
-    });
-    rig.scene("pn-help-apple-refused-settings-row", || {
-        let mut b = opened(&phone);
-        b.console.set_bluetooth_off(true);
-        rig.settle(&mut b.s, &mut b.surface, &pads);
-        rig.press(&mut b, &pads, down(), 1);
-        rig.keep(&mut b, "pn-help-apple-refused-settings-row");
     });
 }
 
@@ -1358,7 +1336,7 @@ fn least(scene: &'static str, s: &Shell, runs: Vec<crate::textprobe::Run>) -> Le
         scene,
         k: s.last_k,
         runs,
-        chip: s.chip_rect.map(|r| r.left),
+        chip: s.chip_rect().map(|r| r.left),
         own,
     }
 }

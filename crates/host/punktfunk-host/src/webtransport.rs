@@ -761,6 +761,7 @@ async fn session(
         Ok(
             crate::native::Served::ProbeClose
             | crate::native::Served::Management
+            | crate::native::Served::Files
             | crate::native::Served::Access,
         ) => {}
         Err(e) => {
@@ -869,8 +870,10 @@ mod tests {
         let box_says = |browser: bool| pf_host_config::seat_defaults::SeatDefaults {
             end_on_game_exit: true,
             max_mode: None,
+            takeover: true,
             library_writable: true,
             dualsense_usbip: false,
+            mouse_speed: 100,
             browser,
             browser_origins: vec!["https://box:47992".into()],
             background_input: true,

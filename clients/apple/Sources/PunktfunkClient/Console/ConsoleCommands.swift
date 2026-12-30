@@ -54,6 +54,15 @@ extension ConsoleModel {
         case .cancelPair:
             // The native request takes no cancel flag: it runs on, and its answer still pins.
             break
+        case .padSession:
+            padSession(
+                addr: a["addr"] as? String ?? "", port: port(a["port"]),
+                fp: a["fp_hex"] as? String ?? "", name: a["host_name"] as? String ?? "",
+                req: a["req"] ?? ConsoleJSON.unasked)
+        case .leavePadSession:
+            guard pad?.owns(a["req"] ?? ConsoleJSON.unasked) == true else { break }
+            actions.cancelConnect()
+            pad = nil
         case .sendLogs:
             sendLogs(fp: a["fp_hex"] as? String ?? "", addr: a["addr"] as? String ?? "")
         case .saveHost:
@@ -148,7 +157,7 @@ extension ConsoleModel {
                 a["action"] as? String ?? "", key: a["pad_key"] as? String ?? "",
                 pad: a["pad"] as? String ?? "", to: a["to"] as? Int)
         case .padTest:
-            padTest(a["on"] as? Bool ?? false)
+            padTest(a["on"] as? Bool ?? false, pad: a["pad"] as? String)
         case .promptAnswer:
             answerPrompt(id: a["id"] as? String ?? "", choice: a["choice"] as? Int)
         case .setHidden:
@@ -200,29 +209,26 @@ extension ConsoleModel {
     /// would be slower for nothing. The recommendation is the integer rule of
     /// `punktfunk_core::client::health::recommended_kbps`.
     private func speedTest(key: String, addr: String, port: UInt16, fp: String) {
-        guard let identity = (try? ClientIdentityStore.shared.load())?.identity else {
-            pushSpeed(key, ["Failed": String(localized: L10n.appleTrustNoIdentity)])
-            return
-        }
-        let saved = host(fp: fp, addr: addr, port: port)
-        let pin = saved?.pinnedSHA256
+        let host = host(fp: fp, addr: addr, port: port)
+            ?? StoredHost(name: "", address: addr, port: port)
+        let stated = stated(fp: fp, addr: addr, port: port)
         Task.detached(priority: .userInitiated) { [weak self] in
-            let pq = saved.flatMap { ClientIdentityStore.pqTrust(for: $0) }
             let conn: PunktfunkConnection
             do {
                 // A diagnostic session: probes only.
+                let dial = try HostDial(host, stated: stated)
                 conn = try PunktfunkConnection(
                     host: addr, port: port, width: 1280, height: 720, refreshHz: 60,
-                    pinSHA256: pin, identity: identity, pq: pq,
+                    pinSHA256: dial.pin, identity: dial.identity, pq: dial.pq,
                     deliveryFlags: PunktfunkConnection.deliveryProbeOnly)
+            } catch PunktfunkClientError.rejected(let why, let said) {
+                await self?.pushSpeed(key, ["Failed": said ?? why.userMessage])
+                return
             } catch {
                 await self?.pushSpeed(key, ["Failed": L10n.appleSpeedtestUnreachableBody(address: addr)])
                 return
             }
             defer { conn.close() }
-            // This connect may have moved the host's ML-DSA-87 pin: keep it.
-            let learned = conn.pqPin
-            if let saved { await self?.store.keepPQPin(saved.id, learned) }
             await self?.pushSpeed(key, "Measuring")
             // The whole check, reported once: the ceiling, the clean round and the findings.
             guard let r = conn.networkCheck() else {
@@ -247,6 +253,21 @@ extension ConsoleModel {
             }
             await self?.pushSpeed(key, ["Done": done])
         }
+    }
+
+    /// Makes this device a controller for the host: the native entry's pad session, as the
+    /// profile this device remembers for the host. One that still dials ends first. The console
+    /// raised its card itself: `follow` moves it, and `failed` takes it down when the dial is
+    /// refused, even one that never starts.
+    private func padSession(addr: String, port: UInt16, fp: String, name: String, req: Any) {
+        if pad != nil { actions.cancelConnect() }
+        pad = ConsolePadSession(req: req)
+        // A host joined through an invite has no pin to dial with.
+        guard let host = host(fp: fp, addr: addr, port: port), host.invite == nil,
+              host.pinnedSHA256 != nil
+        else { return failed(L10n.appleTrustNotPairedWith(host: name)) }
+        let remembered = host.pickedProfile.flatMap { $0.remember ? $0.id : nil }
+        actions.useAsController(host, .send(remembered))
     }
 
     private func pushSpeed(_ key: String, _ phase: Any) {
@@ -301,7 +322,7 @@ extension ConsoleModel {
         // A list fetch ends the last shelf's load and watch, whichever way it goes on.
         if !refreshOnly { fetching?.cancel() }
         let placeholder = store.hosts.first {
-            $0.pinnedSHA256 == nil && $0.address == addr && $0.port == port
+            $0.pinnedSHA256 == nil && $0.isAt(addr, port)
         }
         guard let host = host(fp: fp, addr: "", port: 0) ?? placeholder,
               openShelf.accepts(refreshOnly ? .refresh : .list, fp: fp)
@@ -382,7 +403,8 @@ extension ConsoleModel {
                         .libraryPhase,
                         ConsoleJSON.libraryError(
                             req, title: String(localized: L10n.libLoadFailed),
-                            body: error.errorDescription ?? "", canRetry: true))
+                            body: error.errorDescription ?? "", canRetry: true,
+                            pair: error.pairsAgain))
                 case .status(let answer):
                     pushStatus(answer, serial: serial, fp: fp)
                 }
@@ -604,9 +626,7 @@ extension ConsoleModel {
     private func bindPreset(key: String, game: String?, preset: String?) {
         guard var host = host(key: key) else { return }
         if let game {
-            var bound = host.gamePresets ?? [:]
-            bound[game] = preset
-            host.gamePresets = bound.isEmpty ? nil : bound
+            host.bindGamePreset(game, presetID: preset)
         } else {
             host.presetID = preset
         }
@@ -666,24 +686,43 @@ extension ConsoleModel {
         }
     }
 
-    /// No PIN: wait for the host's operator, pinned to the advertised fingerprint. Never streams.
+    /// What is stated of the host the console names by `fp`: by the link whose pairing the app
+    /// raised here, else by the advert at `addr:port`.
+    private func stated(fp: String, addr: String, port: UInt16) -> HostPins? {
+        let advert = discovery.hosts.first { $0.host == addr && $0.port == port }?.pins
+        return [pairPins, advert].compactMap { $0 }.first { $0.name.hexLower == fp.lowercased() }
+            ?? HostPins(fp: fp, pq: nil)
+    }
+
+    /// No PIN: wait for the host's operator, held to the saved record's pins or the advert's. The
+    /// Pair screen shows the wait's code once the host asked. Never streams.
     private func requestAccess(
         addr: String, port: UInt16, fpHex: String, deviceName: String, req: Any
     ) {
         bridge.push(.pair, ConsoleJSON.pairBusy(req))
         let token = UUID()
         accessRequest = token
-        let pin = Data(hexString: fpHex).flatMap { $0.count == 32 ? $0 : nil }
+        let pins = store.hosts.pins(
+            for: host(fp: fpHex, addr: addr, port: port)
+                ?? StoredHost(name: "", address: addr, port: port),
+            stated: stated(fp: fpHex, addr: addr, port: port))
         let name = deviceName.isEmpty ? DeviceName.current : deviceName
+        let asked: OnPending = { [weak self] code in
+            Task { @MainActor in
+                guard let self, self.accessRequest == token else { return }
+                self.show(deviceCode: code)
+            }
+        }
         Task { @MainActor [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
                 Result {
                     // The console offers a request only for a host that advertised one.
-                    guard let pin else { throw PunktfunkClientError.invalidPin }
-                    let identity = try ClientIdentityStore.shared.loadForPairing()
+                    guard let pins else { throw PunktfunkClientError.invalidPin }
                     return try PunktfunkKit.requestAccess(
-                        host: addr, port: port, identity: identity,
-                        pq: ClientIdentityStore.pqIdentity(), pinSHA256: pin, name: name)
+                        host: addr, port: port,
+                        identity: ClientIdentityStore.shared.loadForPairing(),
+                        pq: ClientIdentityStore.postQuantum.loadForPairing(), pins: pins,
+                        name: name, onPending: asked)
                 }
             }.value
             guard let self, accessRequest == token else { return }

@@ -20,6 +20,7 @@ on:
       - 'crates/host/pf-host-config/src/listen.rs'
       - 'crates/host/pf-seats/src/model.rs'
       - 'crates/host/punktfunk-host/src/gamestream/mod.rs'
+      - 'Cargo.lock'
   workflow_dispatch:
 
 jobs:
@@ -68,6 +69,9 @@ jobs:
       # The Steam Frame adapter hook against a fake /sys, iw and nmcli stubbed.
       - name: Frame adapter hook
         run: sh scripts/ci/check-frame-adapter-hook.sh
+
+      - name: Package upload retry
+        run: sh scripts/ci/publish-package-test.sh
 
       - name: Workflow path lists
         run: python3 scripts/ci/check-workflow-paths.py --lanes

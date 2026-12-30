@@ -174,7 +174,9 @@ jobs:
                    crates/host/pf-encode/src/enc/linux/rgb2yuv \
                    crates/host/pf-encode/src/enc/linux/rgb2yuv10 \
                    crates/host/pf-encode/src/enc/linux/rgb2yuv10_709 \
-                   crates/host/pf-encode/src/enc/linux/rgb2yuv444; do
+                   crates/host/pf-encode/src/enc/linux/rgb2yuv444 \
+                   crates/host/pf-encode/src/enc/linux/rgb2yuv444_10 \
+                   crates/host/pf-encode/src/enc/linux/rgb2yuv444_10_709; do
             s=${p##*/}
             glslangValidator -V "$p.comp" -o "/tmp/$s.spv" >/dev/null
             spirv-dis --no-header "$p.spv"      | grep -v OpSourceExtension > "/tmp/$s.committed"
@@ -229,8 +231,19 @@ jobs:
           # its debris and a push replaces it.
           key: cargo-target-debug-v4-${{ env.rustc }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-target-debug-v4-${{ env.rustc }}-
-      - name: Drop a partial target restore
-        run: sh scripts/ci/drop-partial-target.sh "${{ steps.target.outputs.cache-hit }}" "cargo-target-debug-v4-${{ env.rustc }}-${{ hashFiles('Cargo.lock') }}"
+      # actions/cache drops a download after five silent seconds and never asks again. The cache
+      # server's disk stalls that long under load, and a cold build costs 35 GB and half an hour.
+      - name: Restore target, second try
+        id: target2
+        if: steps.target.outputs.cache-hit == ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: cargo-target-debug-v4-${{ env.rustc }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-target-debug-v4-${{ env.rustc }}-
+      # One full build is 19 GB, two are 33 or more.
+      - name: Drop a partial or doubled target restore
+        run: sh scripts/ci/drop-partial-target.sh "${{ steps.target.outputs.cache-hit || steps.target2.outputs.cache-hit }}" "cargo-target-debug-v4-${{ env.rustc }}-${{ hashFiles('Cargo.lock') }}" 25000
 
       # Cargo judges path crates by mtime, and this checkout is new. Every job that saves this
       # target cache must run this first: scripts/ci/src-mtimes.rs.
@@ -333,8 +346,13 @@ jobs:
         id: build
         run: cargo build --workspace --locked
 
+      # The tests save small files, and each save waits for the disk: seven seconds on a full
+      # runner, where a handshake may take ten. `eatmydata` drops the wait, which only a power
+      # cut needs.
       - name: Test (unit + loopback + proptest + C ABI harness)
-        run: cargo test --workspace --locked
+        run: |
+          apt-get install -y --no-install-recommends eatmydata
+          eatmydata cargo test --workspace --locked
 
       # The packages ship the driver linked by zig for glibc 2.31 (scripts/ci/build-steamvr-driver.sh).
       # The workspace build above links it against this image's glibc, which says nothing about
@@ -346,13 +364,15 @@ jobs:
 
       # The seat lifecycle tests marked #[ignore] check which programs a seat's start, stop and
       # delete run. They need root and the supervisor binary that Build leaves in target/debug,
-      # so this step runs after it. This job's container can't run six of them: `chpasswd` sets
-      # no password there for the three that log in through PAM, and three mount a filesystem.
+      # so this step runs after it. This job's container can't run seven of them: `chpasswd` sets
+      # no password there for the three that log in through PAM, three mount a filesystem, and
+      # one needs a controller.
       - name: Seat lifecycle tests that need root
         run: |
           apt-get install -y --no-install-recommends acl
           cargo test --locked -p pf-seats --lib -- --ignored \
-            --skip the_login_stack --skip the_helper_opens_one_session --skip a_mounted_
+            --skip the_login_stack --skip the_helper_opens_one_session --skip a_mounted_ \
+            --skip an_attached_pad
 
       # Discovery without the desktop bundle. The workspace test above enables `desktop`,
       # which includes this feature, so it never compiles the feature on its own.
@@ -372,12 +392,17 @@ jobs:
       - name: Test the console clients' shared crate
         run: cargo test -p pf-console-app --locked --features skia-safe/vulkan,skia-safe/ganesh
 
-      # The C++ solver for the PS VR2 controllers. Only the macOS client turns `hands` on, so the
-      # workspace steps never build it. Its tests need no device and no recording.
+      # The C++ solver for the PS VR2 controllers, on this crate's own features. The workspace steps
+      # build it with every member's. Its tests need no device and no recording.
       - name: Test the PS VR2 hand solver
         run: |
           cargo clippy -p pf-psvr2 --locked --all-targets --features hands -- -D warnings
           cargo test -p pf-psvr2 --locked --features hands
+
+      # The core as the browser client gets it, without `quic`. The workspace test turns `quic` on
+      # for every member, so code that only this build has is tested nowhere else.
+      - name: Test the core without QUIC
+        run: cargo test -p punktfunk-core --locked --features pake
 
       # The browser client (punktfunk/client-web) builds these three for wasm; nothing else here
       # compiles that target, so this is where a native-only import into them fails.
@@ -476,6 +501,7 @@ jobs:
           git config --global --add safe.directory "$PWD"
           git diff --exit-code -- \
             THIRD-PARTY-NOTICES.txt \
+            clients/kodi/THIRD-PARTY-NOTICES.txt \
             clients/linux/THIRD-PARTY-NOTICES.txt \
             clients/windows/THIRD-PARTY-NOTICES.txt \
             clients/apple/Sources/PunktfunkKit/Resources/THIRD-PARTY-NOTICES.txt \
@@ -852,6 +878,9 @@ jobs:
       # from its tokens: a count may fall, never rise.
       - name: Console token census ratchet
         run: python3 scripts/console-token-census.py . --check
+      # Dioxus in one file of the console UI, and nothing that draws in a screen's state and step.
+      - name: Console layer gate
+        run: sh scripts/ci/check-console-layers.sh
       # Touched Rust and Swift comments fail at 6 (`//`) / 24 (`//!`/`///`). Self-test plants
       # those failures before the live tree is checked.
       - name: Writing-style gates

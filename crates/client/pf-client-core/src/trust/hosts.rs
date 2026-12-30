@@ -21,7 +21,9 @@ pub struct KnownHost {
     pub addr: String,
     pub port: u16,
     /// SHA-256 of the host certificate, lowercase hex — the pin for later connects. It names the
-    /// record for good, also once the host's pin has moved to [`Self::pq_pin`].
+    /// record for good, also once the host's pin has moved to [`Self::pq_pin`]. A record a join
+    /// made has no such pin and is named by [`JOINED_KEY`] and its `pq_pin`:
+    /// [`Self::p256_pin`] is the pin alone.
     pub fp_hex: String,
     /// SHA-256 of the host's ML-DSA-87 certificate, lowercase hex, from the host's answer to
     /// this client's offer. Empty before.
@@ -93,7 +95,16 @@ pub struct KnownHost {
     /// host's renames; a name the player typed differs and stays. Empty until learned.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub advert_name: String,
+    /// The invite this host is joined through. A host that has one is never dialed at `addr`,
+    /// which stays for the day the invite has ended and is empty for a host only ever joined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite: Option<Box<super::HostInvite>>,
 }
+
+/// Starts the [`KnownHost::fp_hex`] of a host this device has only ever joined. A join proves
+/// the ML-DSA-87 key and no P-256 one, so the record holds no P-256 pin. With this in front its
+/// key is no hex, so it parses as no pin and equals no certificate's fingerprint.
+pub(crate) const JOINED_KEY: &str = "pq:";
 
 /// Pre-rename binding keys (`design/preset-rename.md`): read when the new key is absent,
 /// and written beside it so a client older than the rename keeps its bindings.
@@ -204,20 +215,54 @@ impl Default for KnownHost {
             added_addrs: Vec::new(),
             profile: None,
             advert_name: String::new(),
+            invite: None,
         }
     }
 }
 
 impl KnownHost {
+    /// Where else this host is asked when its address is silent: the addresses the player gave
+    /// it, then the ones it left. A host with no pin is named by its address, and one that keeps
+    /// its address is pinned to it, so neither is asked anywhere else.
+    pub fn elsewhere(&self) -> Vec<(String, u16)> {
+        if self.keep_addr || self.fp_hex.is_empty() {
+            return Vec::new();
+        }
+        let given = self.added_addrs.iter().map(|a| (a.addr.clone(), a.port));
+        let left = self.prev_addrs.iter().map(|a| (a.clone(), self.port));
+        given.chain(left).collect()
+    }
+
     /// The key this host's card and its probe result go by ([`CardKey::of`]).
     pub fn card_key(&self) -> CardKey {
         CardKey::of(self)
+    }
+
+    /// The host's P-256 pin. `None` for a record saved by address alone and for one a join made.
+    pub fn p256_pin(&self) -> Option<&str> {
+        (!self.fp_hex.is_empty() && !self.only_joined()).then_some(&self.fp_hex)
+    }
+
+    /// Whether only a join ever proved this host, so its record holds no P-256 pin.
+    fn only_joined(&self) -> bool {
+        self.fp_hex.starts_with(JOINED_KEY)
     }
 
     /// Learned mgmt port, else the compiled-in default. Library/art calls must use this, not
     /// [`crate::library::DEFAULT_MGMT_PORT`] — that constant is the fallback, not the answer.
     pub fn effective_mgmt_port(&self) -> u16 {
         self.mgmt_port.unwrap_or(crate::library::DEFAULT_MGMT_PORT)
+    }
+
+    /// Whether the host answers this device's requests: its games, profiles, screens and power.
+    /// It answers a paired device alone, and a host with an invite has no address to ask at.
+    pub fn answers(&self) -> bool {
+        self.paired && self.invite.is_none()
+    }
+
+    /// Whether a click connects: `false` once the host's invite ended.
+    pub fn joins(&self) -> bool {
+        !self.invite.as_ref().is_some_and(|i| i.ended)
     }
 
     /// Re-point at `addr:port`, remembering the address it leaves. `false`, and nothing
@@ -230,7 +275,7 @@ impl KnownHost {
         let left_added = self.is_added(&self.addr, self.port);
         let old = std::mem::replace(&mut self.addr, addr.to_string());
         self.prev_addrs.retain(|a| a != addr && *a != old);
-        if old != addr && !left_added {
+        if old != addr && !old.is_empty() && !left_added {
             self.prev_addrs.insert(0, old);
         }
         self.prev_addrs.truncate(PREV_ADDRS_MAX);
@@ -284,7 +329,8 @@ impl KnownHost {
     }
 
     /// The host's addresses as its page lists them: the one in use, then the ones the player
-    /// gave, then the ones the host left, which share its port.
+    /// gave, then the ones the host left, which share its port. A host only ever joined through
+    /// an invite has none in use.
     pub fn addr_rows(&self) -> Vec<AddrRow> {
         let row = |addr: &str, port: u16, in_use: bool| AddrRow {
             addr: addr.to_string(),
@@ -293,7 +339,8 @@ impl KnownHost {
             added: self.is_added(addr, port),
         };
         let here = |addr: &str, port: u16| addr == self.addr && port == self.port;
-        let mut rows = vec![row(&self.addr, self.port, true)];
+        let in_use = (!self.addr.is_empty()).then(|| row(&self.addr, self.port, true));
+        let mut rows = Vec::from_iter(in_use);
         let added = self.added_addrs.iter();
         rows.extend(
             added
@@ -365,11 +412,12 @@ impl KnownHost {
         true
     }
 
-    /// Drop both pins and keep the record: the next connect pairs again. Returns the
-    /// fingerprint it leaves, which the host's caches are keyed on.
+    /// Drop both pins, and the invite that joins by them, and keep the record: the next connect
+    /// pairs again. Returns the fingerprint it leaves, which the host's caches are keyed on.
     pub fn unpair(&mut self) -> String {
         self.paired = false;
         (self.pq_pin, self.pq_confirmed) = (String::new(), false);
+        self.invite = None;
         std::mem::take(&mut self.fp_hex)
     }
 
@@ -471,6 +519,9 @@ pub struct HostEdit {
     /// An advertised pin to save the host under (`hosts add --fp`). Only
     /// [`KnownHosts::add`] reads it; an edit never re-pins a record.
     pub fp: Option<String>,
+    /// The ML-DSA-87 fingerprint advertised beside `fp` (`hosts add --pq`). It lands only where
+    /// `fp` does, on a record that had no pin.
+    pub pq: Option<[u8; 32]>,
 }
 
 /// What [`KnownHosts::add`] did to the store.
@@ -606,8 +657,12 @@ impl KnownHost {
 impl KnownHost {
     /// Whether a host showing `fp`, its name, and `pq`, its ML-DSA-87 fingerprint, is this
     /// record: the names agree or the ML-DSA-87 pins do ([`same_pin`]). `None` when neither
-    /// pair has both sides, and then only the address may decide.
+    /// pair has both sides, and then only the address may decide. Never a host only ever joined:
+    /// it was met through its invite, and anyone on the network may advertise its public pin.
     pub fn names(&self, fp: &str, pq: &str) -> Option<bool> {
+        if self.only_joined() {
+            return Some(false);
+        }
         match (same_pin(&self.fp_hex, fp), same_pin(&self.pq_pin, pq)) {
             (Some(true), _) | (_, Some(true)) => Some(true),
             (name, pin) => name.or(pin),
@@ -721,6 +776,7 @@ impl FileStamp {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct KnownHosts {
+    #[serde(deserialize_with = "super::invite::joinable")]
     pub hosts: Vec<KnownHost>,
 }
 
@@ -841,12 +897,13 @@ impl KnownHosts {
     /// borrow).
     ///
     /// A real fingerprint beats a placeholder; among real ones the last record wins —
-    /// records are only appended by a trust decision. Lookup order, not authorisation:
-    /// the pin still has to match the cert the host presents.
+    /// records are only appended by a trust decision. A host only ever joined was never proven
+    /// at an address, so none finds it. Lookup order, not authorisation: the pin still has to
+    /// match the cert the host presents.
     pub fn index_by_addr(&self, addr: &str, port: u16) -> Option<usize> {
         let mut best: Option<usize> = None;
         for (i, h) in self.hosts.iter().enumerate() {
-            if h.addr != addr || h.port != port {
+            if h.addr != addr || h.port != port || h.only_joined() {
                 continue;
             }
             let better = match best {
@@ -995,7 +1052,9 @@ impl KnownHosts {
     /// `addr:port` may be the other OS of a dual-boot box, so only the placeholder there takes
     /// the edit. With no pin offered, that placeholder, else a new one. With a pin: the record
     /// already pinned to it here, else the placeholder here, else the record pinned to it
-    /// elsewhere moves here, else a new pinned record. A pin never replaces another.
+    /// elsewhere moves here, else a new pinned record. A pin never replaces another. An offered
+    /// ML-DSA-87 pin is taken only for a name no record has: an advert can carry a saved host's
+    /// name beside its own pin.
     ///
     /// An offered pin's name is an advert's: it lands only on a record still named after its
     /// address. The first trust decision pins a placeholder
@@ -1006,6 +1065,13 @@ impl KnownHosts {
         let port = edit.port.unwrap_or(crate::deeplink::DEFAULT_PORT);
         let fp = edit.fp.as_deref().unwrap_or_default().trim();
         let pinned_to = |h: &KnownHost| !fp.is_empty() && h.fp_hex.eq_ignore_ascii_case(fp);
+        let (pq_pin, pq_confirmed) = match self.hosts.iter().find(|h| pinned_to(h)) {
+            Some(h) => (h.pq_pin.clone(), h.pq_confirmed),
+            None => {
+                let offered = edit.pq.filter(|_| !fp.is_empty());
+                (offered.map(|pq| super::hex(&pq)).unwrap_or_default(), false)
+            }
+        };
         if self
             .hosts
             .iter()
@@ -1022,6 +1088,7 @@ impl KnownHosts {
                 });
             }
             h.fp_hex = fp.to_ascii_lowercase();
+            (h.pq_pin, h.pq_confirmed) = (pq_pin, pq_confirmed);
             let label = edit.name.as_deref().map(str::trim).unwrap_or_default();
             if !label.is_empty() && h.name == h.addr {
                 h.name = label.to_string();
@@ -1038,6 +1105,7 @@ impl KnownHosts {
             addr: addr.to_string(),
             port,
             fp_hex: fp.to_ascii_lowercase(),
+            pq_pin,
             ..Default::default()
         };
         h.apply_edit(edit);
@@ -1346,12 +1414,15 @@ pub fn rekey_addr(fp_hex: &str, addr: &str, port: u16) {
 /// an empty one would stamp a placeholder, and `last_used` drives the "most recent" accent.
 pub fn touch_last_used(fp_hex: &str) {
     KnownHosts::update_by_fp(fp_hex, |h| {
-        h.last_used = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .ok();
+        h.last_used = now_secs();
         true
     });
+}
+
+/// Now, as [`KnownHost::last_used`] counts it.
+pub(super) fn now_secs() -> Option<u64> {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.ok().map(|d| d.as_secs())
 }
 
 /// Persist mgmt port from the session `Welcome`, keyed by fingerprint.
@@ -1710,6 +1781,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 }),
                 advert_name: String::new(),
+                invite: None,
             }],
         };
         // What `persist_host` builds: a trust decision, nothing else.
@@ -1885,6 +1957,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 }),
                 advert_name: String::new(),
+                invite: None,
             }],
         };
         // The other OS on that box: same address, a certificate the client has never seen.
@@ -2487,6 +2560,47 @@ pub(crate) mod tests {
         assert_eq!(k.hosts[0].name, "Desk");
         assert_eq!(k.hosts[0].mac, macs);
         assert!(k.add(&HostEdit::default()).is_err());
+    }
+
+    /// An advert with a saved host's name beside a pin of its own changes no pin: not where the
+    /// host is saved, not where it moves to, and not on a placeholder at another address. A
+    /// record from trust on first use holds as one from a PIN does.
+    #[test]
+    fn a_saved_name_lends_itself_to_no_other_pin() {
+        let (name, own) = ("ab".repeat(32), "07".repeat(32));
+        let saved = |pq_pin: &str| KnownHost {
+            fp_hex: name.clone(),
+            addr: "10.0.0.2".into(),
+            port: 9777,
+            pq_pin: pq_pin.into(),
+            pq_confirmed: !pq_pin.is_empty(),
+            ..Default::default()
+        };
+        let placeholder = KnownHost {
+            addr: "10.0.0.3".into(),
+            port: 9777,
+            ..Default::default()
+        };
+        let forged = |addr: &str| HostEdit {
+            fp: Some(name.clone()),
+            pq: Some([9; 32]),
+            ..HostEdit::typed("Desk".into(), addr.into(), 9777)
+        };
+        for held in [own.as_str(), ""] {
+            for addr in ["10.0.0.2", "10.0.0.3", "10.0.0.4"] {
+                let mut k = KnownHosts {
+                    hosts: vec![saved(held), placeholder.clone()],
+                };
+                k.add(&forged(addr)).unwrap();
+                let named = k.hosts.iter().filter(|h| h.fp_hex == name);
+                let pins: Vec<_> = named.map(|h| (&*h.pq_pin, h.pq_confirmed)).collect();
+                assert!(!pins.is_empty());
+                assert!(
+                    pins.iter().all(|p| *p == (held, !held.is_empty())),
+                    "{held:?} at {addr}: {pins:?}"
+                );
+            }
+        }
     }
 
     /// `add` files a pin once and never over another. A placeholder takes an advertised pin,

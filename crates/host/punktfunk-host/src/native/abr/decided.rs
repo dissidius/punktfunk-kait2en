@@ -5,23 +5,26 @@
 //! decision.
 
 use crate::send_pacing::Turns;
-use punktfunk_core::abr::frame_rule::{Decision, Stage, Why};
+use punktfunk_core::abr::frame_rule::{Decision, Stage, Why, LEAST_BUDGET};
 use punktfunk_core::abr::record::Sent;
 use punktfunk_core::quic::{RateLine, RateReason};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// Present for a session whose rate the host decides, and for no other.
 pub(crate) struct Decided {
     /// `ask << 32 | pace`, both kbps. Zero for one that is not known yet.
     rates: AtomicU64,
-    /// When the opening train left.
-    train: OnceLock<Instant>,
-    /// Video may leave: the rule knows the link, or its wait for the opening train is over.
+    /// When the last train left: the opening one, or the one after a pause.
+    train: Mutex<Option<Instant>>,
+    /// Video may leave: the rule knows the link, or its wait for the train is over.
     opened: AtomicBool,
+    /// A train is due after a pause, and the rule was not told of it yet. What it decides
+    /// meanwhile rests on the link from before the pause.
+    train_due: AtomicBool,
     /// `sent << 32 | arrived`: packets of the frames whose fate is known, both counts wrapping.
     packets: AtomicU64,
     /// The most bytes of a frame one turn covers.
@@ -31,19 +34,25 @@ pub(crate) struct Decided {
     /// Another session shares the path now.
     shared: AtomicBool,
     line: watch::Sender<Option<RateLine>>,
+    /// The longest pause inside each frame that the client reported, microseconds.
+    #[cfg(test)]
+    pub(crate) pauses_us: std::sync::Mutex<Vec<u32>>,
 }
 
 impl Default for Decided {
     fn default() -> Decided {
         Decided {
             rates: AtomicU64::new(0),
-            train: OnceLock::new(),
+            train: Mutex::new(None),
             opened: AtomicBool::new(false),
+            train_due: AtomicBool::new(false),
             packets: AtomicU64::new(0),
             turn_bytes: AtomicUsize::new(0),
             turns: OnceLock::new(),
             shared: AtomicBool::new(false),
             line: watch::channel(None).0,
+            #[cfg(test)]
+            pauses_us: Default::default(),
         }
     }
 }
@@ -63,16 +72,30 @@ impl Decided {
     }
 
     pub(crate) fn train_left(&self, at: Instant) {
-        let _ = self.train.set(at);
+        *self.train.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
     }
 
-    /// When the opening train left. `None` before, and for good if it could not be sent.
+    /// When the last train left. `None` before the opening one, and for good if that could not
+    /// be sent.
     pub(crate) fn train_out(&self) -> Option<Instant> {
-        self.train.get().copied()
+        *self.train.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Another train leaves about now, and no video until the rule has decided on its report.
+    pub(crate) fn measure_again(&self) {
+        self.train_due.store(true, Ordering::Release);
+        self.train_left(Instant::now());
+    }
+
+    /// The rule was told of a train, so the video waits for what it decides next. The thread that
+    /// steps the rule calls this, so no decision from before the train opens the video after it.
+    pub(super) fn train_told(&self) {
+        self.opened.store(false, Ordering::Release);
+        self.train_due.store(false, Ordering::Release);
     }
 
     pub(crate) fn opened(&self) -> bool {
-        self.opened.load(Ordering::Acquire)
+        !self.train_due.load(Ordering::Acquire) && self.opened.load(Ordering::Acquire)
     }
 
     /// The rate in force and what sets it, each time either changes.
@@ -165,17 +188,30 @@ pub(super) fn target_kbps(d: &Decision) -> u32 {
     kbps(d.rate_bps * d.target / d.budget)
 }
 
+/// The least time between two rates of an encoder that takes a new one only with a rebuild. Each
+/// rebuild sends a keyframe, so it is the spacing of the client's controller, `CHANGE_COOLDOWN`.
+const REBUILD_EVERY: Duration = Duration::from_millis(1500);
+
+/// Whether an encoder at `from` kbps, last rebuilt for its rate `since` ago, is rebuilt for `to`
+/// now. A rate under 0.7 of its own does not wait: the rule gives a stream 0.7 of its link, so
+/// the running rate is over the whole link and its queue grows with every frame.
+pub(crate) fn rebuild_due(from: u32, to: u32, since: Duration) -> bool {
+    since >= REBUILD_EVERY || u64::from(to) * 10 < u64::from(from) * 7
+}
+
 /// How far back an encoder's overshoot counts.
 const OVERSHOOT_US: u64 = 1_000_000;
 
 /// The rate an encoder is asked for so that the wire carries the rule's target. An encoder that
-/// overshoots is asked for less by as much.
+/// overshoots is asked for less by as much, but for no less than the smallest frames carry.
 #[derive(Default)]
 pub(super) struct Ask {
     /// When each frame of the last second left, its bytes on the wire, and the bytes asked for.
     frames: VecDeque<(u64, f64, f64)>,
     /// The session is a second old, so one correction is the whole of it.
     whole: bool,
+    /// The rate of [`LEAST_BUDGET`] at the stream's refresh, kbps. A lower ask saves no byte.
+    least: u32,
     /// The rule's target at the last ask, and that ask, both kbps.
     last: Option<(u32, u32)>,
 }
@@ -186,6 +222,7 @@ impl Ask {
     pub(super) fn sent(&mut self, at_us: u64, sent: &Sent, refresh_mhz: u32) {
         let asked = f64::from(sent.target_kbps) * 125e3 / f64::from(refresh_mhz.max(1));
         self.frames.push_back((at_us, sent.bytes() as f64, asked));
+        self.least = kbps(LEAST_BUDGET * 8.0 * f64::from(refresh_mhz) / 1e3);
         while let Some(&(oldest_us, ..)) = self.frames.front() {
             if at_us.saturating_sub(oldest_us) < OVERSHOOT_US {
                 break;
@@ -210,16 +247,18 @@ impl Ask {
         1.0 + (out - asked).max(0.0) / asked.max(full).max(1.0)
     }
 
-    /// The rate to ask for at the rule's `target`. It stays while the corrected rate is within a
-    /// tenth of it, unless the target moved or the step met `trouble`. A rate the user `fixed` is
-    /// asked for as it is.
-    pub(super) fn rate(&mut self, target: u32, trouble: bool, fixed: bool) -> u32 {
+    /// The rate to ask for at the rule's `target`, corrected no further down than the rate of the
+    /// smallest frames. It stays while the corrected rate is within a tenth of it, unless the
+    /// target fell by more than that. A rate the user `fixed` is asked for as it is.
+    pub(super) fn rate(&mut self, target: u32, fixed: bool) -> u32 {
         let ask = match fixed {
             true => target,
-            false => (f64::from(target) / self.overshoot()).round() as u32,
+            false => {
+                ((f64::from(target) / self.overshoot()).round() as u32).max(self.least.min(target))
+            }
         };
         let near = |&(rule, last): &(u32, u32)| {
-            rule == target && !trouble && !fixed && ask.abs_diff(last) <= last / 10
+            !fixed && target >= rule - rule / 10 && ask.abs_diff(last) <= last / 10
         };
         self.last = self.last.filter(near).or(Some((target, ask)));
         self.last.map_or(ask, |(_, ask)| ask)
@@ -350,7 +389,7 @@ mod tests {
         fixed: bool,
         over: impl IntoIterator<Item = f64>,
     ) -> Vec<u32> {
-        let mut asks = vec![ask.rate(target, false, fixed)];
+        let mut asks = vec![ask.rate(target, fixed)];
         let mut at_us = ask.frames.back().map_or(0, |f| f.0);
         for over in over {
             at_us += 16_667;
@@ -362,7 +401,7 @@ mod tests {
             let bytes = f64::from(target_kbps) * 125.0 / 60.0 * over;
             sent.runs.add(false, (0, 1_000), bytes as u32, 0);
             ask.sent(at_us, &sent, 60_000);
-            asks.push(ask.rate(target, false, fixed));
+            asks.push(ask.rate(target, fixed));
         }
         asks.dedup();
         asks
@@ -381,13 +420,93 @@ mod tests {
         // Around one value nothing is asked again. A moved target is.
         let wander = (0..240).map(|i| if i / 20 % 2 == 0 { 1.28 } else { 1.32 });
         assert_eq!(asks(&mut ask, 13_000, false, wander), steps[1..]);
-        ask.rate(6_500, false, false);
+        ask.rate(6_500, false);
         // The user's own rate is asked for as it is, and Automatic knows the encoder again.
         assert_eq!(asks(&mut ask, 6_500, true, [1.3; 60]), [6_500]);
-        let again = near(ask.rate(6_500, false, false), 5_000);
-        // A twentieth more waits for trouble.
+        let again = near(ask.rate(6_500, false), 5_000);
+        // A twentieth more asks nothing.
         assert_eq!(asks(&mut ask, 6_500, false, [1.365; 60]), [again]);
-        near(ask.rate(6_500, true, false), 4_762);
+    }
+
+    /// A second of loss at one target, on an encoder whose sizes swing by a tenth around a
+    /// steady overshoot.
+    #[test]
+    fn a_noisy_second_of_trouble_asks_nothing_new() {
+        let mut ask = Ask::default();
+        asks(&mut ask, 13_000, false, [1.3; 120]);
+        let noisy = (0..60).map(|i| 1.3 + 0.13 * f64::from(i % 7 - 3) / 3.0);
+        let mut last = ask.last.unwrap().1;
+        let mut asked = 0;
+        for (i, over) in (0..).zip(noisy) {
+            let mut sent = Sent {
+                target_kbps: last,
+                ..Sent::default()
+            };
+            let bytes = f64::from(last) * 125.0 / 60.0 * over;
+            sent.runs.add(false, (0, 1_000), bytes as u32, 0);
+            ask.sent(2_000_000 + i * 16_667, &sent, 60_000);
+            let next = ask.rate(13_000, false);
+            asked += u32::from(next != last);
+            last = next;
+        }
+        println!("H4: {asked} asks in a second of trouble");
+        assert_eq!(asked, 0);
+        // The rule's own cut goes through, however the correction moved.
+        assert!(ask.rate(11_000, false) < last);
+    }
+
+    /// A session opens from 5 to 100 Mbit/s, a tenth every other frame.
+    #[test]
+    fn an_opening_climb_rebuilds_an_encoder_once_in_a_cooldown() {
+        let mut ask = Ask::default();
+        let (mut asked, mut last) = (0, 0);
+        let mut rebuilt: Option<(u32, u64)> = None;
+        let mut rebuilds = 0;
+        for i in 0..180u64 {
+            let target = (5e3 * 1.1f64.powi(i as i32 / 2)).min(100e3) as u32;
+            let next = ask.rate(target, false);
+            asked += u32::from(next != last);
+            last = next;
+            let due = rebuilt.is_none_or(|(from, at)| {
+                rebuild_due(from, next, Duration::from_micros((i - at) * 16_667))
+            });
+            if due && rebuilt.is_none_or(|r| r.0 != next) {
+                rebuilt = Some((next, i));
+                rebuilds += 1;
+            }
+        }
+        println!("H4: {asked} asks, {rebuilds} rebuilds in an opening of three seconds");
+        assert_eq!(rebuilds, 2);
+        assert_eq!(rebuilt.unwrap().0, last);
+    }
+
+    /// The encoder makes six packets a frame however little it is asked for.
+    #[test]
+    fn no_encoder_is_asked_for_less_than_the_least_frame() {
+        // Three packets of 1200 bytes, 60 times a second.
+        let least = 1_728;
+        let mut ask = Ask::default();
+        let mut asked = ask.rate(least, false);
+        for i in 0..180 {
+            let mut sent = Sent {
+                target_kbps: asked,
+                ..Sent::default()
+            };
+            sent.runs.add(false, (0, 1_000), 6 * 1_200, 0);
+            ask.sent(i * 16_667, &sent, 60_000);
+            asked = ask.rate(least, false);
+            assert_eq!(asked, least, "frame {i}");
+        }
+        assert_eq!(
+            ask.rate(2 * least, false),
+            least,
+            "twice what it is asked for"
+        );
+        assert_eq!(
+            ask.rate(least / 2, false),
+            least / 2,
+            "the rule's own rate stays"
+        );
     }
 
     #[test]

@@ -41,11 +41,48 @@ pub enum SeatState {
     Other,
 }
 
-/// A profile's own seat. Absent for one that plays on the box's own session.
+/// What a profile's seat is. A word the host adds later reads as [`SeatKind::Desktop`], and so
+/// does a host that names none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatKind {
+    /// The box's own session under another name. Only a door lists it, on the owner's seat.
+    Shared,
+    /// A desktop of its own, with its own host.
+    #[default]
+    #[serde(other)]
+    Desktop,
+}
+
+impl SeatKind {
+    fn is_desktop(&self) -> bool {
+        *self == Self::Desktop
+    }
+}
+
+/// Who has a seat's profile, as the host lists it for this device.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InUse {
+    /// `device` or `desk`. A word this build doesn't know asks nothing.
+    pub by: Option<String>,
+    /// Seconds since the seat's last input.
+    pub last_used_s: Option<u64>,
+    /// The host would let this device take the profile over.
+    pub may_take: Option<bool>,
+}
+
+/// A profile's seat as the host lists it. Absent for one that plays on the box's own session,
+/// except on a door, which lists a seat for every profile ([`SeatKind::Shared`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Seat {
     pub state: SeatState,
+    #[serde(skip_serializing_if = "SeatKind::is_desktop")]
+    pub kind: SeatKind,
+    /// Its own Windows account on the box's one console, not a host of its own.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub take_turns: bool,
     /// The progress line while starting, or why while unavailable. The host's English until
     /// [`Self::worded`] puts this app's wording of [`Self::detail_id`] here.
     pub detail: Option<String>,
@@ -59,6 +96,9 @@ pub struct Seat {
     pub occupant: Option<String>,
     /// Its Steam has no account yet. `None` where the host can't tell.
     pub steam_sign_in: Option<bool>,
+    /// Absent when nobody uses it, and on a host that doesn't say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_use: Option<Box<InUse>>,
 }
 
 /// What this device must send to open a profile on a person's own account or a locked one, as
@@ -107,6 +147,14 @@ pub struct ListedProfile {
     pub person: bool,
 }
 
+impl ListedProfile {
+    /// Plays on a host of its own. A profile with no seat, a shared seat or a take-turns seat
+    /// plays on the box's own host, which holds one session of this device.
+    pub fn plays_apart(&self) -> bool {
+        (self.seat.as_ref()).is_some_and(|s| s.kind == SeatKind::Desktop && !s.take_turns)
+    }
+}
+
 impl Seat {
     /// The seat with its detail in this app's language when the host named the message; the
     /// host's English stands for an id this build does not know.
@@ -144,6 +192,9 @@ impl ListedProfile {
     /// The one line under a picker card, if any (§10.2).
     pub fn note(&self) -> Option<String> {
         let seat = self.seat.as_ref()?;
+        if seat.in_use.as_ref().and_then(|u| u.by.as_deref()) == Some("desk") {
+            return Some(pf_l10n::client::profile_at_desk().into());
+        }
         match seat.state {
             SeatState::Occupied => Some(match &seat.occupant {
                 Some(device) => pf_l10n::client::profile_in_use_by(device),
@@ -270,20 +321,25 @@ pub fn picker_decision(
     }
 }
 
+/// Whether `row` can't start beside the sides that play on its host already, `in_use` the
+/// profile each of those dialed as (`None`: it named none). A profile in use is taken. One that
+/// plays apart ([`ListedProfile::plays_apart`]) is free otherwise; the others share the box's
+/// own session, which a side that named none is taken to hold.
+pub fn seat_taken(row: &ListedProfile, listed: &[ListedProfile], in_use: &[Option<&str>]) -> bool {
+    if in_use.contains(&Some(row.id.as_str())) {
+        return true;
+    }
+    let on_box = |id: &str| listed.iter().any(|p| p.id == id && !p.plays_apart());
+    !row.plays_apart() && in_use.iter().any(|id| id.is_none_or(on_box))
+}
+
 /// Whether a host whose profiles are `listed` has a seat for this device beside the sides that
-/// play on it already, `in_use` the profile each of those dialed as (`None`: it named none). A
-/// profile with its own seat plays apart; profiles without one share the box's own session,
-/// which a side that named none is taken to hold. A host that lists nothing has one place. A
-/// side picks again from the list either way: the door decides whether it reaches the seat.
+/// play on it already: a profile that is not taken ([`seat_taken`]). A host that lists nothing
+/// has one place. A side picks again from the list either way: the door decides whether it
+/// reaches the seat.
 pub fn second_seat(listed: Option<&[ListedProfile]>, in_use: &[Option<&str>]) -> bool {
     let listed = listed.unwrap_or_default();
-    let on_box = |id: &str| listed.iter().any(|p| p.id == id && p.seat.is_none());
-    let box_held = in_use.iter().any(|id| id.is_none_or(on_box));
-    let free = |p: &&ListedProfile| !in_use.contains(&Some(p.id.as_str()));
-    listed
-        .iter()
-        .filter(free)
-        .any(|p| p.seat.is_some() || !box_held)
+    listed.iter().any(|p| !seat_taken(p, listed, in_use))
 }
 
 /// The longest a desktop connect waits for the host's profile list. Past it, the connect dials
@@ -307,13 +363,15 @@ pub enum Ask {
 }
 
 /// Whether a connect asks `record`'s host who plays. The host lists its profiles only to a
-/// device it has paired; a host trusted on first use refuses this device the list.
+/// device it has paired; a host trusted on first use refuses this device the list, and one
+/// with an invite has no address to ask at.
 pub fn asks(record: Option<&KnownHost>) -> bool {
-    record.is_some_and(|h| h.paired)
+    record.is_some_and(KnownHost::answers)
 }
 
-/// Who plays on `record`'s host for one connect, and the saved pick afterwards. A host the
-/// connect doesn't ask ([`asks`]) dials with `link` alone. `fetch` reads the host's list, on a
+/// Who plays on `record`'s host for one connect, and the saved pick afterwards. A host this
+/// device isn't paired with dials with `link` alone. One the connect doesn't ask ([`asks`])
+/// reads as one whose list failed. `fetch` reads the host's list, on a
 /// desktop shell [`fetch_within`] with [`ASK_BUDGET`]. A list that came late or failed (`None`)
 /// dials with `link`, else the saved pick, by its id. A list goes through [`picker_decision`].
 /// `link` is a link's `as=`, for this connect only.
@@ -323,11 +381,11 @@ pub fn ask(
     fetch: impl FnOnce() -> Option<Option<Vec<ListedProfile>>>,
 ) -> (Ask, Option<ProfilePick>) {
     let saved = record.and_then(|h| h.profile.as_ref());
-    if !asks(record) {
+    if !record.is_some_and(|h| h.paired) {
         let send = link.map(str::to_string);
         return (Ask::Dial { send, row: None }, saved.cloned());
     }
-    let Some(listed) = fetch() else {
+    let Some(listed) = asks(record).then(fetch).flatten() else {
         let send = link
             .map(str::to_string)
             .or_else(|| saved.map(|p| p.id.clone()));
@@ -391,6 +449,44 @@ pub enum SeatGate {
     Wait { detail: Option<String> },
     /// The seat can't play now; the line says why. Don't dial.
     Refuse(String),
+}
+
+/// What a picker says of a profile somebody else uses.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Takeover {
+    /// The body of "Play on this device instead?". `None` asks nothing: the pick goes on as
+    /// it is, without `take_over`.
+    pub ask: Option<String>,
+    /// The card's line under its state ([`ListedProfile::note`]).
+    pub last_used: Option<String>,
+}
+
+/// Command line flag beside `--as`: this connect takes the profile over.
+pub const TAKE_OVER_ARG: &str = "--take-over";
+
+/// The one rule every desktop shell follows for `p.seat.in_use`.
+pub fn takeover(p: &ListedProfile) -> Takeover {
+    use pf_l10n::client as m;
+    let Some((seat, used)) = (p.seat.as_ref()).and_then(|s| Some((s, s.in_use.as_ref()?))) else {
+        return Takeover::default();
+    };
+    let name = &p.display_name;
+    let ask = match used.by.as_deref() {
+        _ if used.may_take != Some(true) => None,
+        Some("desk") => Some(m::profile_take_desk_body(name)),
+        Some("device") => Some(match &seat.occupant {
+            Some(device) => m::profile_take_over_body(device, name),
+            None => m::profile_take_over_body_unnamed(name),
+        }),
+        _ => None,
+    };
+    let last_used = used.last_used_s.map(|s| match s {
+        0..60 => m::profile_last_used_just_now().into(),
+        60..3600 => m::profile_last_used_minutes(s / 60),
+        3600..86400 => m::profile_last_used_hours(s / 3600),
+        _ => m::profile_last_used_days(s / 86400),
+    });
+    Takeover { ask, last_used }
 }
 
 /// How often a client re-reads the list while a seat comes up.
@@ -504,11 +600,13 @@ pub fn wake(
 }
 
 /// What `unlock-challenge` answers: 32 fresh bytes, good once and only for the host's
-/// `pf_seats::unlock::CHALLENGE_LIFE`, and what the signed message names.
+/// `pf_seats::unlock::CHALLENGE_LIFE`, and what the signed message names. `device` is the
+/// fingerprint the host knows this device by; a host before 1.0.0 leaves it out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnlockChallenge {
     pub challenge: [u8; 32],
     pub names: ChallengeNames,
+    pub device: Option<[u8; 32]>,
 }
 
 /// What a key proof's message names besides the challenge and the two certificates.
@@ -522,13 +620,15 @@ pub enum ChallengeNames {
 
 impl UnlockChallenge {
     /// The host's answer, `{ "challenge": "<64 hex>", "seat": "<32 hex>" }` or
-    /// `{ "challenge": "<64 hex>", "profile": "<id>" }`. `None` for any other shape.
+    /// `{ "challenge": "<64 hex>", "profile": "<id>" }`, either with `"device": "<64 hex>"`.
+    /// `None` for any other shape.
     pub fn parse(body: &[u8]) -> Option<UnlockChallenge> {
         #[derive(Deserialize)]
         struct Wire {
             challenge: String,
             seat: Option<String>,
             profile: Option<String>,
+            device: Option<String>,
         }
         let w: Wire = serde_json::from_slice(body).ok()?;
         let lower_hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
@@ -539,10 +639,14 @@ impl UnlockChallenge {
             (None, Some(id)) if crate::unlock::is_profile_id(&id) => ChallengeNames::Profile(id),
             _ => return None,
         };
-        lower_hex(&w.challenge).then_some(())?;
+        let hash = |s: &str| lower_hex(s).then(|| crate::trust::parse_hex32(s))?;
         Some(UnlockChallenge {
-            challenge: crate::trust::parse_hex32(&w.challenge)?,
+            challenge: hash(&w.challenge)?,
             names,
+            device: match &w.device {
+                Some(device) => Some(hash(device)?),
+                None => None,
+            },
         })
     }
 }
@@ -686,6 +790,17 @@ mod tests {
         let seats = [row("anna", true), row("ben", true)];
         let one_seat = [row("anna", true)];
         let mixed = [row("anna", false), row("ben", true)];
+        let on_box = |id: &str, kind, take_turns| ListedProfile {
+            seat: Some(Seat {
+                kind,
+                take_turns,
+                ..Seat::default()
+            }),
+            ..row(id, false)
+        };
+        let shared = |id| on_box(id, SeatKind::Shared, false);
+        let door = [shared("anna"), shared("ben"), row("kid", true)];
+        let turns = [row("anna", false), on_box("kid", SeatKind::Desktop, true)];
         type Row<'a> = (Option<&'a [ListedProfile]>, &'a [Option<&'a str>], bool);
         let rows: &[Row] = &[
             // No list, or an empty one: one place, and it is taken.
@@ -704,6 +819,14 @@ mod tests {
             (Some(&mixed), &[Some("ben")], true),
             (Some(&mixed), &[None], true),
             (Some(&mixed), &[None, Some("ben")], false),
+            // A door lists a seat for a profile that shares the owner's desktop too.
+            (Some(&door), &[Some("anna")], true),
+            (Some(&door), &[Some("anna"), Some("kid")], false),
+            (Some(&door), &[Some("kid")], true),
+            (Some(&door[..2]), &[Some("anna")], false),
+            // Take-turns profiles play on the box's one console.
+            (Some(&turns), &[Some("kid")], false),
+            (Some(&turns), &[Some("anna")], false),
         ];
         for &(listed, in_use, want) in rows {
             let ids: Vec<_> = listed.unwrap_or_default().iter().map(|p| &p.id).collect();
@@ -979,6 +1102,74 @@ mod tests {
         assert_eq!(seen, vec![Ok(row("starting"))]);
     }
 
+    /// The contract's five example profiles, then what a newer or older host may send.
+    #[test]
+    fn a_profile_in_use_asks_and_says_when() {
+        let rows: Vec<ListedProfile> = serde_json::from_str(
+            r#"[
+ {"id":"kid","display_name":"Kid","seat":{"state":"occupied","port":9778,"occupant":"iPad",
+   "in_use":{"by":"device","last_used_s":720,"may_take":true}}},
+ {"id":"kid","display_name":"Kid","seat":{"state":"occupied","port":9778,
+   "in_use":{"by":"device","last_used_s":null,"may_take":true}}},
+ {"id":"kid","display_name":"Kid","seat":{"state":"occupied","port":9778,"occupant":"iPad",
+   "in_use":{"by":"device","last_used_s":30,"may_take":false}}},
+ {"id":"ben","display_name":"Ben","unlock":"key","seat":{"state":"ready","port":9779,
+   "in_use":{"by":"desk","last_used_s":null,"may_take":true}}},
+ {"id":"ben","display_name":"Ben","unlock":"key","seat":{"state":"ready","port":9779,
+   "in_use":{"by":"desk","last_used_s":null,"may_take":false}}}
+]"#,
+        )
+        .unwrap();
+        let device = "iPad is playing as Kid. The game keeps running and moves to this device.";
+        let unnamed =
+            "Another device is playing as Kid. The game keeps running and moves to this device.";
+        let desk = "Ben's desktop is open at the host. Its monitors turn off while you play.";
+        let want = [
+            (Some(device), "In use by iPad", Some("Last used 12 min ago")),
+            (Some(unnamed), "In use", None),
+            (None, "In use by iPad", Some("Last used just now")),
+            (Some(desk), "Open at the host", None),
+            (None, "Open at the host", None),
+        ];
+        assert_eq!(rows.len(), want.len());
+        for (i, (row, (ask, note, used))) in rows.iter().zip(want).enumerate() {
+            let got = takeover(row);
+            assert_eq!(got.ask.as_deref(), ask, "row {i}");
+            assert_eq!(row.note().as_deref(), Some(note), "row {i}");
+            assert_eq!(got.last_used.as_deref(), used, "row {i}");
+        }
+
+        let row = |in_use: &str| -> ListedProfile {
+            let raw = format!(r#"{{"id":"kid","seat":{{"state":"ready"{in_use}}}}}"#);
+            serde_json::from_str(&raw).unwrap()
+        };
+        for quiet in [
+            "",
+            r#","in_use":null"#,
+            r#","in_use":{}"#,
+            r#","in_use":{"by":null,"last_used_s":null,"may_take":null}"#,
+            r#","in_use":{"by":"robot","may_take":true}"#,
+        ] {
+            assert_eq!(takeover(&row(quiet)), Takeover::default(), "{quiet}");
+            assert_eq!(row(quiet).note(), None, "{quiet}");
+        }
+        let used = |s: u64| {
+            takeover(&row(&format!(r#","in_use":{{"last_used_s":{s}}}"#)))
+                .last_used
+                .unwrap()
+        };
+        for (s, line) in [
+            (59, "Last used just now"),
+            (60, "Last used 1 min ago"),
+            (3599, "Last used 59 min ago"),
+            (3600, "Last used 1 h ago"),
+            (86399, "Last used 23 h ago"),
+            (86400, "Last used 1 d ago"),
+        ] {
+            assert_eq!(used(s), line, "{s}");
+        }
+    }
+
     /// Who plays on a host for one connect: the shared picker cases through [`ask`], a list that
     /// came late, failed or empty, and the list read again after a refusal. A row where the two
     /// desktop shells compose apart holds `[GTK, WinUI]`.
@@ -1138,6 +1329,18 @@ mod tests {
             let (got, _) = ask(record, None, || None);
             assert_eq!(got, dial(None), "{case}, no link");
         }
+
+        // A host with an invite is not asked either, and still plays as the saved pick.
+        let link = "punktfunk://invite/0123456789abcdefghjkmnpqrstvwxyz?server=a.example&pq=";
+        let link = format!("{link}{}", "d".repeat(64));
+        let link = crate::deeplink::parse(&link).unwrap();
+        let joined = KnownHost {
+            invite: link.invite.map(Box::new),
+            ..host(Some(&kid))
+        };
+        assert!(joined.invite.is_some() && !asks(Some(&joined)));
+        let (got, _) = ask(Some(&joined), None, || panic!("not asked"));
+        assert_eq!(got, dial(Some("kid")));
 
         // The list read again after the host refused `kid` as unknown.
         for (case, fetched, want) in [

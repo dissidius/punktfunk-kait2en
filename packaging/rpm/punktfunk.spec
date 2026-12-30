@@ -212,6 +212,9 @@ Summary:        punktfunk management web console (Nitro SSR on bun + React)
 # Runtime is BUN (the console uses Nitro's `bun` preset + a Bun.serve TLS entry — node can't
 # run it), from punktfunk-bun, pinned to this exact build. No system nodejs/bun dependency.
 Requires:       %{name}-bun%{?_isa} = %{version}-%{release}
+# The menu entry this package ships runs the host's `ctl console-url --open`, and an older host
+# shipped the entry itself.
+Conflicts:      %{name} < %{version}
 
 %description web
 The browser console for a punktfunk streaming host: status, paired devices, and the SPAKE2
@@ -429,6 +432,7 @@ done
 for f in punktfunk-seats.service punktfunk-seat@.service; do
   install -Dm0644 packaging/linux/$f %{buildroot}%{_unitdir}/$f
 done
+install -Dm0644 scripts/punktfunk-seat-desk@.service %{buildroot}%{_userunitdir}/punktfunk-seat-desk@.service
 install -Dm0644 packaging/linux/punktfunk-seats-user.conf %{buildroot}%{_unitdir}/user@.service.d/50-punktfunk-seats.conf
 # The login helper's PAM service, in /usr/lib/pam.d on every architecture: libpam's own path.
 install -Dm0644 packaging/linux/punktfunk-seat.pam %{buildroot}%{_prefix}/lib/pam.d/punktfunk-seat
@@ -485,9 +489,6 @@ install -Dm0644 packaging/linux/50-punktfunk-nice.conf \
 install -Dm0755 target/release/punktfunk-tray %{buildroot}%{_bindir}/punktfunk-tray
 install -Dm0644 packaging/linux/io.unom.punktfunk.starthost.desktop \
                 %{buildroot}%{_datadir}/applications/io.unom.punktfunk.starthost.desktop
-# Opens the web console signed in: a person's own inside their seat, the operator's elsewhere.
-install -Dm0644 packaging/linux/io.unom.punktfunk.webconsole.desktop \
-                %{buildroot}%{_datadir}/applications/io.unom.punktfunk.webconsole.desktop
 for sz in 22x22 48x48; do
   for png in packaging/linux/icons/hicolor/$sz/apps/*.png; do
     install -Dm0644 "$png" %{buildroot}%{_datadir}/icons/hicolor/$sz/apps/"$(basename "$png")"
@@ -617,6 +618,10 @@ install -Dm0644 scripts/punktfunk-web.service      %{buildroot}%{_userunitdir}/p
 install -Dm0644 scripts/punktfunk-web-init.service %{buildroot}%{_userunitdir}/punktfunk-web-init.service
 install -Dm0755 scripts/web-init.sh                %{buildroot}%{_datadir}/punktfunk-web/web-init.sh
 install -Dm0644 web/web.env.example                %{buildroot}%{_datadir}/punktfunk-web/web.env.example
+# Opens the web console signed in: a person's own inside their seat, the operator's elsewhere.
+# Here and not in the host package: the entry opens nothing on a box without the console.
+install -Dm0644 packaging/linux/io.unom.punktfunk.webconsole.desktop \
+                %{buildroot}%{_datadir}/applications/io.unom.punktfunk.webconsole.desktop
 %endif
 
 %if %{with scripting}
@@ -736,7 +741,6 @@ install -Dm0755 "$(command -v bun)" %{buildroot}%{_libexecdir}/punktfunk-bun/bun
 %{_userunitdir}/punktfunk-kde-session.service
 %{_datadir}/applications/io.unom.punktfunk.host.desktop
 %{_datadir}/applications/io.unom.punktfunk.starthost.desktop
-%{_datadir}/applications/io.unom.punktfunk.webconsole.desktop
 %{_datadir}/icons/hicolor/*/apps/punktfunk-tray*.png
 %if %{defined pf_prebuilt_steamvr_driver}
 %dir %{_prefix}/lib/punktfunk
@@ -760,6 +764,7 @@ install -Dm0755 "$(command -v bun)" %{buildroot}%{_libexecdir}/punktfunk-bun/bun
 %{_libexecdir}/punktfunk/door-remove
 %{_unitdir}/punktfunk-seats.service
 %{_unitdir}/punktfunk-seat@.service
+%{_userunitdir}/punktfunk-seat-desk@.service
 %{_unitdir}/user@.service.d/50-punktfunk-seats.conf
 %{_prefix}/lib/pam.d/punktfunk-seat
 %{_unitdir}/punktfunk-door.service
@@ -806,6 +811,7 @@ install -Dm0755 "$(command -v bun)" %{buildroot}%{_libexecdir}/punktfunk-bun/bun
 %{_datadir}/punktfunk-web/web.env.example
 %{_userunitdir}/punktfunk-web.service
 %{_userunitdir}/punktfunk-web-init.service
+%{_datadir}/applications/io.unom.punktfunk.webconsole.desktop
 %endif
 
 %if %{with scripting}

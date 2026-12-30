@@ -296,6 +296,7 @@ pub fn run(opts: Options) -> Result<()> {
                 chroma: encode::ChromaFormat::Yuv420,
                 cursor_blend: false,                         // no cursor to blend
                 slices: crate::session_plan::DEFAULT_SLICES, // no client decoder
+                single_reference: false,
                 full_range: true,
             },
         )
@@ -714,6 +715,7 @@ mod plat {
         )
         .mirroring(mirrored);
         capture::open_driver_encoder(
+            resolved,
             &plan,
             capturer,
             punktfunk_core::video_fit::Reframe::full(size),

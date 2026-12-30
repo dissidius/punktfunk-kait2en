@@ -89,7 +89,7 @@ const COMPOSITORS: &[(&str, Label)] = &[
 /// and the picked role's hint as the caption.
 fn host_screen_combo(cx: &Cx) -> (ComboBox, &'static str) {
     let known = crate::trust::KnownHosts::load();
-    let answers: Vec<(&str, Targets)> = (known.hosts.iter().filter(|k| k.paired))
+    let answers: Vec<(&str, Targets)> = (known.hosts.iter().filter(|k| k.answers()))
         .filter_map(|k| Some((k.name.as_str(), display_targets::cached(&k.fp_hex)?)))
         .collect();
     let hosts: Vec<(&str, &Targets)> = answers.iter().map(|(n, t)| (*n, t)).collect();
@@ -463,6 +463,7 @@ pub(super) fn display_section(cx: &Cx) -> Vec<View> {
     let vrr_toggle = setting_toggle(cx, scope, "allow_vrr", s.allow_vrr, |s, on| {
         s.allow_vrr = on
     });
+    let upscale_toggle = setting_toggle(cx, scope, "upscale", s.upscale, |s, on| s.upscale = on);
 
     let mut out = group(
         cx.pal,
@@ -583,6 +584,12 @@ pub(super) fn display_section(cx: &Cx) -> Vec<View> {
             scale_control,
             client::player_render_scale_hint(),
         ),
+        described_overridable(
+            cx,
+            &rows::UPSCALE,
+            upscale_toggle,
+            client::player_upscale_hint(),
+        ),
         // The hint is the message the GTK client's `CHROMA` row shares; it names the gate.
         described_overridable(
             cx,
@@ -633,6 +640,7 @@ pub(super) fn display_section(cx: &Cx) -> Vec<View> {
     let changed = [
         smoothing && s.smooth_buffer != d.smooth_buffer,
         s.render_scale != d.render_scale,
+        s.upscale != d.upscale,
         s.enable_444 != d.enable_444,
         s.ten_bit_sdr != d.ten_bit_sdr,
         s.vsync != d.vsync,
@@ -645,6 +653,7 @@ pub(super) fn display_section(cx: &Cx) -> Vec<View> {
     let overridden = [
         "smooth_buffer",
         "render_scale",
+        "upscale",
         "enable_444",
         "ten_bit_sdr",
         "vsync",

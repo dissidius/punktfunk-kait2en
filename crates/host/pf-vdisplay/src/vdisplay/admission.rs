@@ -41,12 +41,20 @@ pub struct LiveDisplay {
     /// What its capture hands every session, where one stream feeds them all (gamescope).
     /// `None`: each session casts the display itself, at a format of its own.
     pub format: Option<SampleFormat>,
+    /// The connector of the physical monitor it is, `None` for a virtual display.
+    pub monitor: Option<String>,
 }
 
 impl LiveDisplay {
     /// The range a joiner streams it at: a shared capture's own, else what the display is lit in.
     pub fn stream_hdr(&self) -> bool {
         self.format.map_or(self.hdr, |f| f.hdr)
+    }
+
+    /// The screen a joiner asks for: the monitor it is, else its own, which the join makes this.
+    pub fn screen(&self) -> policy::DisplayTarget {
+        let monitor = self.monitor.clone();
+        monitor.map_or(policy::DisplayTarget::Own, policy::DisplayTarget::Monitor)
     }
 }
 
@@ -313,18 +321,29 @@ fn settling(conflict: ModeConflict, theirs: &[LiveSession]) -> bool {
     theirs.iter().any(|s| s.moving || (alone && off_lit(s)))
 }
 
-/// [`admit_under`] this client's [`effective_conflict`], so it may wait as that does. When
-/// `Separate` would mint a second display, also apply `max_displays`. Fail-closed: a display we
-/// cannot afford is declined here, never admitted then degrading a live sibling
-/// (`design/windows-parallel-virtual-displays.md`).
+/// [`admit_asking`] for a connect that asks to take nothing over.
 pub fn admit(
     req_identity: Option<[u8; 32]>,
     mode: (u32, u32, u32),
     stop: Arc<AtomicBool>,
 ) -> (Admission, Reservation) {
+    admit_asking(req_identity, mode, stop, false)
+}
+
+/// [`admit_under`] this client's rule ([`policy::DisplayPolicyStore::conflict_for`]), so it may
+/// wait as that does. `take_over` is its hello's: only a seat reads it. When `Separate` would
+/// mint a second display, also apply `max_displays`. Fail-closed: a display we cannot afford is
+/// declined here, never admitted then degrading a live sibling
+/// (`design/windows-parallel-virtual-displays.md`), and never by stopping one.
+pub fn admit_asking(
+    req_identity: Option<[u8; 32]>,
+    mode: (u32, u32, u32),
+    stop: Arc<AtomicBool>,
+    take_over: bool,
+) -> (Admission, Reservation) {
     // The table lock covers `decide` and the row only: every connect and mgmt read waits on
     // this table, so the budget check below runs after it is released.
-    let conflict = effective_conflict(req_identity);
+    let conflict = policy::prefs().conflict_for(policy::fp_hex(req_identity).as_deref(), take_over);
     let (decision, reservation) = admit_under(conflict, req_identity, mode, stop);
 
     // Enforce `max_displays` here, not in `acquire`. A mid-stream rebuild
@@ -335,7 +354,7 @@ pub fn admit(
     if matches!(decision, Admission::Separate) {
         // Lingering displays are not counted: `acquire` reuses the requester's or evicts one.
         // Pinned ones count with nobody live, since nothing evicts them, except the requester's
-        // own: its create takes that one back.
+        // own, which its create takes back, and the ones kept for a game.
         let max = policy::prefs().get().effective().max_displays;
         let held = super::registry::budget_display_count(req_identity);
         if held >= max {
@@ -355,8 +374,7 @@ pub fn admit(
         let max = policy::prefs().get().effective().max_displays;
         // The requester's own slot is the monitor its create reuses or resizes in place; its
         // further screens' monitors are its own too.
-        let own =
-            super::identity::peek_slot(req_identity, (mode.0, mode.1), policy::Identity::PerClient);
+        let own = super::identity::peek_slot(req_identity, (mode.0, mode.1));
         let req = policy::fp_hex(req_identity);
         let mine = |slot| super::identity::belongs_to(Some(slot), req.as_deref());
         let slots = (super::manager::snapshot().iter())
@@ -503,9 +521,9 @@ pub fn company(own: &Arc<AtomicBool>) -> bool {
     others && policy::prefs().get().any_join()
 }
 
-/// The session holding `own` is about to change the range of its capture. `None` while another
-/// client may be on a capture, on a host that lets one join: a joiner takes it as it read it.
-/// A connect still waiting for its answer waits on while the claim is held.
+/// The session holding `own` is about to change the range or size of its capture. `None` while
+/// another client may be on a capture, on a host that lets one join: a joiner takes it as it
+/// read it. A connect still waiting for its answer waits on while the claim is held.
 pub fn move_format(own: &Arc<AtomicBool>) -> Option<FormatMove> {
     // Read before the table lock, which every connect waits on.
     let joins = policy::prefs().get().any_join();
@@ -550,13 +568,15 @@ pub fn publish_format(stop: &Arc<AtomicBool>, format: SampleFormat) {
 }
 
 /// Where the display of the session holding `stop` runs now, for the next joiner: its
-/// compositor, route and colour, and `format` where its sessions share one capture.
+/// compositor, route and colour, `format` where its sessions share one capture, and the
+/// `monitor` it is.
 pub fn publish_display(
     stop: &Arc<AtomicBool>,
     compositor: crate::Compositor,
     route: Option<crate::GamescopeRoute>,
     hdr: bool,
     format: SampleFormat,
+    monitor: Option<String>,
 ) {
     let mut live = table().lock().unwrap();
     let rows = live.iter_mut().filter(|s| Arc::ptr_eq(&s.stop, stop));
@@ -565,6 +585,7 @@ pub fn publish_display(
         d.route = route.clone();
         d.hdr = hdr;
         d.format = shares_capture(Some(compositor)).then_some(format);
+        d.monitor = monitor.clone();
     }
 }
 
@@ -575,6 +596,15 @@ pub fn join_target(own: &Arc<AtomicBool>) -> Option<((u32, u32, u32), LiveDispla
     (live.iter())
         .filter(|s| !Arc::ptr_eq(&s.stop, own))
         .find_map(|s| Some((s.mode, s.display.clone()?)))
+}
+
+/// The identity of the session a new device joins under `join`, as [`decide`] picks it: the oldest
+/// that streams. `Some(None)` is a session without a certificate.
+pub fn streaming() -> Option<Option<[u8; 32]>> {
+    let live = table().lock().unwrap();
+    live.iter()
+        .find(|s| s.display.is_some())
+        .map(|s| s.identity)
 }
 
 /// The mode the display of the session holding `stop` now runs, for the next joiner: it is
@@ -966,19 +996,22 @@ mod tests {
                 client: "steam".into(),
             };
             let game = crate::Compositor::Gamescope;
-            publish_display(&owner, game, Some(managed.clone()), false, fmt);
+            publish_display(&owner, game, Some(managed.clone()), false, fmt, None);
             let (mode, d) = join_target(&own).expect("the owner streams");
+            assert_eq!(d.screen(), policy::DisplayTarget::Own);
             assert_eq!(
                 (mode, d.compositor, d.route),
                 (MODE, Some(game), Some(managed))
             );
             assert_eq!(d.format, Some(fmt), "gamescope shares one capture");
-            publish_display(&owner, crate::Compositor::Kwin, None, false, fmt);
+            let monitor = Some("DP-1".to_string());
+            publish_display(&owner, crate::Compositor::Kwin, None, false, fmt, monitor);
             let (_, d) = join_target(&own).expect("the owner streams");
             assert_eq!(
                 (d.compositor, d.format),
                 (Some(crate::Compositor::Kwin), None)
             );
+            assert_eq!(d.screen(), policy::DisplayTarget::Monitor("DP-1".into()));
         });
     }
 
@@ -1283,11 +1316,7 @@ mod tests {
             std::fs::write(pf_paths::config_dir().join("display-settings.json"), doc).unwrap();
             let display = |n: u8| {
                 let fake = crate::fake::FakeDisplay::new("kwin");
-                let slot = crate::identity::resolve_slot(
-                    fp(n),
-                    (MODE.0, MODE.1),
-                    crate::policy::Identity::PerClient,
-                );
+                let slot = crate::identity::resolve_slot(fp(n), (MODE.0, MODE.1));
                 fake.script(|s| s.identity_slot = slot);
                 let mode = crate::Mode {
                     width: MODE.0,

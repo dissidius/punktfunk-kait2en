@@ -4,14 +4,18 @@
 //! screen's layout; callers pass both.
 
 use super::paint::fill;
+#[cfg(test)]
+use super::tokens::pitch;
 use super::tokens::{Type, HALF_CAP};
 use anyhow::{anyhow, Result};
 use skia_safe::textlayout::{
     FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextAlign, TextStyle,
     TypefaceFontProvider,
 };
-use skia_safe::{Canvas, Color4f, Data, Font, FontMgr, FontStyle, Point, Typeface, Unichar};
-use std::cell::{Cell, RefCell};
+use skia_safe::{
+    Canvas, Color4f, Data, Font, FontMgr, FontStyle, GlyphId, Paint, Point, Typeface, Unichar,
+};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 
 /// Geist weights, matching the Apple client's `.geist(size, weight)`.
@@ -48,8 +52,12 @@ pub struct Fonts {
     /// takes it) so a scrolling shelf reuses the same layout. `RefCell`: every draw
     /// path is `&self` and the shell is one render thread.
     paragraphs: RefCell<HashMap<ParaKey, Cached>>,
+    /// [`Fonts::digits`] of each weight, found at the first use.
+    digits: [OnceCell<[GlyphId; 10]>; 4],
     /// Liveness clock, bumped by [`Fonts::begin_frame`].
     frame: Cell<u64>,
+    /// What is drawn now goes into a layer ([`Fonts::in_layer`]).
+    layer: Cell<bool>,
 }
 
 /// Faces found for chars Geist lacks, under one UI language: the language picks among the
@@ -112,6 +120,36 @@ fn sized(face: &Typeface, size: f64) -> Font {
     f
 }
 
+/// Draws the `glyphs` of a run from `at`, each where it stands on `canvas` outside of any layer.
+///
+/// Skia puts a glyph on a whole pixel down and a quarter of one across, rounded from the sum of its
+/// offset in the run and the run's place on the device. A layer is a device with a corner of its own:
+/// there the sum has another rounding error, and a glyph half-way between two quarters goes to the
+/// other one. This rounds the sum that the canvas has, and hands Skia places that are no longer
+/// half-way. Of a canvas that scales or turns, whose letters stand elsewhere in each frame, it keeps
+/// `offsets`.
+fn draw_steady(
+    canvas: &Canvas,
+    glyphs: &[GlyphId],
+    offsets: &[Point],
+    at: Point,
+    font: &Font,
+    paint: &Paint,
+) {
+    let m = canvas.local_to_device_as_3x3();
+    if !m.is_translate() {
+        return canvas.draw_glyphs_at(glyphs, offsets, at, font, paint);
+    }
+    let (dx, dy) = (m.translate_x(), m.translate_y());
+    let (x, y) = (at.x + dx + 0.125, at.y + dy + 0.5);
+    let steady = |o: &Point| {
+        let across = ((o.x + x) * 4.0).floor() / 4.0;
+        Point::new(across - dx, (o.y + y).floor() - dy)
+    };
+    let places: Vec<Point> = offsets.iter().map(steady).collect();
+    canvas.draw_glyphs_at(glyphs, &places[..], Point::default(), font, paint);
+}
+
 fn font_style(w: W) -> FontStyle {
     use skia_safe::font_style::{Slant, Weight, Width};
     match w {
@@ -156,6 +194,8 @@ struct ParaKey {
     max_w: u32,
     /// ARGB, as `[a, r, g, b]`.
     color: [u8; 4],
+    /// [`Styled::pitch`], where it is set.
+    pitch: Option<u64>,
     /// The UI language: it picks the Han face.
     lang: &'static str,
 }
@@ -186,6 +226,12 @@ fn shape(collection: &FontCollection, families: &[String], key: &ParaKey) -> Par
     let [a, r, g, b] = key.color;
     ts.set_color(skia_safe::Color::from_argb(a, r, g, b));
     ts.set_font_style(font_style(key.weight));
+    if let Some(pitch) = key.pitch {
+        ts.set_height(f64::from_bits(pitch) as f32);
+        ts.set_height_override(true);
+        // The air is as much over the letters as under them.
+        ts.set_half_leading(true);
+    }
     style.set_text_style(&ts);
     let mut builder = ParagraphBuilder::new(&style, collection.clone());
     builder.add_text(&key.text);
@@ -259,7 +305,9 @@ fn build(fallback: &[&[u8]], mgr: FontMgr, system: FontMgr) -> Result<Fonts> {
         fallback: RefCell::default(),
         missing: RefCell::default(),
         paragraphs: RefCell::new(HashMap::new()),
+        digits: Default::default(),
         frame: Cell::new(0),
+        layer: Cell::new(false),
     };
     fonts.add_fallback(fallback)?;
     Ok(fonts)
@@ -273,6 +321,11 @@ impl Fonts {
             W::SemiBold => &self.semibold,
             W::Bold => &self.bold,
         }
+    }
+
+    /// How many of the host's own faces it holds. Text may measure another size once it grows.
+    pub(crate) fn faces(&self) -> usize {
+        self.extra.len()
     }
 
     /// Register `faces` after the fallback faces already held; each blob is one face, made by
@@ -396,6 +449,101 @@ impl Fonts {
         }
     }
 
+    /// Whether what is drawn from here on goes into a layer that is no larger than it has to be. Its
+    /// letters then stand where they do without one ([`draw_steady`]).
+    pub(crate) fn in_layer(&self, on: bool) {
+        self.layer.set(on);
+    }
+
+    /// One face's run of [`Self::put`].
+    fn run(&self, canvas: &Canvas, text: &str, at: Point, font: &Font, paint: &Paint) {
+        if !self.layer.get() {
+            canvas.draw_str(text, at, font, paint);
+            return;
+        }
+        let glyphs = font.str_to_glyphs_vec(text);
+        let mut offsets = vec![Point::default(); glyphs.len()];
+        font.get_pos(&glyphs, &mut offsets, None);
+        draw_steady(canvas, &glyphs, &offsets, at, font, paint);
+    }
+
+    /// The glyphs that [`Self::figures`] draws 0 to 9 with. Geist has digits of one width under
+    /// the font feature `tnum`, which only a shaped text reaches. A face without them gives its
+    /// plain digits.
+    fn digits(&self, w: W) -> &[GlyphId; 10] {
+        self.digits[w as usize].get_or_init(|| {
+            const ALL: &str = "0123456789";
+            let mut text = TextStyle::new();
+            text.set_font_families(&["Geist"]);
+            text.set_font_style(font_style(w));
+            text.add_font_feature("tnum", 1);
+            let mut style = ParagraphStyle::new();
+            style.set_text_style(&text);
+            let mut builder = ParagraphBuilder::new(&style, self.collection.clone());
+            builder.add_text(ALL);
+            let mut line = builder.build();
+            line.layout(f32::INFINITY);
+            let mut shaped = Vec::new();
+            line.visit(|_, run| shaped.extend(run.into_iter().flat_map(|r| r.glyphs())));
+
+            let font = self.font(w, 1000.0);
+            let one_width = |ids: &[GlyphId; 10]| {
+                let mut widths = [0.0; 10];
+                font.get_widths(ids, &mut widths);
+                widths.iter().all(|w| *w == widths[0])
+            };
+            (shaped.try_into().ok().filter(one_width)).unwrap_or_else(|| {
+                let mut plain = [0; 10];
+                font.str_to_glyphs(ALL, &mut plain);
+                plain
+            })
+        })
+    }
+
+    /// Draws `text` with every digit as wide as any other, so a number that changes moves nothing
+    /// beside it. Answers the advance, and with no canvas only that. A digit narrower than the
+    /// widest one, of a face that has no digits of one width, stands in the middle of its cell.
+    /// The advances add up in `f64`, where the sum is exact: two numbers of as many digits are as
+    /// wide to the last bit, wherever the point stands in them.
+    fn figures(&self, to: Option<(&Canvas, Point, Color4f)>, text: &str, w: W, size: f64) -> f32 {
+        let digits = self.digits(w);
+        let mut wide = [0.0; 10];
+        self.font(w, size).get_widths(digits, &mut wide);
+        let cell = wide.into_iter().fold(0.0, f32::max);
+        let whole = || vec![(text, self.face(w).clone())];
+        let mut pen = 0.0_f64;
+        for (part, face) in self.runs(text, w).unwrap_or_else(whole) {
+            let font = sized(&face, size);
+            let mut glyphs = font.str_to_glyphs_vec(part);
+            let mut widths = vec![0.0; glyphs.len()];
+            font.get_widths(&glyphs, &mut widths);
+            let mut offsets = Vec::with_capacity(glyphs.len());
+            for ((c, glyph), width) in part.chars().zip(&mut glyphs).zip(widths) {
+                let digit = c.to_digit(10).map(|d| d as usize);
+                let air = digit.map_or(0.0, |d| (cell - wide[d]) / 2.0);
+                *glyph = digit.map_or(*glyph, |d| digits[d]);
+                offsets.push(Point::new((pen + f64::from(air)) as f32, 0.0));
+                pen += f64::from(digit.map_or(width, |_| cell));
+            }
+            let Some((canvas, at, color)) = to else {
+                continue;
+            };
+            if self.layer.get() {
+                draw_steady(canvas, &glyphs, &offsets, at, &font, &fill(color));
+            } else {
+                canvas.draw_glyphs_at(&glyphs, &offsets[..], at, &font, &fill(color));
+            }
+            #[cfg(test)]
+            {
+                let left = offsets.first().map_or(pen as f32, |o| o.x);
+                let run = (at.x + left, pen as f32 - left);
+                let rows = (at.y - size as f32 * 0.8, at.y + size as f32 * 0.25);
+                crate::textprobe::run(canvas, part, run, rows, None, glyphs.contains(&0));
+            }
+        }
+        pen as f32
+    }
+
     /// `draw_str` at a baseline, not a top edge.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
@@ -417,6 +565,7 @@ impl Fonts {
             fonts: self,
             weight: style.weight,
             size: style.size * k,
+            pitch: None,
         }
     }
 
@@ -441,13 +590,15 @@ impl Fonts {
         match &runs {
             None => {
                 let font = self.font(w, size);
-                canvas.draw_str(text, Point::new(x as f32, baseline as f32), &font, &paint);
+                let at = Point::new(x as f32, baseline as f32);
+                self.run(canvas, text, at, &font, &paint);
             }
             Some(runs) => {
                 let mut pen = x as f32;
                 for (t, face) in runs {
                     let font = sized(face, size);
-                    canvas.draw_str(t, Point::new(pen, baseline as f32), &font, &paint);
+                    let at = Point::new(pen, baseline as f32);
+                    self.run(canvas, t, at, &font, &paint);
                     pen += font.measure_str(t, None).0;
                 }
             }
@@ -480,7 +631,7 @@ impl Fonts {
     pub fn begin_frame(&self) {
         self.frame.set(self.frame.get().wrapping_add(1));
         #[cfg(test)]
-        crate::el::frame_begins();
+        crate::render::frame_begins();
     }
 
     #[cfg(test)]
@@ -502,6 +653,7 @@ impl Fonts {
         size: f64,
         color: Color4f,
         max_w: f64,
+        pitch: Option<f64>,
         at: Point,
     ) -> f64 {
         let frame = self.frame.get();
@@ -518,6 +670,7 @@ impl Fonts {
                 let c = color.to_color();
                 [c.a(), c.r(), c.g(), c.b()]
             },
+            pitch: pitch.map(f64::to_bits),
             lang: pf_l10n::language(),
         };
         let mut cache = self.paragraphs.borrow_mut();
@@ -532,7 +685,17 @@ impl Fonts {
         });
         entry.used = frame;
         if let Some(canvas) = canvas {
-            entry.para.paint(canvas, at);
+            if self.layer.get() {
+                let paint = fill(Color4f::from(color.to_color()));
+                entry.para.visit(|_, run| {
+                    if let Some(run) = run {
+                        let (at, font) = (at + run.origin(), run.font());
+                        draw_steady(canvas, run.glyphs(), run.positions(), at, font, &paint);
+                    }
+                });
+            } else {
+                entry.para.paint(canvas, at);
+            }
             #[cfg(test)]
             {
                 let line = entry.para.longest_line();
@@ -577,6 +740,7 @@ impl Fonts {
             size,
             color,
             max_w,
+            None,
             at,
         );
     }
@@ -597,7 +761,17 @@ impl Fonts {
         max_w: f64,
     ) -> f64 {
         let at = Point::new(x as f32, y as f32);
-        self.draw_paragraph(Some(canvas), text, Para::Leading, w, size, color, max_w, at)
+        self.draw_paragraph(
+            Some(canvas),
+            text,
+            Para::Leading,
+            w,
+            size,
+            color,
+            max_w,
+            None,
+            at,
+        )
     }
 
     /// Left-aligned title at `(x, y)` top edge, at most three lines then an ellipsis.
@@ -615,14 +789,24 @@ impl Fonts {
         max_w: f64,
     ) -> f64 {
         let at = Point::new(x as f32, y as f32);
-        self.draw_paragraph(Some(canvas), text, Para::Title, w, size, color, max_w, at)
+        self.draw_paragraph(
+            Some(canvas),
+            text,
+            Para::Title,
+            w,
+            size,
+            color,
+            max_w,
+            None,
+            at,
+        )
     }
 
     /// The height [`title`](Self::title) draws at `max_w`, without drawing it. Same
     /// cache entry, so measuring before drawing shapes once.
     pub fn title_height(&self, text: &str, w: W, size: f64, color: Color4f, max_w: f64) -> f64 {
         let at = Point::new(0.0, 0.0);
-        self.draw_paragraph(None, text, Para::Title, w, size, color, max_w, at)
+        self.draw_paragraph(None, text, Para::Title, w, size, color, max_w, None, at)
     }
 
     /// Left-aligned heading at `(x, y)`, one ellipsized line at `max_w`. A wrap would
@@ -640,7 +824,17 @@ impl Fonts {
         max_w: f64,
     ) {
         let at = Point::new(x as f32, y as f32);
-        self.draw_paragraph(Some(canvas), text, Para::Heading, w, size, color, max_w, at);
+        self.draw_paragraph(
+            Some(canvas),
+            text,
+            Para::Heading,
+            w,
+            size,
+            color,
+            max_w,
+            None,
+            at,
+        );
     }
 
     /// One line, ellipsized to `max_w`, at a baseline. For titles that exceed their tile.
@@ -694,9 +888,21 @@ pub struct Styled<'f> {
     weight: W,
     /// Device px.
     size: f64,
+    /// [`Self::pitch`]
+    pitch: Option<f64>,
 }
 
 impl Styled<'_> {
+    /// The same with its paragraphs' lines `em` of the size apart, for [`centered`](Self::centered)
+    /// and [`leading`](Self::leading): [`pitch`](super::pitch) has the shares. Without it they are as
+    /// far apart as the face says.
+    pub(crate) fn pitch(self, em: f64) -> Self {
+        Styled {
+            pitch: Some(em),
+            ..self
+        }
+    }
+
     /// The size, device px.
     pub fn size(&self) -> f64 {
         self.size
@@ -709,6 +915,17 @@ impl Styled<'_> {
     pub fn draw(&self, canvas: &Canvas, text: &str, x: f64, baseline: f64, color: Color4f) {
         self.fonts
             .draw(canvas, text, x, baseline, self.weight, self.size, color);
+    }
+
+    /// The advance [`figures`](Self::figures) gives `text`.
+    pub(crate) fn measure_figures(&self, text: &str) -> f32 {
+        self.fonts.figures(None, text, self.weight, self.size)
+    }
+
+    /// [`draw`](Self::draw) with digits of one width ([`Fonts::figures`]).
+    pub(crate) fn figures(&self, canvas: &Canvas, text: &str, at: Point, color: Color4f) {
+        let to = Some((canvas, at, color));
+        self.fonts.figures(to, text, self.weight, self.size);
     }
 
     pub fn draw_clipped(
@@ -753,8 +970,8 @@ impl Styled<'_> {
         y: f64,
         max_w: f64,
     ) {
-        self.fonts
-            .centered(canvas, text, self.weight, self.size, color, cx, y, max_w);
+        let at = Point::new((cx - max_w / 2.0) as f32, y as f32);
+        self.paragraph(Some(canvas), text, Para::Centered, color, max_w, at);
     }
 
     pub fn leading(
@@ -766,16 +983,29 @@ impl Styled<'_> {
         y: f64,
         max_w: f64,
     ) -> f64 {
-        self.fonts
-            .leading(canvas, text, self.weight, self.size, color, x, y, max_w)
+        let at = Point::new(x as f32, y as f32);
+        self.paragraph(Some(canvas), text, Para::Leading, color, max_w, at)
     }
 
     /// The height [`leading`](Self::leading) draws at `max_w` in `color`, without drawing it.
     /// Same cache entry, so measuring before drawing shapes once.
     pub fn leading_height(&self, text: &str, color: Color4f, max_w: f64) -> f64 {
-        let (w, size, at) = (self.weight, self.size, Point::new(0.0, 0.0));
+        self.paragraph(None, text, Para::Leading, color, max_w, Point::default())
+    }
+
+    /// [`Fonts::draw_paragraph`] at this weight, size and pitch.
+    fn paragraph(
+        &self,
+        canvas: Option<&Canvas>,
+        text: &str,
+        kind: Para,
+        color: Color4f,
+        max_w: f64,
+        at: Point,
+    ) -> f64 {
+        let (w, size, pitch) = (self.weight, self.size, self.pitch);
         self.fonts
-            .draw_paragraph(None, text, Para::Leading, w, size, color, max_w, at)
+            .draw_paragraph(canvas, text, kind, w, size, color, max_w, pitch, at)
     }
 }
 
@@ -827,6 +1057,69 @@ mod tests {
         let size = 17.0 * 1.5;
         assert_eq!(tile.size(), size);
         assert_eq!(tile.measure("Ready"), fonts.measure("Ready", W::Bold, size));
+    }
+
+    /// A paragraph with a set pitch has its lines that far apart, and one without keeps the face's own.
+    #[test]
+    fn a_paragraph_takes_the_pitch_it_is_given() {
+        let (fonts, ink) = (test_fonts(&[]), Color4f::new(1.0, 1.0, 1.0, 1.0));
+        let own = fonts.at(Type::GUIDE, 1.0);
+        let set = own.pitch(pitch::BODY);
+        let high = |style: Styled, lines| {
+            let text = vec!["A line"; lines].join("\n");
+            style.leading_height(&text, ink, 400.0)
+        };
+        assert_eq!([1, 3].map(|n| high(set, n)), [22.0, 66.0]);
+        assert!(high(own, 3) < high(set, 3));
+        assert_eq!(set.pitch(1.0).measure("A line"), own.measure("A line"));
+    }
+
+    /// Each weight has ten more digits, all of one width, and its plain 1 is not one of them. A
+    /// number is as wide as any other with as many digits.
+    #[test]
+    fn figures_take_the_digits_of_one_width() {
+        let fonts = test_fonts(&[]);
+        for w in [W::Regular, W::Medium, W::SemiBold, W::Bold] {
+            let digits = *fonts.digits(w);
+            let font = fonts.font(w, 1000.0);
+            assert_eq!(BTreeSet::from(digits).len(), 10);
+            assert_ne!(digits[1], font.unichar_to_glyph('1' as Unichar));
+            let mut widths = [0.0; 10];
+            font.get_widths(&digits, &mut widths);
+            assert!(widths[0] > 0.0 && widths.iter().all(|w| *w == widths[0]));
+            let wide = |text| fonts.figures(None, text, w, 14.0);
+            assert_eq!(wide("111.1 ms"), wide("408.4 ms"));
+            assert_eq!(wide("0.000 ms"), wide("000.0 ms"), "the point's place");
+        }
+    }
+
+    /// What is drawn is the 1 as wide as the other digits, not the plain one.
+    #[test]
+    fn figures_draw_the_wide_one() {
+        let (fonts, ink) = (test_fonts(&[]), Color4f::new(1.0, 1.0, 1.0, 1.0));
+        let drawn = |figures: bool| {
+            let mut surface = skia_safe::surfaces::raster_n32_premul((40, 40)).unwrap();
+            let (canvas, note) = (surface.canvas(), fonts.at(Type::NOTE, 2.0));
+            match figures {
+                true => note.figures(canvas, "1", Point::new(4.0, 32.0), ink),
+                false => note.draw(canvas, "1", 4.0, 32.0, ink),
+            }
+            surface.peek_pixels().unwrap().bytes().unwrap().to_vec()
+        };
+        assert_ne!(drawn(true), drawn(false));
+    }
+
+    /// A face with no digits of one width has its plain ones in cells as wide as its widest.
+    #[test]
+    fn plain_digits_stand_in_even_cells() {
+        let fonts = test_fonts(&[]);
+        let font = fonts.font(W::Medium, 14.0);
+        let mut plain = [0; 10];
+        font.str_to_glyphs("0123456789", &mut plain);
+        assert!(fonts.digits[W::Medium as usize].set(plain).is_ok());
+        let wide = |text| fonts.figures(None, text, W::Medium, 14.0);
+        assert_eq!(wide("11"), wide("00"));
+        assert_eq!(wide("11"), 2.0 * font.measure_str("0", None).0);
     }
 
     /// Latin and Cyrillic stay one Geist `draw_str`, at the width Geist alone gives.

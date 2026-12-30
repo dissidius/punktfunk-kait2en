@@ -17,22 +17,24 @@
 #![warn(clippy::unchecked_time_subtraction)]
 
 use crate::session_main::{
-    arg_flag, arg_value, fullscreen_mode, parse_host_port, session_params, stats_tier, window_pos,
+    arg_flag, arg_value, connect_timeout, fullscreen_mode, note_connected, pad_session_setup,
+    parse_host_port, session_params, stats_tier, window_pos,
 };
 use pf_client_core::connect::{CardKey, HostTarget};
 use pf_client_core::gamepad::{is_steam_deck, GamepadService, PadReading};
 use pf_client_core::library::ShelfStep;
 use pf_client_core::orchestrate::{self, emit, exit, SessionLine, WakeOutcome};
+use pf_client_core::session::Join;
 use pf_client_core::sides::SideId;
-use pf_client_core::{discovery, hide, host_list, library, profiles, start, trust};
+use pf_client_core::{discovery, hide, host_list, library, presets, profiles, start, trust};
 use pf_console_ui::{
     ConsoleCmd, ConsoleEntry, ConsoleHandles, ConsoleOptions, ConsoleShared, HiddenAnswer,
-    HideAnswer, HostRow, LibraryGame, LibraryPhase, LibraryShared, PadTestState, PairPhase,
-    PairStatus, ProfilesAnswer, RequestKey, SeatWake, SkiaOverlay, SpeedPhase, WakeStatus,
+    HideAnswer, HostRow, LibraryGame, LibraryPhase, LibraryShared, PadSessionPhase, PadTestState,
+    PairPhase, PairStatus, ProfilesAnswer, RequestKey, SeatWake, SkiaOverlay, SpeedPhase,
+    WakeStatus,
 };
 use pf_presenter::overlay::OverlayAction;
 use pf_presenter::ActionOutcome;
-use punktfunk_core::input::gamepad as wire;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -99,14 +101,6 @@ fn console_entry(
     }
 }
 
-/// The session let us in: the host's last-used stamp moves, and its library port from the
-/// Welcome is recorded (`0` = none advertised, a no-op).
-fn note_connected(fingerprint: [u8; 32], mgmt_port: u16) {
-    let fp_hex = trust::hex(&fingerprint);
-    trust::touch_last_used(&fp_hex);
-    trust::learn_mgmt_port_by_fp(&fp_hex, mgmt_port);
-}
-
 /// What the launch handler holds across actions: the client identity for the session,
 /// `--all-screens`, and the model of the console that raises the actions, which holds a
 /// launch's profile unlock.
@@ -148,6 +142,7 @@ impl Launcher {
                 title,
                 preset,
                 profile,
+                take_over,
             } => {
                 let consoles = self.consoles.borrow();
                 let console = (consoles.iter())
@@ -157,7 +152,11 @@ impl Launcher {
                     .expect("the first side's console");
                 // Taken first, so a refused launch drops and wipes it.
                 let unlock = console.take_unlock();
-                let Some(pin) = trust::parse_hex32(&fp_hex) else {
+                let known = trust::KnownHosts::load();
+                let saved = known.find_by_fp(&fp_hex).map(HostTarget::from);
+                let join = saved.and_then(Join::saved);
+                let pinned = join.as_ref().map(Join::pin);
+                let Some(pin) = pinned.or_else(|| trust::parse_hex32(&fp_hex)) else {
                     // A connect pins the host's advertised fingerprint; a pinless launch is a
                     // logic slip, never a silent TOFU.
                     tracing::warn!(%addr, "launch without a stored pin — refusing");
@@ -194,7 +193,8 @@ impl Launcher {
                     None,
                     addr.clone(),
                     port,
-                    pin,
+                    // Only a paired card launches, so the host has a record.
+                    (pin, None),
                     self.identity.clone(),
                     (launch, profile.as_deref()),
                     (gamepad, side),
@@ -209,6 +209,10 @@ impl Launcher {
                 // host refuses it: the presenter reports that refusal to it.
                 params.prompts_unlock = true;
                 params.unlock = Arc::new(Mutex::new(unlock));
+                params.take_over = Arc::new(AtomicBool::new(take_over));
+                if let Some(join) = join {
+                    params.join_through(join);
+                }
                 ActionOutcome::Start(Box::new(params))
             }
             OverlayAction::CancelConnect => ActionOutcome::Handled, // run-loop-side
@@ -298,7 +302,6 @@ pub fn run(target: Option<&str>) -> u8 {
     let mut opts = ConsoleOptions::desktop(trust::device_name(), is_steam_deck());
     let wifi_lock = wifi_lock_offered();
     opts.device.wifi_lock = wifi_lock;
-    opts.device.code = trust::device_code(&identity);
     opts.device.version = crate::version::get().into();
     let pairs = crate::pairing::pairs();
     opts.device.pairs = pairs;
@@ -327,16 +330,23 @@ pub fn run(target: Option<&str>) -> u8 {
         pads.0.clone(),
         pairing,
     );
+    #[cfg(target_os = "linux")]
+    if let Some(version) = pf_client_core::nvidia_flatpak::missing() {
+        handles
+            .console
+            .set_notice(pf_l10n::desktop::desktop_nvidia_flatpak_body(
+                version,
+                pf_client_core::nvidia_flatpak::FIX,
+            ));
+    }
     // A side opened later gets a console of its own, which the service and the launcher
     // answer from then on.
     let consoles: SideConsoles = std::rc::Rc::new(std::cell::RefCell::new(vec![(
         SideId::FIRST,
         handles.console.clone(),
     )]));
-    let code = trust::device_code(&identity);
     let options = move || {
         let mut opts = ConsoleOptions::desktop(trust::device_name(), is_steam_deck());
-        opts.device.code = code.clone();
         opts.device.pairs = pairs;
         opts.device.wifi_lock = wifi_lock;
         opts
@@ -354,8 +364,14 @@ pub fn run(target: Option<&str>) -> u8 {
     });
 
     // `--json-status`: a shell parent is reading stdout (the WinUI shell hides itself on
-    // `{"ready":true}` and restores on exit) — plain CLI/gamescope runs stay silent.
+    // `ready` and restores on exit). A plain CLI or gamescope run writes no status.
     let json_status = arg_flag("--json-status");
+    if json_status {
+        emit(SessionLine::Hello {
+            version: crate::version::get(),
+            commands: &[],
+        });
+    }
     // Seeds the window only. Every launch re-resolves settings and the preset binding, and the
     // presenter adopts that launch's `SessionParams`: no setting waits for a console restart.
     let settings_at_start = trust::Settings::load();
@@ -375,7 +391,9 @@ pub fn run(target: Option<&str>) -> u8 {
         present_priority: settings_at_start.present_priority(),
         vsync: settings_at_start.vsync,
         allow_vrr: settings_at_start.allow_vrr,
+        upscale: settings_at_start.upscale,
         json_status,
+        control: None,
         on_connected: Some(Box::new(note_connected)),
         overlay: Some(Box::new(overlay)),
         window_size: crate::session_main::window_size(&settings_at_start),
@@ -536,6 +554,8 @@ impl Service {
                     discovered: discovery::Adverts::default(),
                     swept: Arc::default(),
                     probe_inflight: Arc::new(AtomicBool::new(false)),
+                    power_asked: Arc::default(),
+                    power_inflight: Arc::default(),
                     last_probe: None,
                     resweep: Arc::default(),
                     rescan: None,
@@ -632,6 +652,12 @@ struct ServiceState {
     /// Written by the sweep's thread.
     swept: Arc<Mutex<(trust::Presence, Option<CardKey>)>>,
     probe_inflight: Arc<AtomicBool>,
+    /// The system is asked what the device's power may do. Not the sweep's thread: a system that
+    /// doesn't answer holds up no host's presence.
+    power_asked: Arc<AtomicBool>,
+    /// A power action runs. Windows returns from a sleep once the device wakes, so a second
+    /// press before it slept does not send it back.
+    power_inflight: Arc<AtomicBool>,
     /// When the last sweep ran; `None` runs one on the next tick. Never an instant in the
     /// past: Windows' clock starts at boot, and subtracting past it panics.
     last_probe: Option<Instant>,
@@ -649,21 +675,21 @@ struct ServiceState {
     updater: update::Updater,
 }
 
-/// At most one sweep in flight. The flag is set while one runs and cleared when its thread
-/// ends, panics or never starts.
+/// At most one worker of a kind in flight. The flag is set while one runs and cleared when its
+/// thread ends, panics or never starts.
 struct InFlight(Arc<AtomicBool>);
 
 impl InFlight {
-    /// Run `sweep` on a thread of its own, unless another holds `flag`.
-    fn run(flag: &Arc<AtomicBool>, sweep: impl FnOnce() + Send + 'static) {
+    /// Run `work` on a thread called `name`, unless another holds `flag`.
+    fn run(flag: &Arc<AtomicBool>, name: &str, work: impl FnOnce() + Send + 'static) {
         if flag.swap(true, Ordering::SeqCst) {
             return;
         }
         let flight = InFlight(flag.clone());
-        let thread = std::thread::Builder::new().name("punktfunk-probe".into());
+        let thread = std::thread::Builder::new().name(name.into());
         let _ = thread.spawn(move || {
             let _flight = flight;
-            sweep();
+            work();
         });
     }
 }
@@ -897,6 +923,11 @@ impl ServiceState {
             self.last_probe = Some(Instant::now());
             self.sweep(&rows);
             self.refresh_host_state(&rows);
+            // The device is the process's, as the hosts are: any console's handle tells them all.
+            let console = self.consoles[0].handles.console.clone();
+            InFlight::run(&self.power_asked, "punktfunk-power", move || {
+                power::refresh(&console);
+            });
         }
         // The hosts are the process's: any console's handle lists them for all.
         self.consoles[0].handles.console.set_hosts(rows);
@@ -947,6 +978,18 @@ impl ServiceState {
                 fp_hex,
                 host_name,
             } => self.speed_test(to, key, addr, port, fp_hex, host_name),
+            ConsoleCmd::PadSession {
+                req,
+                addr,
+                port,
+                fp_hex,
+                host_name,
+            } => {
+                let side = self.consoles[at].side;
+                self.pad_session(to, side, req, addr, port, fp_hex, host_name);
+            }
+            // The pad session's worker ends it when it sees its takeover gone.
+            ConsoleCmd::LeavePadSession { .. } => {}
             ConsoleCmd::HostAction {
                 addr,
                 mgmt,
@@ -986,6 +1029,12 @@ impl ServiceState {
                 self.launch_local(to, mgmt, port, fp_hex, app_id);
             }
             ConsoleCmd::AppUpdate(ask) => self.updater.ask(ask, self.any_streams()),
+            ConsoleCmd::DevicePower { verb, also_host } => {
+                let (identity, console) = (self.identity.clone(), to.console.clone());
+                InFlight::run(&self.power_inflight, "punktfunk-power", move || {
+                    power::run(verb, also_host.as_deref(), &identity, &console);
+                });
+            }
             ConsoleCmd::Install {
                 addr,
                 mgmt,
@@ -1028,8 +1077,10 @@ impl ServiceState {
                 else {
                     return;
                 };
+                let console = to.console.clone();
                 self.run_pairing(at, req, trust::access_error_message, move |id, cancel| {
-                    trust::request_access_and_save(&host, id, &device_name, Some(cancel))
+                    let held = move |code| console.set_device_code(code);
+                    trust::request_access_and_save(&host, id, &device_name, Some(cancel), held)
                 })
             }
             // The Pair screen closed as it sent this, so the failure the withdrawal ends in
@@ -1111,13 +1162,9 @@ impl ServiceState {
                 id,
                 name,
                 overrides,
-            } => save_preset(id, name, overrides),
+            } => self.edit_presets(to, |list| presets::put(list, id, name, overrides)),
             ConsoleCmd::DeletePreset { id } => {
-                let mut file = pf_client_core::presets::PresetsFile::load();
-                file.presets.retain(|p| p.id != id);
-                if let Err(e) = file.save() {
-                    tracing::warn!(error = %e, "preset did not delete");
-                }
+                self.edit_presets(to, |list| list.retain(|p| p.id != id));
             }
             // The notices this build ships beside it, compiled in: an installed session has
             // no reliable path to the file.
@@ -1340,12 +1387,12 @@ impl ServiceState {
             .name("punktfunk-speedtest".into())
             .spawn(move || {
                 console.advance_speed(&key, SpeedPhase::Measuring);
-                let fp = (!fp_hex.is_empty()).then_some(fp_hex.as_str());
+                let host = HostTarget::typed(String::new(), addr, port).dialing(&fp_hex);
                 let progress = |kbps| console.advance_speed(&key, SpeedPhase::Progress { kbps });
                 // The whole check, not just the speed: the takeover lists what it found.
                 let run = pf_client_core::speed::run_network_check_with;
                 let codecs = pf_client_core::video::decodable_codecs();
-                match run(&addr, port, fp, identity, codecs, progress) {
+                match run(&host, identity, codecs, progress) {
                     Ok(r) => {
                         tracing::info!(
                             host = %host_name,
@@ -1389,6 +1436,127 @@ impl ServiceState {
             .ok();
     }
 
+    /// The controllers of `side` play on a host with no picture, until the console drops the
+    /// takeover of `req` or the host ends the session. A worker like the speed test's: the
+    /// shell raised the takeover, and this advances it and holds the session. A refusal is a
+    /// notice. The dial follows the profile this device remembers for the host. The card's
+    /// switch for the host's sound shows once the host turns out to send it.
+    #[allow(clippy::too_many_arguments)]
+    fn pad_session(
+        &self,
+        to: &ConsoleHandles,
+        side: SideId,
+        req: RequestKey,
+        addr: String,
+        port: u16,
+        fp_hex: String,
+        host_name: String,
+    ) {
+        use pf_client_core::pad_session::{connect, HostSound, PadDial};
+        let identity = self.identity.clone();
+        let (console, gamepad) = (to.console.clone(), self.gamepad.clone());
+        let work = move || {
+            let wanted = || console.pad_session_wanted(&req);
+            let refused = |line: String| {
+                console.end_pad_session(&req);
+                console.set_notice(line);
+            };
+            let known = trust::KnownHosts::load();
+            let saved = known.find_by_fp(&fp_hex);
+            let join = saved.map(HostTarget::from).and_then(Join::saved);
+            let pinned = join.as_ref().map(Join::pin);
+            let Some(pin) = pinned.or_else(|| trust::parse_hex32(&fp_hex)) else {
+                tracing::warn!(%addr, "pad session without a stored pin");
+                return console.end_pad_session(&req);
+            };
+            trust::local::look_once(port, &fp_hex);
+            if trust::local::is_this_device(&fp_hex) {
+                return refused(pf_l10n::client::error_local_nothing_to_stream().into());
+            }
+            let (settings, _) = trust::effective_settings(Some(&fp_hex), &addr, port, None, None);
+            let (kind, leave) = pad_session_setup(&gamepad, side, &settings);
+            let sound = pf_client_core::pad_session::PadSound::of(&settings);
+            let remembered = saved
+                .and_then(|h| h.profile.as_ref())
+                .filter(|p| p.remember);
+            let dial = PadDial {
+                host: addr,
+                port,
+                pin,
+                // Only a paired card offers this, so the host has a record.
+                advert_pq: None,
+                identity,
+                profile: remembered.map(|p| p.id.clone()),
+                gamepad: kind,
+                sound,
+                join,
+                unlock: None,
+                timeout: connect_timeout(),
+            };
+            // The dial blocks: a watcher turns the dropped takeover into its cancel.
+            let (cancel, landed) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+            let pending = {
+                let (console, req) = (console.clone(), req.clone());
+                move |code| {
+                    console.set_device_code(code);
+                    console.advance_pad_session(&req, PadSessionPhase::AwaitingApproval)
+                }
+            };
+            let dialed = std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !landed.load(Ordering::Relaxed) {
+                        if !wanted() {
+                            return cancel.store(true, Ordering::Relaxed);
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+                let dialed = connect(dial, cancel.clone(), pending);
+                landed.store(true, Ordering::Relaxed);
+                dialed
+            });
+            let client = match dialed {
+                Ok(client) => client,
+                // A dial the person cancelled says nothing.
+                Err(_) if !wanted() => return,
+                Err(failed) => {
+                    return refused(pf_l10n::client::dial_host_reason(&host_name, &failed.msg));
+                }
+            };
+            note_connected(client.host_fingerprint, client.mgmt_port());
+            gamepad.attach(side, client.clone());
+            let playing = sound.play(&client);
+            console.advance_pad_session(&req, PadSessionPhase::Live { leave });
+            if client.takes_audio_asks() {
+                console.offer_pad_session_sound(&req);
+            }
+            let mut host_sound = None;
+            while wanted() && !client.is_session_ended() {
+                if host_sound.is_some() != console.pad_session_sound(&req) {
+                    host_sound = match host_sound {
+                        None => HostSound::start(&client),
+                        Some(_) => None,
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            gamepad.detach(side);
+            drop((playing, host_sound));
+            if !wanted() {
+                return client.disconnect_quit();
+            }
+            // The host ended it.
+            console.end_pad_session(&req);
+            if let Some(reason) = pf_client_core::session::end_message(&client) {
+                console.set_notice(reason);
+            }
+        };
+        std::thread::Builder::new()
+            .name("punktfunk-pad-session".into())
+            .spawn(work)
+            .ok();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn host_action(
         &self,
@@ -1408,12 +1576,11 @@ impl ServiceState {
             .name("punktfunk-hostaction".into())
             .spawn(move || {
                 let port = stream_port(&fp_hex);
-                console.set_notice(
-                    pf_client_core::host_actions::run(
-                        &host_name, &addr, mgmt, port, &identity, &fp_hex, &action_id, &label,
-                    )
-                    .unwrap_or_else(|e| e),
+                let said = pf_client_core::host_actions::run(
+                    &host_name, &addr, mgmt, port, &identity, &fp_hex, &action_id, &label,
                 );
+                let done = said.is_ok();
+                console.set_answer(said.unwrap_or_else(|e| e), done);
             })
             .ok();
     }
@@ -1669,18 +1836,20 @@ impl ServiceState {
     /// advert's MACs; a saved one carries none, so the store keeps its own.
     fn listed_at(&mut self, addr: &str, port: u16) -> Vec<HostTarget> {
         let rows = self.rows();
-        let mac = |r: &HostRow| match r.saved {
-            true => Vec::new(),
-            false => (self.discovered.values())
+        let advert = |r: &HostRow| {
+            (self.discovered.values())
+                .filter(|_| !r.saved)
                 .find(|d| trust::same_pin(&d.fp_hex, &r.fp_hex) == Some(true))
-                .map_or_else(Vec::new, |d| d.mac.clone()),
+                .map(HostTarget::advert)
         };
         (rows.into_iter())
             .filter(|r| r.addr == addr && r.port == port)
             .map(|r| {
-                let mac = mac(&r);
+                let advert = advert(&r);
                 let mut host = HostTarget::typed(r.name, r.addr, r.port).dialing(&r.fp_hex);
-                host.mac = mac;
+                if let Some(heard) = advert {
+                    (host.mac, host.pq) = (heard.mac, heard.pq);
+                }
                 host
             })
             .chain([HostTarget::typed(addr.into(), addr.into(), port)])
@@ -1946,7 +2115,7 @@ impl ServiceState {
         let seed = (self.seed.clone()).filter(|s| rows.iter().any(|r| r.key == s.key));
         let (known, adverts) = (trust::KnownHosts::load(), self.discovered.clone());
         let swept = self.swept.clone();
-        InFlight::run(&self.probe_inflight, move || {
+        InFlight::run(&self.probe_inflight, "punktfunk-probe", move || {
             swept.lock().unwrap().0 = trust::sweep(&known, &adverts);
             let up = seed.filter(|s| trust::probe_one(&s.addr, s.port, "", trust::PROBE_TIMEOUT));
             swept.lock().unwrap().1 = up.map(|s| CardKey::parse(&s.key));
@@ -1978,11 +2147,18 @@ impl ServiceState {
         found
     }
 
-    /// SAY so when a host-store write fails. The console is the only surface the user has
-    /// here — a warning in the log reaches nobody on a TV — and a dropped write means the
-    /// change they just made is not on disk.
+    /// Apply `f` to the preset catalog and save it. A catalog that can't be read is left as it
+    /// is ([`presets::PresetsFile::update`]), and an edit that did not save says so.
+    fn edit_presets(&self, to: &ConsoleHandles, f: impl FnOnce(&mut Vec<presets::StreamPreset>)) {
+        if let Err(e) = presets::PresetsFile::update(|catalog| f(&mut catalog.presets)) {
+            self.save_failed(to, &e);
+        }
+    }
+
+    /// Say so when an edit of a saved host or a preset is not on disk. The console is the only
+    /// surface the user has here: a warning in the log reaches nobody on a TV.
     fn save_failed(&self, to: &ConsoleHandles, e: &impl std::fmt::Display) {
-        tracing::warn!(error = %format!("{e:#}"), "saving known hosts");
+        tracing::warn!(error = %format!("{e:#}"), "console edit not saved");
         to.console
             .set_notice(pf_l10n::client::error_save_failed(format!("{e:#}")));
     }
@@ -2067,7 +2243,8 @@ fn build_rows(
             };
             let row = HostRow {
                 paired: h.paired,
-                can_wake: !e.online && !h.mac.is_empty() && !e.local,
+                invite_ended: h.invite.as_ref().map(|i| i.ended),
+                can_wake: h.invite.is_none() && !e.online && !h.mac.is_empty() && !e.local,
                 auto_wake_off: !auto_wake,
                 clipboard_sync: h.clipboard_sync,
                 keep_addr: h.keep_addr,
@@ -2178,14 +2355,6 @@ fn spawn_wake(
         .ok();
 }
 
-fn save_preset(id: String, name: String, overrides: serde_json::Value) {
-    let mut file = pf_client_core::presets::PresetsFile::load();
-    pf_client_core::presets::put(&mut file.presets, id, name, overrides);
-    if let Err(e) = file.save() {
-        tracing::warn!(error = %e, "preset did not save");
-    }
-}
-
 /// The stream port of the saved host `fp_hex` pins, where its management API answers without
 /// TCP. 0 with no such record: HTTPS alone. Reads the hosts file, so call it on a worker.
 fn stream_port(fp_hex: &str) -> u16 {
@@ -2251,7 +2420,8 @@ fn spawn_fetch(
                         let error = LibraryPhase::Error {
                             title: pf_l10n::client::lib_load_failed().into(),
                             body: e.to_string(),
-                            can_retry: true,
+                            can_retry: e.can_retry(),
+                            pair: e.needs_pairing(),
                         };
                         shared.set_phase(&req, error);
                     }
@@ -2331,6 +2501,10 @@ fn to_model(games: &[library::GameEntry]) -> Vec<LibraryGame> {
             developer: g.developer.clone(),
             year: g.release_year,
             genres: g.genres.clone(),
+            description: g.description.clone(),
+            players: g.players,
+            art: g.art.clone(),
+            age_ratings: g.age_ratings.clone(),
             stats: g.stats,
             running: false,
             endable: false,
@@ -2359,35 +2533,8 @@ fn pad_tests(consoles: &[Console]) -> Vec<pf_client_core::gamepad::PadTest> {
 /// The input test's names for a pad reading: Xbox positions, the drawn pads' paddle and
 /// trackpad names, a trigger past half travel as held, and a finger as its pad's axes.
 fn pad_test_state(r: PadReading) -> PadTestState {
-    const NAMES: [(u32, &str); 21] = [
-        (wire::BTN_A, "A"),
-        (wire::BTN_B, "B"),
-        (wire::BTN_X, "X"),
-        (wire::BTN_Y, "Y"),
-        (wire::BTN_LB, "LB"),
-        (wire::BTN_RB, "RB"),
-        (wire::BTN_BACK, "Back"),
-        (wire::BTN_START, "Start"),
-        (wire::BTN_GUIDE, "Guide"),
-        (wire::BTN_LS_CLICK, "LS"),
-        (wire::BTN_RS_CLICK, "RS"),
-        (wire::BTN_DPAD_UP, "Up"),
-        (wire::BTN_DPAD_DOWN, "Down"),
-        (wire::BTN_DPAD_LEFT, "Left"),
-        (wire::BTN_DPAD_RIGHT, "Right"),
-        (wire::BTN_TOUCHPAD, "Touchpad"),
-        (wire::BTN_MISC1, "Misc"),
-        (wire::BTN_PADDLE1, "R4"),
-        (wire::BTN_PADDLE2, "L4"),
-        (wire::BTN_PADDLE3, "R5"),
-        (wire::BTN_PADDLE4, "L5"),
-    ];
     const AXES: [&str; 6] = ["LX", "LY", "RX", "RY", "LT", "RT"];
-    let mut held: Vec<String> = NAMES
-        .iter()
-        .filter(|(bit, _)| r.buttons & bit != 0)
-        .map(|(_, name)| (*name).to_string())
-        .collect();
+    let mut held = PadTestState::held_names(r.buttons);
     if r.left_pad {
         held.push("LPad".to_string());
     }
@@ -2431,6 +2578,7 @@ fn load_fake(shared: &LibraryShared, req: &RequestKey, path: &str) {
     shared.set_games(req, to_model(&games));
 }
 
+mod power;
 mod update;
 
 #[cfg(test)]

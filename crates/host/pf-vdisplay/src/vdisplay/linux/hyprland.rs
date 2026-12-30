@@ -39,8 +39,8 @@ fn selection_file() -> String {
     format!("{dir}/punktfunk-xdph-output")
 }
 
-/// Shim xdph runs as `custom_picker_binary`. Empty stdout (no session has written
-/// the selection file) leaves xdph to its own fallback.
+/// Shim xdph runs as `custom_picker_binary`. xdph cancels a share whose picker prints no
+/// `[SELECTION]`, so the shim always ends in a real picker ([`fallback_picker`]).
 fn picker_shim_path() -> String {
     let dir = crate::session::runtime_dir();
     format!("{dir}/punktfunk-xdph-picker.sh")
@@ -54,6 +54,9 @@ fn xdph_config_path() -> Result<std::path::PathBuf> {
 const XDPH_BLOCK: crate::portal_config::Block<'static> =
     crate::portal_config::Block::Hyprlang("screencopy");
 const XDPH_PICKER_KEY: &str = "custom_picker_binary";
+/// What xdph runs when `custom_picker_binary` is empty. A bare name, as in xdph: the shim
+/// inherits xdph's PATH, and on NixOS only that PATH has the picker.
+const XDPH_STOCK_PICKER: &str = "hyprland-share-picker";
 
 /// Can `cmd` sit bare on the shim's `exec` line? Anything else is quoted ([`exec_line`]). A
 /// newline would split the generated script; this is robustness, not a privilege boundary.
@@ -332,8 +335,7 @@ impl VirtualDisplay for HyprlandDisplay {
     /// finds none there.
     fn set_client_identity(&mut self, fingerprint: Option<[u8; 32]>) {
         self.client_fp = fingerprint;
-        let default = crate::policy::Identity::Shared;
-        self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
+        self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0));
     }
 
     fn client_identity(&self) -> Option<[u8; 32]> {
@@ -490,11 +492,7 @@ impl VirtualDisplay for HyprlandDisplay {
     fn create(&mut self, screen: &crate::Screen) -> Result<VirtualOutput> {
         let mode = screen.mode();
         preflight_once();
-        self.last_slot = crate::identity::resolve_slot(
-            self.client_fp,
-            (mode.width, mode.height),
-            crate::policy::Identity::Shared,
-        );
+        self.last_slot = crate::identity::resolve_slot(self.client_fp, (mode.width, mode.height));
 
         // A head `hyprctl` cannot list counts as listed: the create fails on that anyway.
         let name = head_name(self.last_slot, |n| !matches!(monitor(n, true), Ok(None)));
@@ -1486,6 +1484,32 @@ fn hyprctl(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The protocol of our Hyprland capture plugin (repository `punktfunk/hyprland-plugin`) that
+/// this host speaks.
+const CAPTURE_PLUGIN_PROTOCOL: u32 = 1;
+
+/// The protocol in a reply of our capture plugin: `punktfunk-capture <protocol> <clients>
+/// <frames>`. A Hyprland without the plugin answers `unknown request`.
+fn capture_plugin_protocol(reply: &str) -> Option<u32> {
+    let mut words = reply.split_whitespace();
+    (words.next()? == "punktfunk-capture").then_some(())?;
+    words.next()?.parse().ok()
+}
+
+/// Asks our capture plugin to hand this process each output in the output's own colour.
+/// Hyprland alone captures an sRGB copy, so only a capture that asked carries HDR. False
+/// without the plugin, or with one that speaks another protocol.
+///
+/// The plugin keeps the ask while this process lives. The capture's Wayland connection must
+/// belong to this process: the plugin knows a client by its process id.
+pub(crate) fn capture_keeps_head_colour() -> bool {
+    let pid = std::process::id().to_string();
+    let protocol = hyprctl(&["punktfunk-capture", "add", &pid])
+        .ok()
+        .and_then(|reply| capture_plugin_protocol(&reply));
+    protocol == Some(CAPTURE_PLUGIN_PROTOCOL)
+}
+
 /// `hyprctl -j <args>`, parsed.
 fn hyprctl_json(args: &[&str]) -> Result<serde_json::Value> {
     let argv: Vec<&str> = std::iter::once("-j").chain(args.iter().copied()).collect();
@@ -1750,12 +1774,17 @@ fn apply_monitor_rule(
     set_monitor_rule(name, mode, scale, None, None).map(|()| None)
 }
 
+/// Depth and colour keys of an SDR head, hyprlang then Lua. Hyprland keeps the `bitdepth`
+/// and `cm` an output name last had, so a rule without them inherits an HDR session's.
+const SDR_KEYS: (&str, &str) = (",bitdepth,8,cm,srgb", ", bitdepth = 8, cm = \"srgb\"");
+
 /// The monitor rule for `name` as `hyprctl keyword monitor` takes it, then as `hyprctl eval`.
+/// `keys` is appended to each form, hyprlang then Lua.
 fn rule_forms(
     name: &str,
     mode: Mode,
     scale: f64,
-    colour: Option<HdrRule>,
+    keys: (&str, &str),
     at: Option<(i32, i32)>,
 ) -> (String, String) {
     // Hyprland reads the rate as a decimal: `@59.940` runs the head at 59.94 Hz.
@@ -1763,17 +1792,26 @@ fn rule_forms(
     let pos = at.map_or_else(|| "auto".to_string(), |(x, y)| format!("{x}x{y}"));
     let spec = format!(
         "{name},{}x{}@{hz},{pos},{scale}{}",
-        mode.width,
-        mode.height,
-        colour.map(|c| c.hyprlang()).unwrap_or_default()
+        mode.width, mode.height, keys.0
     );
     let lua = format!(
         "hl.monitor{{ output = \"{name}\", mode = \"{}x{}@{hz}\", position = \"{pos}\", scale = {scale}{} }}",
-        mode.width,
-        mode.height,
-        colour.map(|c| c.lua()).unwrap_or_default()
+        mode.width, mode.height, keys.1
     );
     (spec, lua)
+}
+
+/// The Lua call that sets Hyprland's tone map for the windows on the head `name`. Hyprland
+/// compresses a PQ window whose declared range tops the head's peak, which dims an HDR game.
+/// On an HDR head the rule turns that off, and the client's screen maps what tops its peak.
+/// Hyprland finds the rule again by its name, so an SDR head only switches it off.
+fn tonemap_rule_lua(name: &str, hdr: bool) -> String {
+    let rule = if hdr {
+        format!(", match = {{ workspace = \"m[{name}]\" }}, tonemap = \"off\"")
+    } else {
+        String::new()
+    };
+    format!("hl.window_rule({{ name = \"punktfunk-tonemap-{name}\", enabled = {hdr}{rule} }})")
 }
 
 /// Set the client's exact mode on `name`, both config eras.
@@ -1784,8 +1822,10 @@ fn rule_forms(
 /// Either way, confirm the output adopted the mode — some forms print `ok` for a command
 /// they ignored. A headless output starts at 0×0; if neither form yields a
 /// usable size, the compositor could not back the mode. `scale` is one the screen's
-/// order answered ([`crate::Screen`]). `colour` appends the HDR keys to both forms; `at`
-/// places the head, `None` lets Hyprland (`auto`).
+/// order answered ([`crate::Screen`]). `colour` appends the HDR keys to both forms, and
+/// without it the rule states SDR ([`SDR_KEYS`]); `at` places the head, `None` lets
+/// Hyprland (`auto`). The tone-map rule ([`tonemap_rule_lua`]) follows `colour`; only a
+/// Hyprland with a Lua config takes it, and only such a Hyprland lights an HDR head.
 fn set_monitor_rule(
     name: &str,
     mode: Mode,
@@ -1793,13 +1833,25 @@ fn set_monitor_rule(
     colour: Option<HdrRule>,
     at: Option<(i32, i32)>,
 ) -> Result<()> {
-    let (spec, lua) = rule_forms(name, mode, scale, colour, at);
-    let keyword: Vec<&str> = vec!["keyword", "monitor", &spec];
-    let eval: Vec<&str> = vec!["eval", &lua];
+    if let Err(e) = hyprctl_dispatch(&["eval", &tonemap_rule_lua(name, colour.is_some())]) {
+        tracing::debug!(output = %name, error = %format!("{e:#}"), "hyprctl rejected the tone-map window rule");
+    }
+    let hdr = colour.map(|c| (c.hyprlang(), c.lua()));
+    let keys = hdr
+        .as_ref()
+        .map_or(SDR_KEYS, |(spec, lua)| (spec.as_str(), lua.as_str()));
+    let (spec, lua) = rule_forms(name, mode, scale, keys, at);
+    // A Hyprland without `cm` rejects the SDR keys. Its heads have no HDR to inherit.
+    let (bare_spec, bare_lua) = rule_forms(name, mode, scale, ("", ""), at);
+    let mut forms: Vec<Vec<&str>> = vec![vec!["keyword", "monitor", &spec], vec!["eval", &lua]];
+    if colour.is_none() {
+        forms.push(vec!["keyword", "monitor", &bare_spec]);
+        forms.push(vec!["eval", &bare_lua]);
+    }
     // hyprctl reports rejection in the output text. Keep it, so the failure below
     // names the compositor's cause instead of guessing at GBM.
     let mut attempts: Vec<String> = Vec::new();
-    for a in [&keyword, &eval] {
+    for a in &forms {
         // Wrong-era command (`keyword` gone under Lua, or `eval` under
         // hyprlang) — skip to the other form.
         if let Err(e) = hyprctl_dispatch(a) {
@@ -1912,16 +1964,13 @@ fn warn_if_permissions_enforced() {
 }
 
 /// What the shim defers to: the picker recorded before our takeover, else the one in the
-/// file now; never the shim itself — a config that lost our marker would otherwise have the
-/// shim exec itself on every foreign share.
-fn fallback_picker(
-    prior: Option<Option<String>>,
-    current: Option<String>,
-    shim: &str,
-) -> Option<String> {
+/// file now, else [`XDPH_STOCK_PICKER`]. Never the shim itself — a config that lost our marker
+/// would otherwise have the shim exec itself on every foreign share.
+fn fallback_picker(prior: Option<Option<String>>, current: Option<String>, shim: &str) -> String {
     prior
         .unwrap_or(current)
         .filter(|c| !c.is_empty() && c != shim)
+        .unwrap_or_else(|| XDPH_STOCK_PICKER.into())
 }
 
 /// The shim line that runs `cmd` with xdph's arguments. A plain command sits bare, so its
@@ -1935,24 +1984,19 @@ fn exec_line(cmd: &str) -> String {
     format!("exec sh -c '{script}' sh \"$@\"")
 }
 
-/// The shim's script: our selection while one is pending, else `fallback` ([`exec_line`]),
-/// else exit 0 (xdph's own fallback). `-s`, not `-f`: an empty file means no selection.
-fn shim_body(sel: &str, fallback: Option<&str>) -> String {
-    match fallback {
-        Some(cmd) => format!(
-            "#!/bin/sh\n# Managed by punktfunk. Hands xdph the output this host is streaming; with\n# no selection pending, defers to the picker configured before us.\n[ -s \"{sel}\" ] && exec cat \"{sel}\"\n{}\n",
-            exec_line(cmd)
-        ),
-        None => format!(
-            "#!/bin/sh\n# Managed by punktfunk.\n[ -s \"{sel}\" ] && exec cat \"{sel}\"\nexit 0\n"
-        ),
-    }
+/// The shim's script: our selection while one is pending, else `fallback` ([`exec_line`]).
+/// `-s`, not `-f`: an empty file means no selection.
+fn shim_body(sel: &str, fallback: &str) -> String {
+    format!(
+        "#!/bin/sh\n# Managed by punktfunk. Hands xdph the output this host is streaming; with\n# no selection pending, runs the picker xdph would run without this host.\n[ -s \"{sel}\" ] && exec cat \"{sel}\"\n{}\n",
+        exec_line(fallback)
+    )
 }
 
 /// Install the shim for `fallback` at `shim` unless it already holds that script. `true` when
 /// written. Mode at creation, not chmod after: xdph executes this file, and write-then-chmod
 /// leaves it at the umask default for a moment. A quoted fallback is named once per write.
-fn write_shim(shim: &str, sel: &str, fallback: Option<&str>) -> Result<bool> {
+fn write_shim(shim: &str, sel: &str, fallback: &str) -> Result<bool> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let body = shim_body(sel, fallback);
@@ -1968,8 +2012,8 @@ fn write_shim(shim: &str, sel: &str, fallback: Option<&str>) -> Result<bool> {
         .with_context(|| format!("write {shim}"))?;
     f.write_all(body.as_bytes())
         .with_context(|| format!("write {shim}"))?;
-    if let Some(picker) = fallback.filter(|c| !picker_is_plain(c)) {
-        tracing::warn!(%picker, %shim, "prior xdph picker quoted into the shim's `sh -c`");
+    if !picker_is_plain(fallback) {
+        tracing::warn!(picker = %fallback, %shim, "prior xdph picker quoted into the shim's `sh -c`");
     }
     Ok(true)
 }
@@ -1997,7 +2041,7 @@ fn reconcile_shim_at(config: &std::path::Path, shim: &str, sel: &str) -> Result<
         return Ok(false);
     }
     let fallback = fallback_picker(prior, current, shim);
-    write_shim(shim, sel, fallback.as_deref())
+    write_shim(shim, sel, &fallback)
 }
 
 /// Point xdph at our custom picker: install the shim and write the managed
@@ -2007,8 +2051,9 @@ fn reconcile_shim_at(config: &std::path::Path, shim: &str, sel: &str) -> Result<
 /// The picker is borrowed, not taken. `custom_picker_binary` is one key; a
 /// distro that ships its own (every Chromium share on the box) would have
 /// every share pointed at us. The shim delegates: with no selection pending
-/// it `exec`s whatever was configured before us. The config edit records
-/// what it replaced, so [`restore_xdph_config`] can put it back.
+/// it `exec`s the picker configured before us, or xdph's stock one
+/// ([`fallback_picker`]). The config edit records what it replaced, so
+/// [`restore_xdph_config`] can put it back.
 fn ensure_xdph_config() -> Result<()> {
     let path = xdph_config_path()?;
     // Prior value: our marker if we have already taken over, else whatever
@@ -2017,7 +2062,7 @@ fn ensure_xdph_config() -> Result<()> {
     let (current, prior) = crate::portal_config::peek(&path, XDPH_BLOCK, XDPH_PICKER_KEY);
     let shim = picker_shim_path();
     let fallback = fallback_picker(prior, current, &shim);
-    write_shim(&shim, &selection_file(), fallback.as_deref())?;
+    write_shim(&shim, &selection_file(), &fallback)?;
 
     // One key, in place. Overwriting the whole file would destroy every
     // other xdph setting the user owned.
@@ -2027,7 +2072,7 @@ fn ensure_xdph_config() -> Result<()> {
     }
     tracing::info!(
         path = %path.display(),
-        defers_to = fallback.as_deref().unwrap_or("(xdph's own fallback)"),
+        defers_to = %fallback,
         "pointed xdg-desktop-portal-hyprland at the managed picker shim"
     );
     restart_xdph();
@@ -2041,8 +2086,8 @@ fn ensure_xdph_config() -> Result<()> {
 ///
 /// The restart is the cost: xdph cannot tell us whether another application's
 /// cast is live, so a share started during our session can be cut. Leaving
-/// xdph pointed at a shim whose selection file is gone breaks screen sharing
-/// until the next login.
+/// xdph pointed at the shim breaks screen sharing from the next login: logout
+/// empties the runtime dir the shim lives in.
 pub(crate) fn restore_picker_on_shutdown() {
     restore_xdph_config();
 }
@@ -2106,11 +2151,7 @@ mod tests {
                 )
                 .unwrap();
                 let fp = Some([9u8; 32]);
-                let slot = crate::identity::resolve_slot(
-                    fp,
-                    (1920, 1080),
-                    crate::policy::Identity::Shared,
-                );
+                let slot = crate::identity::resolve_slot(fp, (1920, 1080));
                 assert!(slot.is_some(), "a per-client device has a slot");
                 let mut d = super::HyprlandDisplay::new().unwrap();
                 d.set_client_identity(fp);
@@ -2124,15 +2165,17 @@ mod tests {
     #[test]
     fn the_shim_never_falls_back_to_itself() {
         let shim = "/run/user/1000/punktfunk-xdph-picker.sh";
-        assert_eq!(super::fallback_picker(None, Some(shim.into()), shim), None);
         assert_eq!(
-            super::fallback_picker(Some(Some("/usr/bin/pick".into())), Some(shim.into()), shim)
-                .as_deref(),
-            Some("/usr/bin/pick")
+            super::fallback_picker(None, Some(shim.into()), shim),
+            super::XDPH_STOCK_PICKER
+        );
+        assert_eq!(
+            super::fallback_picker(Some(Some("/usr/bin/pick".into())), Some(shim.into()), shim),
+            "/usr/bin/pick"
         );
         assert_eq!(
             super::fallback_picker(Some(None), Some("/usr/bin/pick".into()), shim),
-            None
+            super::XDPH_STOCK_PICKER
         );
     }
 
@@ -2374,8 +2417,8 @@ mod tests {
             ),
         ] {
             let kept = fallback_picker(Some(Some(cmd.into())), None, shim_path);
-            assert_eq!(kept.as_deref(), Some(cmd), "a non-plain prior is kept");
-            let body = shim_body(&sel, Some(cmd));
+            assert_eq!(kept, cmd, "a non-plain prior is kept");
+            let body = shim_body(&sel, cmd);
             assert!(body.ends_with(&format!("{line}\n")), "{body}");
             std::fs::write(&shim, &body).unwrap();
             let out = std::process::Command::new("sh")
@@ -2389,6 +2432,35 @@ mod tests {
             exec_line("/usr/bin/pick --flag"),
             r#"exec /usr/bin/pick --flag "$@""#
         );
+    }
+
+    /// With no picker recorded, another app's share runs xdph's stock picker with xdph's
+    /// arguments. A pending selection of ours still wins over it.
+    #[test]
+    fn no_recorded_picker_runs_the_stock_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("stock");
+        let stock = dir.0.join("hyprland-share-picker");
+        std::fs::write(&stock, "#!/bin/sh\necho \"stock $*\"\n").unwrap();
+        std::fs::set_permissions(&stock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (config, shim, sel) = (dir.path("xdph.conf"), dir.path("shim.sh"), dir.path("sel"));
+        let taken = crate::portal_config::upsert("", XDPH_BLOCK, XDPH_PICKER_KEY, &shim);
+        assert!(taken.contains("custom_picker_binary = (none)"), "{taken}");
+        std::fs::write(&config, taken).unwrap();
+        assert!(reconcile_shim_at(std::path::Path::new(&config), &shim, &sel).unwrap());
+        let path = format!("{}:{}", dir.0.display(), std::env::var("PATH").unwrap());
+        let picked = || {
+            let out = std::process::Command::new("sh")
+                .args([shim.as_str(), "--allow-token"])
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(picked(), "stock --allow-token\n");
+        let ours = crate::portal_picker::selection_line("PF-1");
+        std::fs::write(&sel, &ours).unwrap();
+        assert_eq!(picked(), ours);
     }
 
     /// A scratch dir for one test, removed on drop.
@@ -2433,7 +2505,7 @@ mod tests {
         std::fs::write(config, taken_config("/usr/bin/pick", &shim)).unwrap();
         assert!(reconcile_shim_at(config, &shim, &sel).unwrap());
         let body = std::fs::read_to_string(&shim).unwrap();
-        assert_eq!(body, shim_body(&sel, Some("/usr/bin/pick")));
+        assert_eq!(body, shim_body(&sel, "/usr/bin/pick"));
         assert!(body.contains("exec /usr/bin/pick \"$@\""), "{body}");
         let mode = std::fs::metadata(&shim).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
@@ -2769,13 +2841,51 @@ mod tests {
 
     #[test]
     fn the_rule_states_the_scale_in_both_forms() {
-        let (spec, lua) = rule_forms("PF-1", MODE, 1.0, None, None);
+        let (spec, lua) = rule_forms("PF-1", MODE, 1.0, ("", ""), None);
         assert_eq!(spec, "PF-1,1920x1080@60,auto,1");
         assert!(lua.ends_with("position = \"auto\", scale = 1 }"), "{lua}");
-        let (spec, lua) = rule_forms("PF-1", MODE, 1.25, None, Some((1920, 0)));
+        let (spec, lua) = rule_forms("PF-1", MODE, 1.25, ("", ""), Some((1920, 0)));
         assert_eq!(spec, "PF-1,1920x1080@60,1920x0,1.25");
         assert!(
             lua.ends_with("position = \"1920x0\", scale = 1.25 }"),
+            "{lua}"
+        );
+    }
+
+    #[test]
+    fn only_our_capture_plugin_answers_with_a_protocol() {
+        assert_eq!(
+            capture_plugin_protocol("punktfunk-capture 1 2 77\n"),
+            Some(1)
+        );
+        assert_eq!(capture_plugin_protocol("punktfunk-capture 2 0 0"), Some(2));
+        assert_eq!(capture_plugin_protocol("unknown request"), None);
+        assert_eq!(
+            capture_plugin_protocol("punktfunk-capture: unknown request"),
+            None
+        );
+        assert_eq!(capture_plugin_protocol(""), None);
+    }
+
+    #[test]
+    fn only_an_hdr_head_turns_the_tone_map_off() {
+        assert_eq!(
+            tonemap_rule_lua("PF-1", true),
+            "hl.window_rule({ name = \"punktfunk-tonemap-PF-1\", enabled = true, \
+             match = { workspace = \"m[PF-1]\" }, tonemap = \"off\" })"
+        );
+        assert_eq!(
+            tonemap_rule_lua("PF-1", false),
+            "hl.window_rule({ name = \"punktfunk-tonemap-PF-1\", enabled = false })"
+        );
+    }
+
+    #[test]
+    fn an_sdr_rule_names_its_depth_and_colour() {
+        let (spec, lua) = rule_forms("PF-1", MODE, 1.0, SDR_KEYS, None);
+        assert_eq!(spec, "PF-1,1920x1080@60,auto,1,bitdepth,8,cm,srgb");
+        assert!(
+            lua.ends_with("scale = 1, bitdepth = 8, cm = \"srgb\" }"),
             "{lua}"
         );
     }

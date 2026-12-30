@@ -33,8 +33,9 @@ export const HostStrip: FC<{
 	const actions = useListActions();
 	const [confirming, setConfirming] = useState<ActionInfo | null>(null);
 	// The Updates card below is this page's way to update, with its progress and outcome.
+	// Displays releases kept screens, one by one or all.
 	const list = (actions.data?.actions ?? []).filter(
-		(a) => a.id !== "host.update",
+		(a) => a.id !== "host.update" && a.id !== "display.release",
 	);
 	const compositor = compositors.find((c) => c.default && c.available);
 	const deepLink = connectLink(h);
@@ -109,6 +110,14 @@ export const HostStrip: FC<{
 						<Fact label={m.host_uniqueid()} value={h.uniqueid} mono />
 						{h.gamestream && (
 							<Fact label={m.host_gamestream_version()} value={h.app_version} />
+						)}
+						{/* Whole, because a person compares it with what an app shows. */}
+						{h.pq_fingerprint && (
+							<Facts label={m.host_fingerprint()}>
+								<span className="break-all font-mono text-xs">
+									{h.pq_fingerprint}
+								</span>
+							</Facts>
 						)}
 						<Facts label={m.host_codecs()}>
 							{h.codecs.map((c) => (

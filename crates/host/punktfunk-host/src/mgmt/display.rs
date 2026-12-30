@@ -55,7 +55,7 @@ pub(crate) fn preset_summary(id: &str) -> &'static str {
         "default" => "Good for most setups. Reconnects resume quickly, the stream is the whole desktop, and extra viewers each get their own screen.",
         "gaming-rig" => "For a machine with no monitor that you only stream from. The game keeps running when you disconnect, and whoever connects next takes it over.",
         "shared-desktop" => "For a PC you also use in person. Your real monitors are never blanked or left with a leftover display, and extra viewers each get their own screen.",
-        "hotdesk" => "One person at a time — roam between your own devices with an instant reconnect. Anyone else is told the box is busy.",
+        "hotdesk" => "One person at a time — roam between your own devices with an instant reconnect. A second device takes over the stream.",
         "workstation" => "Your multi-monitor daily driver. Displays come back exactly where you arranged them, each client keeps its own settings, and the desktop is yours alone.",
         "play-together" => "For playing or watching with friends. Everyone sees and uses one screen, sized for the first to connect.",
         _ => "",
@@ -246,10 +246,9 @@ pub(crate) fn display_settings_state() -> DisplaySettingsState {
         client_enforced.push("screen".into());
     }
     // A contract seat has nothing to set: the contract fixes its desktop, and only a device's
-    // cap, scale and second-device rule follow the device here.
+    // cap, scale, second-device rule and (where seats pick a slot) identity follow the device.
     if store.follows_contract() {
-        enforced.clear();
-        client_enforced.retain(|f| matches!(f.as_str(), "max_mode" | "scale" | "mode_conflict"));
+        apply_seat_contract(&mut enforced, &mut client_enforced);
     }
     // Overlays ride their own field, never `settings`. The console PUTs `settings`
     // back whole, and the PUT refuses a body carrying `clients` — so leaving them
@@ -357,6 +356,16 @@ async fn arrange_live(fresh: bool) {
     if let Err(e) = done.await {
         tracing::warn!(error = %e, "display layout not applied to live screens");
     }
+}
+
+/// Narrow `GET /display/settings` enforcement lists to the seat contract: nothing host-wide,
+/// and per device only the fields that carry over from the box.
+pub(super) fn apply_seat_contract(enforced: &mut Vec<String>, client_enforced: &mut Vec<String>) {
+    enforced.clear();
+    client_enforced.retain(|f| {
+        matches!(f.as_str(), "max_mode" | "scale" | "mode_conflict")
+            || (crate::vdisplay::policy::IDENTITY_FOLLOWS_A_SEAT && f == "identity")
+    });
 }
 
 /// A contract seat has no display settings of its own: every write is the box's to make.
@@ -560,11 +569,40 @@ pub(super) fn screen_choice_refused() -> Response {
     api_error_coded(StatusCode::FORBIDDEN, "screen_choice_not_granted")
 }
 
-/// A paired device `me` writes the pick of its row `key` ([`device_pick`]), while its live
-/// access holds `GRANT_DISPLAY`. The answer carries no settings: the state names every other
-/// device.
+/// Whether the device `me` means itself by `key`. An app names itself by its P-256 certificate,
+/// which a record made on ML-DSA-87 doesn't hold: a fingerprint this host lists for no other
+/// device is the caller's. So is one whose record's only key this host refuses: no device can
+/// connect as that one, and pairing again leaves the caller's own such record listed.
+fn names_itself(st: &MgmtState, me: &str, key: &str) -> bool {
+    if me.eq_ignore_ascii_case(key) {
+        return true;
+    }
+    let Some(np) = st.native.as_ref() else {
+        return false;
+    };
+    let listed = np.list().into_iter().find(|c| {
+        let ids = [Some(&c.fingerprint), c.pin.as_ref(), c.next_pin.as_ref()];
+        ids.into_iter()
+            .flatten()
+            .any(|id| id.eq_ignore_ascii_case(key))
+    });
+    match listed {
+        Some(c) => {
+            c.fingerprint.eq_ignore_ascii_case(me)
+                || np.refuses(Some(super::native::key_algorithm(&c)))
+        }
+        None => punktfunk_core::fp::parse_hex32(key).is_some(),
+    }
+}
+
+/// A paired device `me` writes its own row's pick ([`device_pick`]), while its live access holds
+/// `GRANT_DISPLAY`. A `key` that names another device is 403, and no `key` moves the write off
+/// `me`'s row. The answer carries no settings: the state names every other device.
 fn set_own_pick(st: &MgmtState, me: &str, key: &str, body: serde_json::Value) -> Response {
-    let (screen, topology) = match device_pick(me, key, body) {
+    if !names_itself(st, me, key) {
+        return api_error(StatusCode::FORBIDDEN, OWN_SCREEN_ONLY);
+    }
+    let (screen, topology) = match device_pick(body) {
         Ok(pick) => pick,
         Err((status, why)) => return api_error(status, &why),
     };
@@ -580,7 +618,7 @@ fn set_own_pick(st: &MgmtState, me: &str, key: &str, body: serde_json::Value) ->
         return StatusCode::NO_CONTENT.into_response();
     }
     let saved = store.update(|p| {
-        let row = p.clients.entry(key.to_string()).or_default();
+        let row = p.clients.entry(me.to_ascii_lowercase()).or_default();
         row.set_device_pick(screen, topology);
         true
     });
@@ -591,32 +629,27 @@ fn set_own_pick(st: &MgmtState, me: &str, key: &str, body: serde_json::Value) ->
             &format!("{e:#}"),
         );
     }
-    tracing::info!(fingerprint = %key, "management API: a device set its screen");
+    tracing::info!(fingerprint = %me, "management API: a device set its screen");
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// The pick a paired device `me` may write to the row `key`: its own row, and a body of
-/// `screen` alone or `screen` with `topology`. Another row or any other key is 403. A `screen`
-/// that does not read, a `topology` without one, or a `topology` other than `extend`,
-/// `primary` or `exclusive` is 422.
+/// What a device is told that writes another row, or more than its pick.
+const OWN_SCREEN_ONLY: &str = "a device may set only its own screen";
+
+/// The pick a paired device may write: a body of `screen` alone or `screen` with `topology`. Any
+/// other key is 403. A `screen` that does not read, a `topology` without one, or a `topology`
+/// other than `extend`, `primary` or `exclusive` is 422.
 pub(super) fn device_pick(
-    me: &str,
-    key: &str,
     body: serde_json::Value,
 ) -> Result<(Option<DisplayTarget>, Option<Topology>), (StatusCode, String)> {
-    let refused = || {
-        (
-            StatusCode::FORBIDDEN,
-            "a device may set only its own screen".into(),
-        )
-    };
+    let refused = || (StatusCode::FORBIDDEN, OWN_SCREEN_ONLY.into());
     let unreadable = |why: String| (StatusCode::UNPROCESSABLE_ENTITY, why);
     let serde_json::Value::Object(mut body) = body else {
         return Err(refused());
     };
     let screen = body.remove("screen");
     let topology = body.remove("topology");
-    if !me.eq_ignore_ascii_case(key) || !body.is_empty() {
+    if !body.is_empty() {
         return Err(refused());
     }
     let topology = match topology.map(serde_json::from_value) {
@@ -723,6 +756,40 @@ pub(crate) struct ApiDisplayInfo {
 #[derive(Serialize, ToSchema)]
 pub(crate) struct DisplayStateResponse {
     displays: Vec<ApiDisplayInfo>,
+    shared_screen: SharedScreen,
+}
+
+/// What a device invited to share the host's screen gets if it connects now.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct SharedScreen {
+    kind: SharedScreenKind,
+    /// `stream`: the name of the device whose stream it joins, `null` if nameless. `monitor`:
+    /// the monitor's description. `new`: `null`.
+    #[schema(example = "Dell U2723QE")]
+    label: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum SharedScreenKind {
+    /// The stream that is live.
+    Stream,
+    /// The host's monitor that is on, while nobody streams.
+    Monitor,
+    /// A new screen of its own.
+    New,
+}
+
+impl From<crate::vdisplay::SharedScreen> for SharedScreen {
+    fn from(shared: crate::vdisplay::SharedScreen) -> Self {
+        use crate::vdisplay::SharedScreen as Now;
+        let (kind, label) = match shared {
+            Now::Stream(device) => (SharedScreenKind::Stream, device),
+            Now::Monitor(description) => (SharedScreenKind::Monitor, Some(description)),
+            Now::New => (SharedScreenKind::New, None),
+        };
+        SharedScreen { kind, label }
+    }
 }
 
 /// Physical monitor as the compositor reports it.
@@ -1012,15 +1079,12 @@ pub(crate) async fn get_display_targets(
         .map(|fp| crate::vdisplay::screen_target(Some(fp), may_choose).0);
     // Shells out / D-Bus / Wayland, or walks CCD on Windows: off the async worker.
     let (compositor, heads) = blocking("monitor_list", || {
-        #[cfg(windows)]
-        let compositor = Some(Compositor::Windows);
-        #[cfg(not(windows))]
-        let compositor = crate::vdisplay::detect().ok();
+        let compositor = crate::vdisplay::live_compositor();
         (compositor, crate::vdisplay::heads(compositor))
     })
     .await?;
     let role = screen_roles(
-        pf_paths::seat::role().runs_seat_session(),
+        pf_paths::seat::role().never_a_monitor(),
         compositor,
         heads.as_ref().ok().map(|h| h.iter().any(|m| !m.managed)),
         me.as_deref()
@@ -1079,7 +1143,8 @@ pub(crate) struct ReleaseDisplayResult {
 
 /// Live virtual displays
 ///
-/// Active (streaming), lingering (countdown to teardown), or pinned.
+/// Active (streaming), lingering (countdown to teardown), or pinned. `shared_screen` is what a
+/// device invited to share the screen gets if it connects now.
 /// See `design/display-management.md`.
 #[utoipa::path(
     get,
@@ -1091,7 +1156,17 @@ pub(crate) struct ReleaseDisplayResult {
         (status = UNAUTHORIZED, description = "Missing or invalid bearer token", body = ApiError),
     )
 )]
-pub(crate) async fn get_display_state() -> Json<DisplayStateResponse> {
+pub(crate) async fn get_display_state() -> Result<Json<DisplayStateResponse>, Response> {
+    // Asks the compositor for its monitors while nobody streams: off the async worker.
+    let shared = blocking("monitor_list", crate::vdisplay::shared_screen).await?;
+    Ok(Json(DisplayStateResponse {
+        displays: displays(),
+        shared_screen: shared.into(),
+    }))
+}
+
+/// Every virtual display, streamed or kept, with the box's own Game Mode while a takeover holds it.
+fn displays() -> Vec<ApiDisplayInfo> {
     let snap = crate::vdisplay::registry::snapshot();
     let displays = snap.displays.into_iter().map(|d| ApiDisplayInfo {
         slot: d.slot,
@@ -1111,9 +1186,34 @@ pub(crate) async fn get_display_state() -> Json<DisplayStateResponse> {
     });
     #[cfg(target_os = "linux")]
     let displays = displays.chain(held_game_mode());
-    Json(DisplayStateResponse {
-        displays: displays.collect(),
-    })
+    displays.collect()
+}
+
+/// What releasing every kept display would close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kept {
+    /// No display is kept.
+    Nothing,
+    /// Screens alone: a desktop's windows move to its other monitors.
+    Screens,
+    /// A gamescope among them, and with it every program that runs in it.
+    Programs,
+}
+
+/// [`Kept`] on this host now.
+pub(super) fn kept() -> Kept {
+    kept_among(displays().iter().map(|d| (&*d.backend, &*d.state)))
+}
+
+/// [`Kept`] over each display's backend and state.
+fn kept_among<'a>(displays: impl Iterator<Item = (&'a str, &'a str)>) -> Kept {
+    displays
+        .filter(|(_, state)| *state != "active")
+        .fold(Kept::Nothing, |kept, (backend, _)| match backend {
+            "gamescope" => Kept::Programs,
+            _ if kept == Kept::Programs => kept,
+            _ => Kept::Screens,
+        })
 }
 
 /// The `slot` of a held gamescope takeover. Not a pool generation, and safe as a JS number.
@@ -1169,25 +1269,27 @@ fn held_game_mode() -> Option<ApiDisplayInfo> {
 pub(crate) async fn release_display(
     ApiJson(req): ApiJson<ReleaseDisplayRequest>,
 ) -> Json<ReleaseDisplayResult> {
-    // Teardown restores the topology: CCD commits, a driver IOCTL and, on the slow paths, a
-    // PowerShell shell-out — seconds of blocking work. Off the async worker, as the listing
-    // above already does.
     let slot = req.slot;
-    let released = tokio::task::spawn_blocking(move || {
-        let released = crate::vdisplay::registry::release(slot);
-        #[cfg(target_os = "linux")]
-        if slot.is_none_or(|s| s == GAME_MODE_SLOT)
-            && !crate::compositor_route::gamescope_sessions_live()
-            && crate::vdisplay::release_managed_session()
-        {
-            return released + 1;
-        }
-        released
-    })
-    .await
-    .unwrap_or(0);
+    let released = tokio::task::spawn_blocking(move || release_kept(slot))
+        .await
+        .unwrap_or(0);
     tracing::info!(slot = ?req.slot, released, "management API: display release");
     Json(ReleaseDisplayResult { released })
+}
+
+/// Release the kept display `slot`, or every one for `None`; returns how many went. Seconds of
+/// blocking work: the teardown restores the monitors through CCD commits, a driver IOCTL and,
+/// on the slow paths, a PowerShell process. Call it off the async worker.
+pub(super) fn release_kept(slot: Option<u64>) -> usize {
+    let released = crate::vdisplay::registry::release(slot);
+    #[cfg(target_os = "linux")]
+    if slot.is_none_or(|s| s == GAME_MODE_SLOT)
+        && !crate::compositor_route::gamescope_sessions_live()
+        && crate::vdisplay::release_managed_session()
+    {
+        return released + 1;
+    }
+    released
 }
 
 /// Manual layout: identity-slot id as string (same id `/display/state` reports) → desktop offset.

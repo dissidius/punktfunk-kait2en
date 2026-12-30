@@ -19,9 +19,10 @@ typealias ClipboardFetch = (_ wire: String, _ completion: @escaping (Data?) -> V
 ///
 /// Calls arrive from the drain thread, the serve queue and the thread starting or stopping the
 /// sync, and `ClipboardSync` does not serialize them: the system pasteboards take calls from any
-/// thread. The writes that touch an adapter's own state, `installLazy` and `clear`, come from the
-/// drain thread or after it has joined. No call may block on the **main** queue: main can be
-/// waiting in an AppKit paste for bytes only the drain thread delivers.
+/// thread. The writes come from the drain thread or after it has joined: `NSPasteboard` can crash
+/// when one thread writes while another asks for its change count, as the drain does all the time.
+/// No call may block on the **main** queue: main can be waiting in an AppKit paste for bytes only
+/// the drain thread delivers.
 protocol ClipboardPasteboard: AnyObject {
     /// Monotonic per pasteboard write, by anyone. Reading it must never count as reading the
     /// pasteboard's *contents* — on iOS that distinction is the difference between a silent poll
@@ -32,6 +33,13 @@ protocol ClipboardPasteboard: AnyObject {
     /// reading contents, for the same reason.
     var typeIdentifiers: [String] { get }
 
+    /// Whether files copied on this device can be offered to the host.
+    var offersFiles: Bool { get }
+
+    /// The copied files and folders, which the app may read once this returns. This one DOES
+    /// read contents, so it can wait on a user decision (macOS asks when no paste caused it).
+    var fileURLs: [URL] { get }
+
     /// Bytes for one wire format, read from the live pasteboard and transcoded where the system
     /// stores a different native type (`image/png` from a TIFF screenshot). Nil when the format
     /// is not really there. This one DOES read contents.
@@ -41,6 +49,10 @@ protocol ClipboardPasteboard: AnyObject {
     /// bytes cross only if something actually pastes. Returns the resulting `changeCount`, which
     /// the caller records so it can tell its own write apart from the user's next copy.
     func installLazy(utis: [String], fetch: @escaping ClipboardFetch) -> Int
+
+    /// Replace the pasteboard with files of this device. The first one also advertises `utis`, as
+    /// in `installLazy`: a text field takes no file. Returns the resulting `changeCount`.
+    func installFiles(_ urls: [URL], utis: [String], fetch: @escaping ClipboardFetch) -> Int
 
     /// Replace the pasteboard with concrete bytes. Only iOS needs this (see
     /// `ClipboardSync.resolvePendingOffer`); on macOS a lazy promise outlives any paste that
@@ -100,6 +112,12 @@ final class ClipboardResultBox: @unchecked Sendable {
 }
 
 extension ClipboardPasteboard {
+    var offersFiles: Bool { false }
+    var fileURLs: [URL] { [] }
+    func installFiles(_ urls: [URL], utis: [String], fetch: @escaping ClipboardFetch) -> Int {
+        changeCount
+    }
+
     /// The wire formats this pasteboard is currently carrying, honouring the concealed/transient
     /// markers. Nil when the pasteboard holds a secret — distinct from "holds nothing we sync",
     /// which is an empty list and legitimately clears the peer.

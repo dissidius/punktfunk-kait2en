@@ -6,15 +6,23 @@
 //! profile that shares the box's desktop play on the box, or on the owner's row when the box is
 //! a door, which streams nothing itself. A device the box redirects holds its seat until the seat
 //! lists it, at most [`LANDING`], so a second device racing in finds the seat taken before the
-//! first lands. A device whose overlay says **A second device connects → Shares the screen** is redirected to
-//! an occupied seat too; the seat host's admission joins it.
+//! first lands. What a device gets on an occupied seat is its **A second device connects** rule's
+//! answer ([`on_a_seat`]): one that shares the screen is redirected and the seat host's admission
+//! joins it, one that takes over has the other streams ended first, any other is refused. A pad
+//! session takes nobody's screen: it is redirected to an occupied seat, and holds none.
+//!
+//! [`on_a_seat`]: crate::vdisplay::policy::on_a_seat
 
+use super::hosts::Forwarded;
 use super::Occupant;
+use crate::invites::knocks::PathAsk;
+use crate::vdisplay::policy::ModeConflict;
 use pf_paths::seat::HostRole;
 use pf_seats::{RuntimeState, Seat};
 use punktfunk_core::quic::v2::msg::Redirect;
 use punktfunk_core::reject::RejectReason;
 use std::collections::BTreeMap;
+use std::net::SocketAddrV4;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -25,6 +33,11 @@ const LANDING: Duration = Duration::from_secs(120);
 
 /// How often a held seat's host is asked whether its device is listed yet.
 const LANDING_POLL: Duration = Duration::from_secs(2);
+
+/// How long a take-over waits for the seat's host to list the other device gone. A stream
+/// ends within a frame loop's turn; a seat host slower than this is refused as before.
+const TAKE_WAIT: Duration = Duration::from_secs(5);
+const TAKE_POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Placement {
@@ -38,12 +51,18 @@ pub(crate) struct Asker<'a> {
     pub fp: Option<&'a str>,
     /// It set `PROFILES`, so it reads and follows a `Redirect`.
     pub follows_redirects: bool,
-    /// Its overlay on the box joins a live session instead of refusing.
-    pub joins: bool,
+    /// What it gets while another device uses the seat, as
+    /// [`seat_rule`](crate::vdisplay::policy::DisplayPolicyStore::seat_rule) answers.
+    pub second: ModeConflict,
     /// A browser: it lands on the seat's browser plane, not its native port.
     pub browser: bool,
     /// It dialed the box's ML-DSA-87 certificate, so it gets the seat host's ML-DSA-87 pin.
     pub pq: bool,
+    /// It came through a friend invite, from behind another router: it reaches the seat's host
+    /// only at the address that host has on the internet.
+    pub by_invite: bool,
+    /// It asks for a pad session, which shows no picture.
+    pub pad: bool,
 }
 
 /// Whether a connect for `account` plays on the host that was asked, the box's own session,
@@ -52,8 +71,10 @@ pub(crate) fn here(account: &crate::profiles::OsAccount) -> bool {
     plays_here(pf_paths::seat::role(), ledger_seat(account).is_some())
 }
 
-/// Where `profile` plays for `asker`, one that isn't [`here`], by the ledger `snap`. Blocking
-/// (the seat's loopback API): call it off the async workers.
+/// Where `profile` plays for `asker`, one that isn't [`here`], by the ledger `snap`. `plane` is
+/// what [`browser_plane`] answered for a browser's running seat, and `path` what [`path`] answered
+/// for a device that came through an invite: either without its own is refused. Blocking (the
+/// seat's loopback API): call it off the async workers.
 ///
 /// A door streams nothing itself, so it places every profile: the owner and a profile that
 /// shares the owner's desktop on the owner's row, a full seat on its own. A profile no row
@@ -64,6 +85,8 @@ pub(crate) fn place(
     profile: &crate::profiles::Resolved,
     asker: &Asker,
     snap: &super::Snapshot,
+    plane: Option<serde_json::Value>,
+    path: Option<SocketAddrV4>,
 ) -> Placement {
     let Some(seat_id) = snap.row_of(&profile.os_account) else {
         return Placement::Refuse(RejectReason::SeatUnavailable);
@@ -74,9 +97,6 @@ pub(crate) fn place(
     let occupants = running
         .and_then(|(seat, _)| super::occupants(seat))
         .unwrap_or_default();
-    let plane = running
-        .filter(|_| asker.browser)
-        .and_then(|(seat, _)| browser_plane(seat));
     let mut held = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let held_by = live_holder(&mut held, seat_id, now).map(str::to_owned);
@@ -88,11 +108,9 @@ pub(crate) fn place(
         &occupants,
         held_by.as_deref(),
     );
-    let placed = match placed {
-        Placement::Redirect(to) if asker.browser => with_browser_plane(to, plane),
-        placed => placed,
-    };
-    if matches!(placed, Placement::Redirect(_)) {
+    let placed = reached(placed, asker, plane, path);
+    // A pad session is nobody's presence: it starts no idle clock and holds no seat.
+    if matches!(placed, Placement::Redirect(_)) && !asker.pad {
         PLACED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -105,6 +123,98 @@ pub(crate) fn place(
         }
     }
     placed
+}
+
+/// [`place`] for a device whose rule takes a seat over ([`ModeConflict::Steal`]). A seat refused
+/// as occupied has its streams ended as taken, then is placed again once its host
+/// lists no other device; any other device's hold on it goes then. A controller there stays: it
+/// is no occupant. A connect that an empty seat would refuse too ends nobody's stream. The
+/// owner's row is never taken over: the owner's host has a second screen to give, and its own
+/// rule decides there. The desktop and its game stay. Blocking.
+pub(crate) fn place_taking_over(
+    profile: &crate::profiles::Resolved,
+    asker: &Asker,
+    snap: &super::Snapshot,
+    plane: Option<serde_json::Value>,
+    path: Option<SocketAddrV4>,
+) -> Placement {
+    let placed = place(profile, asker, snap, plane.clone(), path);
+    if placed != Placement::Refuse(RejectReason::SeatOccupied) {
+        return placed;
+    }
+    let row = snap
+        .row_of(&profile.os_account)
+        .and_then(|id| snap.seat(id));
+    let Some((seat, _)) = row.filter(|(seat, _)| !seat.kind.is_owner()) else {
+        return placed;
+    };
+    let empty = decide(&profile.id, asker, snap.on, row, &[], None);
+    let empty = reached(empty, asker, plane.clone(), path);
+    if matches!(empty, Placement::Refuse(_)) {
+        return empty;
+    }
+    let only_mine = || {
+        super::occupants(seat)
+            .is_some_and(|there| there.iter().all(|o| is_mine(asker.fp, &o.client)))
+    };
+    if !emptied(
+        || super::take_sessions(seat, asker.fp),
+        only_mine,
+        TAKE_WAIT,
+        TAKE_POLL,
+    ) {
+        tracing::warn!(seat = %seat.name, "seat take-over: the other device stayed");
+        return placed;
+    }
+    tracing::info!(seat = %seat.name, "seat taken over for another device");
+    RESERVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(seat.id.as_str());
+    place(profile, asker, snap, plane, path)
+}
+
+/// `placed`, with what this asker needs to reach the seat: a browser its plane, a device that
+/// came through an invite its path. Either without its own is refused.
+fn reached(
+    placed: Placement,
+    asker: &Asker,
+    plane: Option<serde_json::Value>,
+    path: Option<SocketAddrV4>,
+) -> Placement {
+    match placed {
+        Placement::Redirect(to) if asker.browser => with_browser_plane(to, plane),
+        Placement::Redirect(to) if asker.by_invite => with_path(to, path),
+        placed => placed,
+    }
+}
+
+/// Runs `end`, then asks `gone` every `poll` until it holds, at most `wait`. `false` when `end`
+/// reached nothing or `gone` never held.
+fn emptied(
+    end: impl FnOnce() -> bool,
+    gone: impl Fn() -> bool,
+    wait: Duration,
+    poll: Duration,
+) -> bool {
+    if !end() {
+        return false;
+    }
+    let until = Instant::now() + wait;
+    loop {
+        if gone() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// Whether the occupant `client` (a fingerprint prefix) is the asking device `fp`.
+fn is_mine(fp: Option<&str>, client: &str) -> bool {
+    !client.is_empty() && fp.is_some_and(|fp| fp.starts_with(client))
 }
 
 /// Seat id → the device redirected to it and until when it holds it.
@@ -167,12 +277,128 @@ fn watch_landing(seat: Seat) {
 
 /// `seat`'s browser plane as its host's `/webtransport` answers, `None` when it doesn't within
 /// [`super::STATUS_TIMEOUT`]: the dial holds a session permit while it asks. Blocking.
-fn browser_plane(seat: &Seat) -> Option<serde_json::Value> {
-    let call = super::hosts::Forwarded::get("webtransport".into());
-    match super::forward_within(seat, call, super::STATUS_TIMEOUT) {
+pub(crate) fn browser_plane(seat: &Seat) -> Option<serde_json::Value> {
+    let call = Forwarded::get("webtransport".into());
+    ask(seat, call, super::STATUS_TIMEOUT)
+}
+
+/// How long `seat`'s host may take to open a path: it waits 2 s for the invite server's answer.
+const PATH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The address the invite server saw `seat`'s host at, which from then on lets the device `of`
+/// names through its router. `None` when the seat's host doesn't answer or found no such address.
+/// Blocking.
+pub(crate) fn path(seat: &Seat, of: &PathAsk) -> Option<SocketAddrV4> {
+    let call = Forwarded {
+        method: "POST".into(),
+        content_type: Some("application/json".into()),
+        body: serde_json::to_vec(of).ok()?,
+        ..Forwarded::get("invites/path".into())
+    };
+    ask(seat, call, PATH_TIMEOUT)?["addr"]
+        .as_str()?
+        .parse()
+        .ok()
+}
+
+/// The JSON of `seat`'s host's `200` to `call`, `None` for any other answer. Blocking.
+fn ask(seat: &Seat, call: Forwarded, timeout: Duration) -> Option<serde_json::Value> {
+    #[cfg(test)]
+    if let Some(answer) = plane_fake::answer(seat, &call) {
+        return answer;
+    }
+    match super::forward_within(seat, call, timeout) {
         Some(super::hosts::Answer::Reply(200, _, body)) => serde_json::from_slice(&body).ok(),
         _ => None,
     }
+}
+
+#[cfg(test)]
+pub(crate) mod plane_fake {
+    use super::*;
+    use std::sync::Arc;
+    type PlaneFn = Arc<dyn Fn(&Seat, &Forwarded) -> Option<serde_json::Value> + Send + Sync>;
+    static ARMED: Mutex<Vec<(String, PlaneFn)>> = Mutex::new(Vec::new());
+
+    pub(super) fn answer(seat: &Seat, call: &Forwarded) -> Option<Option<serde_json::Value>> {
+        armed(seat.id.as_str(), seat, call)
+    }
+
+    /// What a seat's host armed with [`arm_host`] answers to `method` on `target`.
+    pub(in crate::seats) fn host(
+        seat: &Seat,
+        method: &str,
+        target: &str,
+    ) -> Option<Option<serde_json::Value>> {
+        let call = Forwarded {
+            method: method.into(),
+            ..Forwarded::get(target.into())
+        };
+        armed(&host_key(seat.id.as_str()), seat, &call)
+    }
+
+    fn host_key(seat_id: &str) -> String {
+        format!("host of {seat_id}")
+    }
+
+    fn armed(key: &str, seat: &Seat, call: &Forwarded) -> Option<Option<serde_json::Value>> {
+        let f = ARMED
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(id, _)| id == key)
+            .map(|(_, f)| Arc::clone(f))?;
+        Some(f(seat, call))
+    }
+
+    pub(crate) struct ArmedPlane(String);
+
+    impl Drop for ArmedPlane {
+        fn drop(&mut self) {
+            let mut list = ARMED.lock().unwrap();
+            if let Some(pos) = list.iter().rposition(|(id, _)| id == &self.0) {
+                list.remove(pos);
+            }
+        }
+    }
+
+    /// Arms a fake `/api/v1/webtransport` responder for `seat_id` while the guard lives.
+    pub(crate) fn arm(
+        seat_id: &str,
+        f: impl Fn(&Seat) -> Option<serde_json::Value> + Send + Sync + 'static,
+    ) -> ArmedPlane {
+        arm_call(seat_id, move |seat, _| f(seat))
+    }
+
+    /// Arms `seat_id`'s host: its `/status`, and each `DELETE` that stops its sessions, which it
+    /// took when it answers anything.
+    pub(crate) fn arm_host(
+        seat_id: &str,
+        f: impl Fn(&Forwarded) -> Option<serde_json::Value> + Send + Sync + 'static,
+    ) -> ArmedPlane {
+        arm_call(&host_key(seat_id), move |_, call| f(call))
+    }
+
+    /// [`arm`] for a responder that reads the call it answers.
+    pub(crate) fn arm_call(
+        seat_id: &str,
+        f: impl Fn(&Seat, &Forwarded) -> Option<serde_json::Value> + Send + Sync + 'static,
+    ) -> ArmedPlane {
+        ARMED
+            .lock()
+            .unwrap()
+            .push((seat_id.to_owned(), Arc::new(f)));
+        ArmedPlane(seat_id.to_owned())
+    }
+}
+
+/// Whether `plane` advertises a certificate hash on `seat`'s browser port.
+pub(crate) fn browser_plane_matches(plane: &serde_json::Value, seat: &Seat) -> bool {
+    let Some(port) = seat.browser_port() else {
+        return false;
+    };
+    plane["port"].as_u64() == Some(u64::from(port)) && plane["cert_hash_sha256"].as_str().is_some()
 }
 
 /// `to` with the certificate hash its seat's browser `plane` serves under, which the browser
@@ -189,6 +415,17 @@ fn with_browser_plane(mut to: Redirect, plane: Option<serde_json::Value>) -> Pla
         }
         None => Placement::Refuse(RejectReason::SeatUnavailable),
     }
+}
+
+/// `to` at the address `path` its seat's host has on the internet. A seat whose host opened no
+/// path is unavailable to a device that needs one.
+fn with_path(mut to: Redirect, path: Option<SocketAddrV4>) -> Placement {
+    let Some(path) = path else {
+        return Placement::Refuse(RejectReason::SeatUnavailable);
+    };
+    to.addr = path.ip().to_string();
+    to.port = path.port();
+    Placement::Redirect(to)
 }
 
 /// Seat id → when a device was last redirected to it.
@@ -256,11 +493,10 @@ fn decide(
     else {
         return Placement::Refuse(RejectReason::SeatUnavailable);
     };
-    let mine =
-        |client: &str| !client.is_empty() && asker.fp.is_some_and(|fp| fp.starts_with(client));
-    let other = occupants.iter().find(|o| !mine(&o.client));
+    let other = occupants.iter().find(|o| !is_mine(asker.fp, &o.client));
     let held_by_other = held_by.is_some_and(|fp| asker.fp != Some(fp));
-    if (other.is_some() || held_by_other) && !asker.joins {
+    let joins = asker.second == ModeConflict::Join;
+    if (other.is_some() || held_by_other) && !joins && !asker.pad {
         return Placement::Refuse(RejectReason::SeatOccupied);
     }
     let port = if asker.browser {
@@ -381,10 +617,119 @@ mod tests {
         Asker {
             fp: Some(ME),
             follows_redirects: follows,
-            joins,
+            second: if joins {
+                ModeConflict::Join
+            } else {
+                ModeConflict::Reject
+            },
             browser: false,
             pq: false,
+            by_invite: false,
+            pad: false,
         }
+    }
+
+    /// A device that came through an invite lands at the address its seat's host has on the
+    /// internet. Without one it is refused, which leaves the seat free. A path changes nothing for
+    /// any other device.
+    #[test]
+    fn a_device_by_invite_goes_to_its_seat_s_address_on_the_internet() {
+        let mut row = seat(RuntimeState::Running);
+        row.id = "1417e0a71417e0a71417e0a71417e0a7".parse().unwrap();
+        let mut kid = crate::native::test_profiles().resolve(None, None).unwrap();
+        kid.os_account = crate::profiles::OsAccount::Seat {
+            seat: Some(row.id.as_str().into()),
+        };
+        let snap = crate::seats::Snapshot {
+            on: true,
+            seats: vec![row],
+            ..Default::default()
+        };
+        let path = Some("31.0.0.2:9779".parse().unwrap());
+        let friend = Asker {
+            by_invite: true,
+            ..asker(true, true)
+        };
+        let unavailable = Placement::Refuse(RejectReason::SeatUnavailable);
+        assert_eq!(place(&kid, &friend, &snap, None, None), unavailable);
+
+        let other = Asker {
+            fp: Some(THEM),
+            ..asker(true, false)
+        };
+        let local = Redirect {
+            rollover: String::new(),
+            addr: String::new(),
+            port: 9778,
+            profile: kid.id.to_string(),
+            seat_no: 1,
+            seat_name: "Kid".into(),
+            occupant: String::new(),
+            pin: PIN.into(),
+            cert_hash: String::new(),
+        };
+        for path in [None, path] {
+            let placed = place(&kid, &other, &snap, None, path);
+            assert_eq!(placed, Placement::Redirect(local.clone()));
+        }
+        let outside = Redirect {
+            addr: "31.0.0.2".into(),
+            port: 9779,
+            ..local
+        };
+        let placed = place(&kid, &friend, &snap, None, path);
+        assert_eq!(placed, Placement::Redirect(outside));
+    }
+
+    /// A takeover asks the seat's host to end the other stream only when this device then gets
+    /// the seat. A browser whose seat serves no browser plane is refused first, and the owner's
+    /// row is never taken over: both refusals leave the stream alone. A stream that doesn't end
+    /// keeps the seat.
+    #[test]
+    fn a_takeover_ends_no_stream_for_a_device_that_gets_no_seat() {
+        let taking = |id: &str, kind, browser, ends: bool| {
+            let mut row = seat(RuntimeState::Running);
+            (row.id, row.kind) = (id.parse().unwrap(), kind);
+            let mut who = crate::native::test_profiles().resolve(None, None).unwrap();
+            who.os_account = crate::profiles::OsAccount::Seat {
+                seat: Some(id.into()),
+            };
+            let snap = crate::seats::Snapshot {
+                on: true,
+                seats: vec![row],
+                ..Default::default()
+            };
+            let asks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let seen = asks.clone();
+            let _host = plane_fake::arm_host(id, move |call| {
+                if call.method == "DELETE" {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return ends.then(Default::default);
+                }
+                Some(serde_json::json!({"sessions": [{"client": &THEM[..12]}]}))
+            });
+            let asker = Asker {
+                second: ModeConflict::Steal,
+                browser,
+                ..asker(true, false)
+            };
+            let placed = place_taking_over(&who, &asker, &snap, None, None);
+            (placed, asks.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        use pf_seats::model::RowKind;
+        let refused = |reason, asks| (Placement::Refuse(reason), asks);
+        assert_eq!(
+            taking(&"7a4e0001".repeat(4), RowKind::made(), true, true),
+            refused(RejectReason::SeatUnavailable, 0)
+        );
+        assert_eq!(
+            taking(&"7a4e0002".repeat(4), RowKind::owner(), false, true),
+            refused(RejectReason::SeatOccupied, 0)
+        );
+        assert_eq!(
+            taking(&"7a4e0003".repeat(4), RowKind::made(), false, false),
+            refused(RejectReason::SeatOccupied, 1)
+        );
     }
 
     /// A device that dialed the box on ML-DSA-87 is sent to the seat host's ML-DSA-87
@@ -450,6 +795,13 @@ mod tests {
         let refused = Placement::Refuse(RejectReason::SeatUnavailable);
         assert_eq!(with_browser_plane(to.clone(), plane(9784)), refused);
         assert_eq!(with_browser_plane(to, None), refused);
+
+        // `browser_plane_matches` compares against `seat.browser_port()`, not `seat.native_port`.
+        let mut with_browser = seat(RuntimeState::Running);
+        with_browser.native_port = 9780;
+        assert_eq!(with_browser.browser_port(), Some(9784));
+        assert!(browser_plane_matches(&plane(9784).unwrap(), &with_browser));
+        assert!(!browser_plane_matches(&plane(9780).unwrap(), &with_browser));
     }
 
     fn on(seat: &Seat) -> Option<(&Seat, u8)> {
@@ -522,6 +874,29 @@ mod tests {
         assert_eq!(r.occupant, "Ben's Apple TV");
     }
 
+    /// A pad session lands beside whoever streams the seat, and beside a device still on its way.
+    #[test]
+    fn a_pad_session_goes_to_an_occupied_seat() {
+        let s = seat(RuntimeState::Running);
+        let there = [Occupant {
+            client: THEM[..16].to_string(),
+            name: Some("Ben's Apple TV".into()),
+        }];
+        let pad = Asker {
+            pad: true,
+            ..asker(true, false)
+        };
+        let streamed = decide("kid", &pad, true, on(&s), &there, None);
+        assert_eq!(port(&streamed), Some(9778));
+        let held = decide("kid", &pad, true, on(&s), &[], Some(THEM));
+        assert_eq!(port(&held), Some(9778));
+        let stopped = seat(RuntimeState::Stopped);
+        assert_eq!(
+            decide("kid", &pad, true, on(&stopped), &[], None),
+            Placement::Refuse(RejectReason::SeatUnavailable)
+        );
+    }
+
     /// A redirect holds its seat through a cold seat's start, until its device is listed there or
     /// the landing wait ends; another device's landing leaves it.
     #[test]
@@ -544,6 +919,32 @@ mod tests {
             live_holder(&mut held, "a", now + LANDING),
             None,
             "never came"
+        );
+    }
+
+    /// A take-over places again only once the seat's host ended its streams and lists nobody
+    /// else, within its wait.
+    #[test]
+    fn a_take_over_waits_until_the_other_device_is_gone() {
+        let wait = Duration::from_millis(50);
+        let poll = Duration::from_millis(1);
+        let asked = &std::cell::Cell::new(0);
+        let gone_after = |n: u32| {
+            move || {
+                asked.set(asked.get() + 1);
+                asked.get() > n
+            }
+        };
+        assert!(
+            !emptied(|| false, gone_after(0), wait, poll),
+            "a seat host that didn't answer"
+        );
+        assert_eq!(asked.get(), 0, "nothing ended, so nothing is waited for");
+        assert!(emptied(|| true, gone_after(3), wait, poll));
+        assert_eq!(asked.get(), 4);
+        assert!(
+            !emptied(|| true, || false, wait, poll),
+            "a device that stays"
         );
     }
 

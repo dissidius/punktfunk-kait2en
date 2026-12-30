@@ -44,6 +44,7 @@ mod events;
 mod gpu;
 mod hooks;
 mod host;
+mod invites;
 mod library;
 mod library_changes;
 mod locks;
@@ -219,6 +220,8 @@ pub(crate) struct MgmtState {
     /// fingerprint a paired browser stored. `None` only if the identity could not be parsed, in
     /// which case the device lane refuses rather than binding to nothing.
     identity_fingerprint: Option<[u8; 32]>,
+    /// SHA-256 of this host's ML-DSA-87 certificate, which people compare. `None` as above.
+    pq_fingerprint: Option<[u8; 32]>,
     /// On a door, the seats it passes calls to ([`owner::pass_on`]). `None` on every other host.
     door: Option<Arc<dyn Seats>>,
     /// A seat host's person token and the sessions it opened. `None` on every other host.
@@ -269,12 +272,18 @@ pub async fn run(
         auth = "mTLS (paired cert) or bearer (required)",
         "management API listening over HTTPS (docs at /api/docs, spec at /api/v1/openapi.json)"
     );
-    // The channel binding a device signs: this host's own leaf, which is the fingerprint a
-    // browser stored when it paired. Parsed once here rather than per request.
-    let identity_fingerprint = x509_parser::pem::parse_x509_pem(identity.cert_pem.as_bytes())
-        .ok()
-        .map(|(_, pem)| crate::https::sha256(&pem.contents));
-    if identity_fingerprint.is_none() {
+    // The first is the channel binding a device signs: this host's own leaf, which is the
+    // fingerprint a browser stored when it paired. Parsed once here rather than per request.
+    use punktfunk_core::quic::endpoint;
+    let fingerprints = endpoint::fingerprint_of_pem(&identity.cert_pem)
+        .and_then(|name| {
+            Ok([
+                name,
+                endpoint::fingerprint_of_pem(&identity.mldsa_cert_pem)?,
+            ])
+        })
+        .ok();
+    if fingerprints.is_none() {
         tracing::warn!("the host identity did not parse — browsers cannot use the device lane");
     }
     let plugin_tokens: PluginTokens = Arc::new(RwLock::new(opts.plugin_tokens));
@@ -290,7 +299,7 @@ pub async fn run(
         crate::client_logs::default_dir(),
         pf_paths::config_dir(),
         gamestream_enabled,
-        identity_fingerprint,
+        fingerprints,
         browser_plane,
         pf_paths::seat::box_library_dir().is_some(),
         pf_paths::seat::role()
@@ -364,7 +373,8 @@ fn app(
     // Root for `plugin-run/` and `plugin-access-pending.json`; test-injected.
     config_dir: std::path::PathBuf,
     gamestream_enabled: bool,
-    identity_fingerprint: Option<[u8; 32]>,
+    // SHA-256 of the host's P-256 certificate and of its ML-DSA-87 one.
+    fingerprints: Option<[[u8; 32]; 2]>,
     // Whether the WebTransport plane is running. State only for `cors::enabled`, so it is not
     // on `MgmtState` — no handler asks.
     browser_plane: bool,
@@ -389,7 +399,8 @@ fn app(
         tray_token,
         port,
         device_auth: device_auth::DeviceAuth::default(),
-        identity_fingerprint,
+        identity_fingerprint: fingerprints.map(|[name, _]| name),
+        pq_fingerprint: fingerprints.map(|[_, pq]| pq),
         access: Arc::new(crate::plugins::access::AccessStore::open(
             config_dir.clone(),
         )),
@@ -482,6 +493,7 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         // two calls that name the same path collide.
         .routes(routes!(diagnostics::get_diagnostics))
         .routes(routes!(diagnostics::refresh_diagnostics))
+        .routes(routes!(diagnostics::export_diagnostics))
         // GET and DELETE share `/clients` — one `routes!` (same-path merge).
         .routes(routes!(
             clients::list_paired_clients,
@@ -522,6 +534,11 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(native::list_pending_devices))
         .routes(routes!(native::approve_pending_device))
         .routes(routes!(native::deny_pending_device))
+        .routes(routes!(invites::list_invites, invites::create_invite))
+        .routes(routes!(invites::close_invite))
+        .routes(routes!(invites::approve_knock))
+        .routes(routes!(invites::deny_knock))
+        .routes(routes!(invites::open_invite_path))
         .routes(routes!(session::stop_session))
         .routes(routes!(session::request_idr))
         // Per-session forms of stop and IDR; the id-less ones above stay host-wide.
@@ -550,6 +567,10 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(library::list_library_scanners))
         .routes(routes!(library::set_library_scanner))
         .routes(routes!(library::set_library_entry_hidden))
+        .routes(routes!(library::get_age_limit, library::set_age_limit))
+        .routes(routes!(library::set_age_allowed))
+        .routes(routes!(library::get_library_accounts))
+        .routes(routes!(library::choose_library_accounts))
         .routes(routes!(library::create_custom_game))
         .routes(routes!(
             library::get_custom_game,
@@ -585,6 +606,7 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(library::set_game_overrides))
         .routes(routes!(library::set_source_overrides))
         .routes(routes!(library::report_provider_running))
+        .routes(routes!(library::report_provider_accounts))
         .routes(routes!(downloads::report_provider_downloads))
         .routes(routes!(downloads::get_downloads))
         .routes(routes!(downloads::install_library_entry))
@@ -758,6 +780,7 @@ pub fn openapi_json() -> String {
         (name = "clients", description = "Paired Moonlight client management"),
         (name = "pairing", description = "Pairing PIN delivery (the out-of-band half of the GameStream pairing handshake)"),
         (name = "native", description = "Native pairing: arm a window, display the host PIN, manage paired devices"),
+        (name = "invites", description = "Friend invites: links that let a friend's device ask to be let in from anywhere, held at the invite server the operator chose"),
         (name = "session", description = "Active streaming session control"),
         (name = "library", description = "Game library: the titles each installed library plugin syncs, plus user-curated custom entries"),
         (name = "profiles", description = "The people on this box: the list a client's picker shows, their pictures, and the console's edits"),

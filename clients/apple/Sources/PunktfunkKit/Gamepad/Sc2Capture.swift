@@ -1,21 +1,21 @@
 // Captured Steam Controller 2 pads: the glue between a transport link and the punktfunk wire.
 // Exactly one transport runs (`startTransport`): `Sc2UsbLink` for a wired pad or a Puck (macOS
 // only), else `Sc2BleLink`. Running both would double-feed a pad that is charging and paired.
-// A 2015 pad (`Sc1Device`), on a Mac's USB or on Bluetooth, rides the same path as
-// `.steamController`.
+// A 2015 pad (`Sc1Device`), on a Mac's USB or on Bluetooth, rides the same path.
 //
 // Each HID source (a USB collection or the BLE link) is its own `PadSource` with its own wire
 // slot, so a Puck with four pads claims four. A slot is claimed on the source's first state
-// report (arrival `.steamController2`, `.steamController2Puck` for a Puck slot) and released on
-// link drop, suspend, stop or a Puck disconnect; the index is the pad's player number minus one
-// (`GamepadManager.reserveExternalPad`). The capture plays on its session's side: a pad claims
-// only while a new controller lands there (`PadSides.newcomersLand`), and one its window moves to
-// another side is released here, on this side's host.
+// report and released on link drop, suspend, stop or a Puck disconnect; the index is the pad's
+// player number minus one, as in the menus (`GamepadManager.claimSc2Pad`). A pad claims only
+// while a new controller lands on the session's side (`PadSides.newcomersLand`), and one its
+// window moves to another side is released here.
 //
-// - Raw plane: every report goes to core (`sendHidReport`), which gates it (`setSc2Gate`).
-// - Typed mirror: buttons, sticks and triggers also go out typed, for a host that degraded the kind.
+// - Raw plane: every report goes to core (`sendHidReport`), which gates it (`setSc2Gate`). When
+//   the Controller type names another kind, core sends its trackpads and motion typed instead.
+// - Typed mirror: buttons, sticks and triggers also go out typed, for such a host pad.
 // - Shortcuts: the engine reads the HARDWARE mask (`Sc2RingGate`), so no gate hides the way out.
-// - Raw return: host writes arrive through `GamepadFeedback` → `onHidRaw` → the link.
+// - Raw return: host writes arrive through `GamepadFeedback` → `onHidRaw` → the link; a host pad
+//   of another kind sends rumble levels (`onRumble`).
 //
 // macOS also shows the pad to GameController; `syncShadowSuppression` drops that twin only while a
 // slot is claimed. Reports arrive on the link queue, host writes on the feedback thread, lifecycle
@@ -28,6 +28,7 @@ import UIKit
 #endif
 import Combine
 import Foundation
+import GameController
 
 private let log = ClientLog(category: "gamepad")
 
@@ -65,6 +66,9 @@ public final class Sc2Capture {
         var padIndex: UInt8?
         /// The player rules' handle for this pad while it holds `padIndex`.
         var padHandle: Int32?
+        /// The pad's own kind and the kind its arrival declared, while it holds `padIndex`.
+        var kind = PunktfunkConnection.GamepadType.auto
+        var declared = PunktfunkConnection.GamepadType.auto
         var claimPending = false
         /// Its claim waits for a side (`PadSides.newcomersLand`), with `claimPending` still set.
         var waiting = false
@@ -73,7 +77,9 @@ public final class Sc2Capture {
         var wireButtons: UInt32 = 0
         /// This pad's shortcuts and ring state, read off the ungated hardware.
         let ring: Sc2RingGate
-        var lastAxis = [Int32](repeating: Int32.min, count: 6)
+        var lastAxis = noAxes
+        /// `lastAxis` before the host has heard any.
+        static let noAxes = [Int32](repeating: Int32.min, count: 6)
         /// Reusable up-path buffer: the gated report is copied in and sent from here, so the
         /// raw plane costs no per-report allocation beyond the link's own framing.
         var rawBuf = [UInt8](repeating: 0, count: 64)
@@ -95,6 +101,8 @@ public final class Sc2Capture {
     /// iOS/tvOS app inactive → BLE is released and the slot freed; resume re-acquires (the
     /// recommended backgrounding behavior for a CoreBluetooth central). Never set on macOS.
     private var suspended = false
+    /// The side's Controller type, as `GamepadCapture.padType`.
+    private var padType: PunktfunkConnection.GamepadType
 
     /// The session's shortcuts (`EffectiveSettings.resolvedShortcuts`), read before any report.
     private let shortcuts: Shortcuts
@@ -107,17 +115,22 @@ public final class Sc2Capture {
     /// wire slot lands (the host is building a virtual SC2 — at stream start, or whenever a
     /// pad powers on mid-session); `released` only when the LAST claimed slot goes away, so a
     /// badge over a multi-pad Puck does not flicker off while other pads are still captured.
-    /// `refused`: macOS would not open an attached pad, so it plays through GameController with
-    /// its lizard keyboard and mouse still live. Delivered ON MAIN, like `onDisconnectRequest` —
+    /// `refused`: macOS keeps a connected pad from this app, over Bluetooth or (false) over USB,
+    /// so it plays through GameController with its lizard keyboard and mouse still live.
+    /// Delivered ON MAIN, like `onDisconnectRequest` —
     /// the capture otherwise leaves no UI trace at all, since the device never enters the
     /// GameController world the Controllers page lists.
     public enum Phase: Equatable {
         case captured(pad: UInt8)
         case released
-        case refused
+        case refused(bluetooth: Bool)
     }
     /// Fired ON MAIN on `Phase` edges — the session owner surfaces the passthrough badge.
     public var onPhaseChange: ((Phase) -> Void)?
+
+    /// A pad was declared as a kind whose host pad has no motion, ON MAIN: the contract of
+    /// `GamepadCapture.onMotionUnreachable`.
+    public var onMotionUnreachable: ((PunktfunkConnection.GamepadType) -> Void)?
 
     /// Any other shortcut fired on a captured pad, the dial's opener included — the contract of
     /// `GamepadCapture.onShortcut`, with no wire pad. Fired ON MAIN. Set before `start`.
@@ -160,10 +173,14 @@ public final class Sc2Capture {
     /// The bindings a pad engine runs; the dial only while the session opens it.
     private var padBindings: [Shortcuts.Binding] { shortcuts.runnable(dial: onShortcut != nil) }
 
-    public init(connection: PunktfunkConnection, manager: GamepadManager, side: UUID) {
+    public init(
+        connection: PunktfunkConnection, manager: GamepadManager, side: UUID,
+        padType: PunktfunkConnection.GamepadType = .auto
+    ) {
         self.connection = connection
         self.manager = manager
         self.side = side
+        self.padType = padType
         shortcuts = connection.settings.resolvedShortcuts
         link = Sc2BleLink(
             queue: queue,
@@ -185,7 +202,7 @@ public final class Sc2Capture {
                 self?.releaseSource(source, reason: "usb collection removed")
             },
             onRefused: { [weak self] in
-                DispatchQueue.main.async { self?.onPhaseChange?(.refused) }
+                DispatchQueue.main.async { self?.onPhaseChange?(.refused(bluetooth: false)) }
             })
         #endif
     }
@@ -209,6 +226,12 @@ public final class Sc2Capture {
         #endif
     }
 
+    /// `source`'s own kind. Never call with `lock` held.
+    private func wireKind(_ source: UInt64) -> PunktfunkConnection.GamepadType {
+        if isClassicSource(source) { return .steamController }
+        return isDongleSource(source) ? .steamController2Puck : .steamController2
+    }
+
     /// Whether `source` is a 2015 Steam Controller. Safe from any thread; never call with `lock` held.
     private func isClassicSource(_ source: UInt64) -> Bool {
         if source == Self.bleSource { return link.isClassic }
@@ -219,15 +242,19 @@ public final class Sc2Capture {
         #endif
     }
 
-    /// Hold the SC2 twins back before `GamepadCapture` starts forwarding. On a Mac that can open
-    /// an attached USB SC2 the claim lands within a second (the identity read included); its twin
-    /// would otherwise reach the host first as an Xbox pad and push the SC2 to the next pad index.
+    /// Expect a claim before `GamepadCapture` starts forwarding: the controllers numbered after a
+    /// Steam Controller wait for it (`GamepadManager.waitsForSc2`). On a Mac that can open an
+    /// attached USB SC2 the claim lands within a second (the identity read included); its twin
+    /// would otherwise reach the host first as an Xbox pad. Elsewhere it is the pad the menus
+    /// had, which this capture connects to again.
     @MainActor
     public static func holdTwins(manager: GamepadManager) {
         #if os(macOS)
         guard Sc2UsbLink.canOpenAttached() else { return }
-        manager.holdSteamController2Twins(for: 3)
+        #else
+        guard manager.sc2Card != nil else { return }
         #endif
+        manager.holdSteamController2Twins(for: 3)
     }
 
     /// The one capture that holds the controller: a second would open the same link twice.
@@ -235,8 +262,8 @@ public final class Sc2Capture {
 
     /// Begin acquisition. Wire slots are claimed later, on each source's first state report.
     /// A Mac app keeps its HID and Bluetooth access while inactive, so focus changes leave the
-    /// capture and its host slots alone; becoming active retries the USB opens Input Monitoring
-    /// refused. iOS and tvOS release BLE while inactive.
+    /// capture and its host slots alone; with no pad read yet, becoming active or a new controller
+    /// looks for one again (`retryTransport`). iOS and tvOS release BLE while inactive.
     @MainActor
     public func start() {
         guard Self.running == nil || Self.running === self else {
@@ -251,8 +278,10 @@ public final class Sc2Capture {
         stopped = false
         suspended = false
         lock.unlock()
+        // A scan takes airtime from the stream: only for a pad the menus had.
+        link.allowScan(manager.sc2Card != nil)
         // Take the hardware off the menu-nav reader (iOS): one peripheral, one central.
-        manager.holdSc2Hardware(true)
+        manager.holdSc2Hardware(for: side)
         movedSub = manager.sidesMoved.sink { [weak self] move in
             MainActor.assumeIsolated { self?.sidesMoved(move) }
         }
@@ -260,11 +289,18 @@ public final class Sc2Capture {
         // no thread.
         nonisolated(unsafe) weak let weakSelf = self
         #if os(macOS)
+        for name in [NSApplication.didBecomeActiveNotification, .GCControllerDidConnect] {
+            observers.append(NotificationCenter.default.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { _ in weakSelf?.retryTransport() })
+        }
         observers.append(NotificationCenter.default.addObserver(
-            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+            forName: .sc2BluetoothAccess, object: nil, queue: .main
         ) { _ in
-            guard let self = weakSelf, self.currentTransport == .usb else { return }
-            self.usbLink.start()
+            guard let self = weakSelf, self.currentTransport == .ble,
+                  Sc2BleLink.accessRefused, Sc2UsbLink.onBluetooth()
+            else { return }
+            self.onPhaseChange?(.refused(bluetooth: true))
         })
         #else
         observers.append(NotificationCenter.default.addObserver(
@@ -293,15 +329,26 @@ public final class Sc2Capture {
         startTransport()
     }
 
+    #if os(macOS)
+    /// Pick the transport again while no pad reports: for one plugged in or switched on during
+    /// the stream, and for an open Input Monitoring refused.
+    private func retryTransport() {
+        lock.lock()
+        let idle = sources.isEmpty && !stopped
+        lock.unlock()
+        if idle { startTransport() }
+    }
+    #endif
+
     /// Engage exactly one transport: USB when an SC2 controller collection is attached right now,
-    /// otherwise BLE.
+    /// otherwise BLE. A Mac starts BLE only once Bluetooth is allowed or a Steam Controller is
+    /// connected over it, so its prompt reaches nobody else.
     ///
     /// USB wins because a plugged-in pad is the lower-latency path and is unambiguous — the
     /// alternative, running both, double-feeds a pad that is simultaneously charging and paired.
     /// The check opens nothing, so it cannot prompt or disturb a device another app holds.
     ///
-    /// The choice is made once per stream, so plugging a pad in mid-session keeps the BLE link
-    /// it started with; the next stream picks the cable up.
+    /// The choice holds while a pad reports, so plugging that pad in to charge keeps its BLE link.
     private func startTransport() {
         // The link being replaced never fires `onSourceClosed` from its own `stop()`, so its
         // claimed slots would survive the switch: the host keeps a frozen virtual pad for the
@@ -318,6 +365,12 @@ public final class Sc2Capture {
             return
         }
         usbLink.stop()
+        guard Sc2BleLink.accessGranted || Sc2UsbLink.onBluetooth() else {
+            lock.lock()
+            transport = .none
+            lock.unlock()
+            return
+        }
         #endif
         lock.lock()
         transport = .ble
@@ -348,7 +401,7 @@ public final class Sc2Capture {
         if Self.running === self { Self.running = nil }
         movedSub = nil
         manager.steamController2Claims = 0
-        manager.holdSc2Hardware(false)
+        manager.holdSc2Hardware(for: nil)
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
         releaseAll(reason: "stop")
@@ -432,9 +485,33 @@ public final class Sc2Capture {
         link.writeRaw(kind: kind, frame: frame)
     }
 
-    /// A zero `0x80` rumble. The firmware holds the last level it got, so a stream that ends
-    /// mid-rumble would leave the motors running.
-    private static let rumbleStop: [UInt8] = [0x80] + [UInt8](repeating: 0, count: 9)
+    /// Play the host's rumble level for wire pad `pad`; core repeats it for as long as it lasts.
+    /// False when no captured pad holds that index, or when the host's Steam writes the pad's
+    /// rumble itself (`onHidRaw`). Called on the feedback drain thread.
+    public func onRumble(pad: UInt8, low: UInt16, high: UInt16) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let (source, src) = sources.first(where: { $0.value.padIndex == pad }),
+              !Self.readsRaw(own: src.kind, declared: src.declared) else { return false }
+        // A 2015 pad has no motors to play it on.
+        if src.kind != .steamController {
+            write(source: source, kind: 0, frame: Sc2Device.rumbleFrame(low: low, high: high))
+        }
+        return true
+    }
+
+    /// Whether a host pad declared as `declared` reads the raw reports of a pad of kind `own`, as
+    /// core decides it (punktfunk-core `client/sc2.rs` `reads`).
+    static func readsRaw(
+        own: PunktfunkConnection.GamepadType, declared: PunktfunkConnection.GamepadType
+    ) -> Bool {
+        own == .steamController
+            ? declared == own : declared == .steamController2 || declared == .steamController2Puck
+    }
+
+    /// The motors off. The firmware can hold the last level it got, so a stream that ends
+    /// mid-rumble would leave them running.
+    private static let rumbleStop = Sc2Device.rumbleFrame(low: 0, high: 0)
 
     // MARK: - Report path (link queue)
 
@@ -573,10 +650,54 @@ public final class Sc2Capture {
 
     // MARK: - Slot lifecycle
 
+    /// Whether a captured pad holds a wire slot.
+    public var hasPads: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sources.values.contains { $0.padIndex != nil }
+    }
+
+    /// Emulate `type` for the rest of this stream, as `GamepadCapture.setPadType`: each pad whose
+    /// declared kind moves leaves the host and arrives again. The next report puts its sticks and
+    /// what it holds on the new pad.
+    @MainActor
+    public func setPadType(_ type: PunktfunkConnection.GamepadType) {
+        lock.lock()
+        padType = type
+        var moved: PunktfunkConnection.GamepadType?
+        for (source, src) in sources {
+            guard let pad = src.padIndex,
+                  GamepadManager.declaredKind(setting: type, detected: src.kind) != src.declared
+            else { continue }
+            connection.send(.gamepadRemove(pad: UInt32(pad)))
+            // Whoever drove the motors, the host's Steam or `onRumble`, drives them no longer.
+            if src.kind != .steamController { write(source: source, kind: 0, frame: Self.rumbleStop) }
+            src.wireButtons = 0
+            src.lastAxis = PadSource.noAxes
+            declareLocked(src, pad: pad)
+            moved = src.declared
+        }
+        lock.unlock()
+        if let moved { noteMotion(moved) }
+    }
+
+    /// Declare `src` on wire pad `pad` as the kind the Controller type names, and gate its raw
+    /// reports: the host builds the virtual pad from this. Caller holds `lock`, on main.
+    @MainActor
+    private func declareLocked(_ src: PadSource, pad: UInt8) {
+        src.declared = GamepadManager.declaredKind(setting: padType, detected: src.kind)
+        connection.send(
+            .gamepadArrival(pref: src.declared.rawValue, pad: manager.arrival(UInt32(pad))))
+        pushGateLocked(pad: pad)
+    }
+
+    /// Say that `declared` has no motion on this host. Never call with `lock` held.
+    private func noteMotion(_ declared: PunktfunkConnection.GamepadType) {
+        if !connection.motionReaches(declared: declared) { onMotionUnreachable?(declared) }
+    }
+
     /// Reserve a wire index on the main actor and finish `source`'s claim under the lock. On
-    /// success sends `gamepadArrival` (`.steamController2`, `.steamController2Puck` for a Puck
-    /// slot, `.steamController` for a 2015 pad) — the declaration the host builds the virtual
-    /// pad from — before any input can flow on that index.
+    /// success the pad is declared (`declareLocked`) before any input can flow on that index.
     private func claimSlot(source: UInt64, for src: PadSource) {
         // The host builds the virtual pad from the identity, so it is read before the arrival.
         readIdentity(source: source) { [weak self] identity in
@@ -604,17 +725,11 @@ public final class Sc2Capture {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             MainActor.assumeIsolated {
-                // Resolve the identity BEFORE the slot goes live. Setting `padIndex` is what
-                // opens the raw plane on this index, so everything between it and the arrival
-                // is a window in which a report can precede the declaration — and both reads
-                // below take the link's own lock, which must not be held under `lock` anyway.
-                //
-                // A Puck slot is its own host-side backend (native seven-interface topology,
-                // four controller slots; a Windows host folds it onto the wired identity), so
-                // it declares its own kind — a wired or BLE pad stays `.steamController2`.
+                // Read the kind before the slot goes live: `padIndex` opens the raw plane, and no
+                // report may precede the arrival. Both reads take the link's own lock, which must
+                // not be held under `lock`.
                 let dongle = self.isDongleSource(source)
-                let kind: PunktfunkConnection.GamepadType = self.isClassicSource(source)
-                    ? .steamController : dongle ? .steamController2Puck : .steamController2
+                let kind = self.wireKind(source)
                 // A pad waits for a side while its window places new controllers elsewhere:
                 // `claimPending` holds its reports back until the sides move.
                 guard self.manager.sides.newcomersLand(on: self.side) else {
@@ -624,8 +739,12 @@ public final class Sc2Capture {
                     return
                 }
                 // The pad takes its player number's index, as a GameController pad does.
-                let reserved = self.manager.reserveExternalPad(key: "sc2:\(kind.rawValue)")
+                let reserved = self.manager.claimSc2Pad(kind)
                 let index = reserved.map { UInt8($0.index) }
+                let abandon = {
+                    self.syncShadowSuppression() // the claim counted its twin already
+                    if let reserved { self.manager.releaseExternalPad(reserved.handle) }
+                }
                 self.lock.lock()
                 guard self.sources[source] === src, src.claimPending else {
                     // The entry that asked was released, and a later report may have made a
@@ -633,36 +752,38 @@ public final class Sc2Capture {
                     // or the fresh one under this read's identity. A live source's next state
                     // report schedules its own claim.
                     self.lock.unlock()
-                    if let reserved { self.manager.releaseExternalPad(reserved.handle) }
+                    abandon()
                     return
                 }
                 src.claimPending = false
                 if self.stopped || self.suspended {
                     self.lock.unlock()
-                    if let reserved { self.manager.releaseExternalPad(reserved.handle) }
+                    abandon()
                     return
                 }
                 guard let index else {
                     // Every player number is taken — drop reports until one frees (a later
                     // report retries).
                     self.lock.unlock()
+                    abandon()
                     return
                 }
                 src.padIndex = index
                 src.padHandle = reserved?.handle
+                src.kind = kind
                 // Under the lock, like the link queue's own sends: a report must not reach the
                 // host before the arrival that creates its pad, nor the arrival before its identity.
                 if let identity { self.connection.sendPadIdentity(pad: index, identity) }
-                self.connection.send(
-                    .gamepadArrival(pref: kind.rawValue, pad: self.manager.arrival(UInt32(index))))
-                self.pushGateLocked(pad: index)
+                self.declareLocked(src, pad: index)
+                let declared = src.declared
                 self.lock.unlock()
                 // This pad is ours now, so its GameController twin must stop being forwarded.
                 self.syncShadowSuppression()
                 let via = dongle ? "Puck" : (self.currentTransport == .usb ? "USB" : "BLE")
                 log.info(
-                    "SC2 captured → wire pad \(index) (\(via, privacy: .public) passthrough, pref \(kind.rawValue))"
+                    "SC2 captured → wire pad \(index) (\(via, privacy: .public), pref \(declared.rawValue))"
                 )
+                self.noteMotion(declared)
                 self.onPhaseChange?(.captured(pad: index))
             }
         }
@@ -690,28 +811,31 @@ public final class Sc2Capture {
         connection.send(.gamepadRemove(pad: UInt32(index)))
         DispatchQueue.main.async { [weak self, manager] in
             MainActor.assumeIsolated {
-                if let handle { manager.releaseExternalPad(handle) }
-                // Hand the GameController twin back the moment the last slot goes.
+                // Hand the GameController twin back, then the card it did not take.
                 self?.syncShadowSuppression()
+                if let handle { manager.releaseExternalPad(handle) }
                 if lastClaimed { self?.onPhaseChange?(.released) }
             }
         }
         log.info("SC2: wire pad \(index) released (\(reason))")
     }
 
-    /// Drop the GameController shadow exactly while this capture holds a claimed wire slot.
+    /// Tell the manager how many pads this capture has claimed and the type of one: it drops
+    /// that many GameController shadows, and the console names that type.
     ///
-    /// Not for the capture's lifetime: the capture is built for every stream the toggle is on
-    /// for, whether or not an SC2 is reachable, and suppressing on that would leave a pad the
-    /// capture cannot open (Input Monitoring refused, nothing paired) forwarded on NEITHER
-    /// plane — worse than the double feed this exists to stop. Never called holding `lock`:
-    /// the setter rebuilds the manager's published pad list.
+    /// The shadows are not dropped for the capture's lifetime: the capture is built for every
+    /// stream the toggle is on for, whether or not an SC2 is reachable, and suppressing on that
+    /// would leave a pad the capture cannot open (Input Monitoring refused, nothing paired)
+    /// forwarded on NEITHER plane — worse than the double feed this exists to stop. Never called
+    /// holding `lock`: the setter rebuilds the manager's published pad list.
     @MainActor
     private func syncShadowSuppression() {
         lock.lock()
-        let owned = sources.values.filter { $0.padIndex != nil }.count
+        let owned = sources.filter { $0.value.padIndex != nil }.keys
         lock.unlock()
-        manager.steamController2Claims = owned
+        manager.claimSc2(
+            owned.count,
+            kind: owned.first.map(wireKind))
     }
 
     /// Release every source — the stop/suspend teardown, with the pads still attached.

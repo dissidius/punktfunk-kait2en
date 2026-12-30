@@ -72,6 +72,10 @@ pub struct HostRow {
     pub saved: bool,
     /// mDNS advert or last probe succeeded.
     pub online: bool,
+    /// Joined through an invite, and whether that invite ended. Such a host has no online state
+    /// and answers no request. `None`, which a producer may leave out: no invite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_ended: Option<bool>,
     /// Management API port (mDNS TXT or store).
     pub mgmt_port: u16,
     /// Offline with a stored MAC: the menu's Wake is offered.
@@ -161,6 +165,12 @@ impl HostRow {
 }
 
 impl HostRow {
+    /// The host answers this device's requests: its games, profiles and screens
+    /// ([`pf_client_core::trust::KnownHost::answers`]).
+    pub fn answers(&self) -> bool {
+        self.paired && self.invite_ended.is_none()
+    }
+
     /// OK on this card wakes its host before it connects: the host sleeps, has a MAC, and
     /// Auto-wake is on.
     pub fn wakes_on_ok(&self) -> bool {
@@ -214,6 +224,32 @@ pub struct HostAction {
     pub unavailable_reason: String,
 }
 
+/// What the device under this console can do to itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceVerb {
+    Sleep,
+    Restart,
+    ShutDown,
+}
+
+impl DeviceVerb {
+    pub fn label(self) -> &'static str {
+        match self {
+            DeviceVerb::Sleep => pf_l10n::console::console_power_sleep(),
+            DeviceVerb::Restart => pf_l10n::console::console_power_restart(),
+            DeviceVerb::ShutDown => pf_l10n::console::console_power_shutdown(),
+        }
+    }
+}
+
+/// One row of the device's own power menu.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceAction {
+    pub verb: DeviceVerb,
+    /// Why the system does not allow it, in the player's words. The row still shows, disabled.
+    pub refused: Option<String>,
+}
+
 /// Pairing ceremony state. One at a time: the ceremony is modal.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub enum PairPhase {
@@ -251,6 +287,31 @@ pub struct WakeStatus {
     pub online: bool,
     /// Connect once awake, versus a bare wake.
     pub then_connect: bool,
+}
+
+/// This device as a controller for a host, with no picture (one at a time). The service
+/// thread dials and holds the pad session while this stands; the shell draws its takeover
+/// and drops it to leave.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PadSessionStatus {
+    /// The [`ConsoleCmd::PadSession`] this answers.
+    pub req: RequestKey,
+    pub name: String,
+    pub phase: PadSessionPhase,
+    /// Whether the host's sound also plays on this device. `None` until the service offers it
+    /// ([`ConsoleShared::offer_pad_session_sound`]).
+    pub sound: Option<bool>,
+}
+
+/// Where a pad session is: it dials, the host asks its operator, then the controllers play.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PadSessionPhase {
+    Connecting,
+    AwaitingApproval,
+    /// `leave` says how a controller leaves, in one line. `None` when no shortcut does.
+    Live {
+        leave: Option<String>,
+    },
 }
 
 /// A network speed test in progress (one at a time). The service thread connects, asks the
@@ -344,6 +405,8 @@ struct Common {
     bluetooth: BluetoothView,
     /// This app's Bluetooth access is refused, so the Steam Controller switch reveals nothing.
     bluetooth_off: bool,
+    /// Empty where the device's power is not this console's to offer.
+    device_actions: Vec<DeviceAction>,
 }
 
 /// One console's answers, each taken by that console alone.
@@ -352,11 +415,16 @@ struct ConsoleState {
     pair: PairStatus,
     wake: Option<WakeStatus>,
     speed: Option<SpeedStatus>,
+    pad_session: Option<PadSessionStatus>,
     /// One-shot toast. The shell `take`s it on the next sync — unlike [`PairPhase`]
     /// there is no modal state, so a take-once string is the whole protocol.
     notice: Option<String>,
+    /// Whether the host took or refused what the waiting notice answers, where it answers one.
+    answered: Option<bool>,
     /// The host's sentence for the held launch it did not start, taken on the next sync.
     launch_refused: Option<String>,
+    /// The stream under the console has its first picture, taken on the next sync.
+    first_picture: bool,
     /// The answer to the last [`ConsoleCmd::LaunchLocal`], taken on the next sync.
     local_launch: Option<pf_client_core::library::LocalLaunch>,
     /// This device's code, from a host whose identity loads after the console is built.
@@ -500,7 +568,7 @@ pub enum SeatWake {
 
 /// One reading of the controller under test. `held` names buttons by Xbox position: `A` `B`
 /// `X` `Y` `LB` `RB` `LT` `RT` `Back` `Start` `Guide` `LS` `RS` `Up` `Down` `Left` `Right`,
-/// then `Misc`, the rear `L4` `R4` `L5` `R5`, and trackpad clicks: `Touchpad` (a Valve pad's
+/// then `Misc` `C`, the rear `L4` `R4` `L5` `R5`, and trackpad clicks: `Touchpad` (a Valve pad's
 /// right pad) and `LPad` (its left). `axes` are `LX` `LY` `RX` `RY` (−1…1, +y down) and `LT`
 /// `RT` (0…1); a touched trackpad adds `<pad>X` `<pad>Y` (−1…1, +y down), absent untouched.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -517,6 +585,41 @@ pub struct PadTestState {
     /// hold ends the test as the tested controller's B does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leave: bool,
+}
+
+impl PadTestState {
+    /// The names in `held` of the wire's held `buttons`. `C` is a Switch 2 pad's own button.
+    pub fn held_names(buttons: u32) -> Vec<String> {
+        use punktfunk_core::input::gamepad as wire;
+        const NAMES: [(u32, &str); 22] = [
+            (wire::BTN_A, "A"),
+            (wire::BTN_B, "B"),
+            (wire::BTN_X, "X"),
+            (wire::BTN_Y, "Y"),
+            (wire::BTN_LB, "LB"),
+            (wire::BTN_RB, "RB"),
+            (wire::BTN_BACK, "Back"),
+            (wire::BTN_START, "Start"),
+            (wire::BTN_GUIDE, "Guide"),
+            (wire::BTN_LS_CLICK, "LS"),
+            (wire::BTN_RS_CLICK, "RS"),
+            (wire::BTN_DPAD_UP, "Up"),
+            (wire::BTN_DPAD_DOWN, "Down"),
+            (wire::BTN_DPAD_LEFT, "Left"),
+            (wire::BTN_DPAD_RIGHT, "Right"),
+            (wire::BTN_TOUCHPAD, "Touchpad"),
+            (wire::BTN_MISC1, "Misc"),
+            (wire::BTN_MISC2, "C"),
+            (wire::BTN_PADDLE1, "R4"),
+            (wire::BTN_PADDLE2, "L4"),
+            (wire::BTN_PADDLE3, "R5"),
+            (wire::BTN_PADDLE4, "L5"),
+        ];
+        (NAMES.iter())
+            .filter(|(bit, _)| buttons & bit != 0)
+            .map(|(_, name)| (*name).to_string())
+            .collect()
+    }
 }
 
 /// An input device that is not a controller: `kind` is `keyboard`, `mouse` or `other`.
@@ -653,6 +756,12 @@ impl ConsoleShared {
         self.common.lock().unwrap().other_devices.clone()
     }
 
+    /// One of them is a keyboard.
+    pub(crate) fn keyboard(&self) -> bool {
+        let common = self.common.lock().unwrap();
+        common.other_devices.iter().any(|d| d.kind == "keyboard")
+    }
+
     pub fn set_bluetooth(&self, view: BluetoothView) {
         self.common.lock().unwrap().bluetooth = view;
     }
@@ -661,12 +770,26 @@ impl ConsoleShared {
         self.common.lock().unwrap().bluetooth.clone()
     }
 
+    pub(crate) fn bluetooth_adapter(&self) -> BtAdapter {
+        self.common.lock().unwrap().bluetooth.adapter
+    }
+
     pub fn set_bluetooth_off(&self, off: bool) {
         self.common.lock().unwrap().bluetooth_off = off;
     }
 
     pub(crate) fn bluetooth_off(&self) -> bool {
         self.common.lock().unwrap().bluetooth_off
+    }
+
+    /// What the device itself can do, in the order of the rows. With any, Back at the root opens
+    /// the power menu in place of the exit question.
+    pub fn set_device_actions(&self, actions: Vec<DeviceAction>) {
+        self.common.lock().unwrap().device_actions = actions;
+    }
+
+    pub(crate) fn device_actions(&self) -> Vec<DeviceAction> {
+        self.common.lock().unwrap().device_actions.clone()
     }
 
     pub fn set_licenses(&self, sections: Vec<LicenseSection>) {
@@ -686,12 +809,15 @@ impl ConsoleShared {
         self.own.lock().unwrap().pair.clone()
     }
 
-    /// The shell has shown `req`'s answer. A newer ceremony's phase stays.
-    pub(crate) fn settle_pair(&self, req: &RequestKey) {
-        let mut s = self.own.lock().unwrap();
-        if s.pair.req == *req {
-            s.pair.phase = PairPhase::Idle;
+    /// The answer to the last pairing, once: its phase is `Idle` from now on.
+    pub(crate) fn take_pair_answer(&self) -> Option<PairStatus> {
+        let pair = &mut self.own.lock().unwrap().pair;
+        if matches!(pair.phase, PairPhase::Idle | PairPhase::Busy) {
+            return None;
         }
+        let req = pair.req.clone();
+        let phase = std::mem::take(&mut pair.phase);
+        Some(PairStatus { req, phase })
     }
 
     /// A producer's wake status, or `None` when its wake ended. A status lands on its own
@@ -717,6 +843,18 @@ impl ConsoleShared {
     /// This console's wake card, while one is up.
     pub fn wake(&self) -> Option<WakeStatus> {
         self.own.lock().unwrap().wake.clone()
+    }
+
+    /// The wake card, unless it is the one in `seen`.
+    pub(crate) fn wake_unless(&self, seen: &Option<WakeStatus>) -> Option<Option<WakeStatus>> {
+        let s = self.own.lock().unwrap();
+        (s.wake != *seen).then(|| s.wake.clone())
+    }
+
+    /// The speed test, unless it stands as in `seen`.
+    pub(crate) fn speed_unless(&self, seen: &Option<SpeedStatus>) -> Option<Option<SpeedStatus>> {
+        let s = self.own.lock().unwrap();
+        (s.speed != *seen).then(|| s.speed.clone())
     }
 
     /// `None` closes the takeover. The shell also clears it when the player dismisses, so
@@ -757,6 +895,68 @@ impl ConsoleShared {
         self.own.lock().unwrap().speed.clone()
     }
 
+    /// The pad session's takeover, unless it stands as in `seen`.
+    pub(crate) fn pad_session_unless(
+        &self,
+        seen: &Option<PadSessionStatus>,
+    ) -> Option<Option<PadSessionStatus>> {
+        let s = self.own.lock().unwrap();
+        (s.pad_session != *seen).then(|| s.pad_session.clone())
+    }
+
+    /// The shell's own card: raised as it sends a `PadSession`, dropped when the person leaves.
+    pub(crate) fn put_pad_session(&self, card: Option<PadSessionStatus>) {
+        self.own.lock().unwrap().pad_session = card;
+    }
+
+    /// Whether the takeover of `req` stands. The service holds its pad session while it does,
+    /// and ends it once the person left or asked for another.
+    pub fn pad_session_wanted(&self, req: &RequestKey) -> bool {
+        let s = self.own.lock().unwrap();
+        s.pad_session.as_ref().is_some_and(|p| p.req == *req)
+    }
+
+    /// The pad session of `req` moved to `phase`. A no-op once its takeover is gone.
+    pub fn advance_pad_session(&self, req: &RequestKey, phase: PadSessionPhase) {
+        let mut s = self.own.lock().unwrap();
+        if let Some(p) = s.pad_session.as_mut().filter(|p| p.req == *req) {
+            p.phase = phase;
+        }
+    }
+
+    /// The service can play the host's sound here during the pad session of `req`. Its card then
+    /// offers that, off at first.
+    pub fn offer_pad_session_sound(&self, req: &RequestKey) {
+        let mut s = self.own.lock().unwrap();
+        if let Some(p) = s.pad_session.as_mut().filter(|p| p.req == *req) {
+            p.sound = Some(false);
+        }
+    }
+
+    /// Whether the person has the host's sound on in the pad session of `req`. The service that
+    /// offered it polls this and follows.
+    pub fn pad_session_sound(&self, req: &RequestKey) -> bool {
+        let s = self.own.lock().unwrap();
+        let of = s.pad_session.as_ref().filter(|p| p.req == *req);
+        of.and_then(|p| p.sound).unwrap_or(false)
+    }
+
+    /// The person's press on the card: what the sound is after it, `None` while none is offered.
+    pub(crate) fn flip_pad_session_sound(&self) -> Option<bool> {
+        let mut s = self.own.lock().unwrap();
+        let on = s.pad_session.as_mut()?.sound.as_mut()?;
+        *on = !*on;
+        Some(*on)
+    }
+
+    /// The service's pad session of `req` is over: its takeover goes.
+    pub fn end_pad_session(&self, req: &RequestKey) {
+        let mut s = self.own.lock().unwrap();
+        if s.pad_session.as_ref().is_some_and(|p| p.req == *req) {
+            s.pad_session = None;
+        }
+    }
+
     /// The answer for the host pinned as `fp_hex`. A newer one replaces an untaken older one.
     pub fn set_profiles(&self, fp_hex: &str, answer: ProfilesAnswer) {
         let mut s = self.own.lock().unwrap();
@@ -765,6 +965,17 @@ impl ConsoleShared {
 
     pub(crate) fn take_profiles(&self, fp_hex: &str) -> Option<ProfilesAnswer> {
         self.own.lock().unwrap().profiles.remove(fp_hex)
+    }
+
+    /// The answers of the hosts whose fingerprint is `wanted`, taken.
+    pub(crate) fn take_wanted_profiles(
+        &self,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Vec<(String, ProfilesAnswer)> {
+        let held = &mut self.own.lock().unwrap().profiles;
+        let fps: Vec<String> = held.keys().filter(|fp| wanted(fp)).cloned().collect();
+        let take = |fp: String| held.remove(&fp).map(|answer| (fp, answer));
+        fps.into_iter().filter_map(take).collect()
     }
 
     /// The wake of profile `id`'s seat on the host pinned as `fp_hex` did not start it. A
@@ -811,7 +1022,21 @@ impl ConsoleShared {
 
     /// One-shot toast. A newer notice replaces an unshown older one.
     pub fn set_notice(&self, text: String) {
-        self.own.lock().unwrap().notice = Some(text);
+        let mut s = self.own.lock().unwrap();
+        (s.notice, s.answered) = (Some(text), None);
+    }
+
+    /// [`Self::set_notice`] for a host's answer: `done` when it took the ask, else it refused.
+    pub fn set_answer(&self, text: String, done: bool) {
+        let mut s = self.own.lock().unwrap();
+        (s.notice, s.answered) = (Some(text), Some(done));
+    }
+
+    /// [`Self::take_notice`], with how it went where the notice is a host's answer.
+    pub(crate) fn take_said(&self) -> Option<(String, Option<bool>)> {
+        let mut s = self.own.lock().unwrap();
+        let answered = s.answered.take();
+        s.notice.take().map(|text| (text, answered))
     }
 
     pub(crate) fn take_notice(&self) -> Option<String> {
@@ -828,6 +1053,16 @@ impl ConsoleShared {
         self.own.lock().unwrap().launch_refused.take()
     }
 
+    /// The stream under the console has its first picture: a launch hold's limits start. Saying
+    /// it again changes nothing.
+    pub fn set_first_picture(&self) {
+        self.own.lock().unwrap().first_picture = true;
+    }
+
+    pub(crate) fn take_first_picture(&self) -> bool {
+        std::mem::take(&mut self.own.lock().unwrap().first_picture)
+    }
+
     /// What the host said to [`ConsoleCmd::LaunchLocal`]. With no hold up, a refusal is a toast.
     pub fn set_local_launch(&self, answer: pf_client_core::library::LocalLaunch) {
         self.own.lock().unwrap().local_launch = Some(answer);
@@ -837,8 +1072,7 @@ impl ConsoleShared {
         self.own.lock().unwrap().local_launch.take()
     }
 
-    /// This device's code ([`crate::Device::code`]), for a host that
-    /// learns it after the console is built.
+    /// The code a wait for approval brought ([`crate::Device::code`]). An empty one clears the last.
     pub fn set_device_code(&self, code: String) {
         self.own.lock().unwrap().device_code = Some(code);
     }
@@ -935,6 +1169,23 @@ pub enum ConsoleCmd {
         port: u16,
         fp_hex: String,
         host_name: String,
+    },
+    /// Make this device a controller for the host, with no picture: dial a pad session and
+    /// hold it until [`Self::LeavePadSession`] names it or another `PadSession` replaces it.
+    /// A service that polls reads the same from [`ConsoleShared::pad_session_wanted`]. The
+    /// dial's progress comes back as [`ConsoleShared::advance_pad_session`], a refusal as a
+    /// notice. Only a shell whose platform has
+    /// [`crate::platform::PlatformFacts::pad_session`] sends it.
+    PadSession {
+        req: RequestKey,
+        addr: String,
+        port: u16,
+        fp_hex: String,
+        host_name: String,
+    },
+    /// The person left the pad session of `req`, or cancelled its dial: close its connection.
+    LeavePadSession {
+        req: RequestKey,
     },
     /// Save a manually entered host, unpaired, and refresh the rows.
     SaveHost {
@@ -1155,6 +1406,14 @@ pub enum ConsoleCmd {
     /// sends a [`crate::Device::update`].
     #[serde(skip)]
     AppUpdate(UpdateAsk),
+    /// Sleep, restart or shut down the device this console runs on, after asking `also_host` to
+    /// sleep where there is one. Never crosses a bridge: only the desktop session publishes
+    /// [`ConsoleShared::set_device_actions`].
+    #[serde(skip)]
+    DevicePower {
+        verb: DeviceVerb,
+        also_host: Option<Box<HostRow>>,
+    },
     /// Start, resume, pause or remove a title's download (`/api/v1/library/install/{id}`).
     /// The outcome is a notice ([`pf_client_core::library::InstallOutcome::notice`]), then a
     /// running refresh.
@@ -1199,6 +1458,17 @@ impl ConsoleCmd {
             mgmt: host.mgmt_port,
             fp_hex: host.fp_hex.clone(),
             req: RequestKey::new(&host.fp_hex),
+        }
+    }
+
+    /// Make this device a controller for `host`, under a fresh key.
+    pub(crate) fn pad_session(host: &HostRow) -> ConsoleCmd {
+        ConsoleCmd::PadSession {
+            req: RequestKey::new(&host.fp_hex),
+            addr: host.addr.clone(),
+            port: host.port,
+            fp_hex: host.fp_hex.clone(),
+            host_name: host.name.clone(),
         }
     }
 

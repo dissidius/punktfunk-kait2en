@@ -459,6 +459,37 @@ fn the_oldest_records_go_and_no_other_file() {
     assert!(others.iter().all(|f| left(f)) && outside.exists());
 }
 
+/// An export finds the parts of one session, newest first, and never another session's.
+#[test]
+fn a_session_s_files_are_found_by_its_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store {
+        root: tmp.path().join("abr"),
+        limits: Store::host().limits,
+    };
+    let open = |device, started, part| drop(store.open(device, started, part).unwrap());
+    open("abc", 1_000_000, 0);
+    open("abc", 2_000_000, 0);
+    open("abc", 2_000_000, 1);
+    open("def", 2_000_000, 0);
+    open("unpaired", 2_000_000, 0);
+    let parts = |session| -> Vec<(u64, u16)> {
+        let files = store.find(session).into_iter();
+        files
+            .map(|f| read(&std::fs::read(f).unwrap()).unwrap())
+            .map(|r| (r.started_unix_ms, r.part))
+            .collect()
+    };
+    assert_eq!(
+        parts(Some(("abc", 2_004_000))),
+        [(2_000_000, 1), (2_000_000, 0)]
+    );
+    assert_eq!(parts(Some(("abc", 990_000))), [(1_000_000, 0)]);
+    assert!(parts(Some(("abc", 1_500_000))).is_empty());
+    assert_eq!(parts(Some(("192.168.1.7", 2_000_000))).len(), 1);
+    assert_eq!(parts(None).len(), 5);
+}
+
 /// What an hour takes: each frame as one run, its report over three datagrams.
 #[test]
 fn a_frame_a_second_sixty_times() {
@@ -483,20 +514,41 @@ fn a_frame_a_second_sixty_times() {
 }
 
 #[test]
-fn a_stage_nobody_measured_has_no_time() {
+fn a_wait_nobody_measured_has_no_time() {
     let split = |pool| {
         Some(DriverSample::Split {
             pool,
             encode: 4,
+            service: 4,
             ipc: 1,
         })
     };
-    assert_eq!(encode_times((3, 2, false), None), (Some(3), Some(2)));
-    assert_eq!(encode_times((3, 0, true), None), (Some(3), None));
-    assert_eq!(encode_times((4, 0, false), split(None)), (Some(4), None));
-    assert_eq!(encode_times((4, 9, false), split(Some(9))).1, Some(9));
+    assert_eq!(encode_wait(2, false, None), Some(2));
+    assert_eq!(encode_wait(0, true, None), None);
+    assert_eq!(encode_wait(0, false, split(None)), None);
+    assert_eq!(encode_wait(9, false, split(Some(9))), Some(9));
     let lump = Some(DriverSample::Lump(Some(9)));
-    assert_eq!(encode_times((9, 0, false), lump), (None, None));
+    assert_eq!(encode_wait(0, false, lump), None);
+}
+
+#[test]
+fn a_drivers_frame_has_a_service_time_like_any_other() {
+    let split = |encode, service| {
+        Some(DriverSample::Split {
+            pool: None,
+            encode,
+            service,
+            ipc: 1,
+        })
+    };
+    let none = (None, None);
+    assert_eq!(encode_times(none, false, split(4, 4)), (Some(4), None));
+    assert_eq!(encode_times(none, false, split(9, 4)), (Some(4), Some(9)));
+    assert_eq!(encode_times(none, true, split(4, 4)), none);
+    let lump = Some(DriverSample::Lump(Some(9)));
+    assert_eq!(encode_times(none, false, lump), none);
+    let own = (Some(3), Some(8));
+    assert_eq!(encode_times(own, false, None), own);
 }
 
 /// A session whose rate the rule decides, over a link of 20 Mbit/s that the test's own clock runs.
@@ -633,6 +685,35 @@ fn a_decided_session_acts_on_its_facts_and_replays() {
     let replayed = replay(&record);
     let (_, replayed) = replayed.split_once('\n').unwrap();
     assert_eq!(replayed, timeline(&record));
+}
+
+/// A train after a pause: no decision opens the video before the report of the new train. The send
+/// thread tells of the last frame from before the pause, and then of the train. The client's
+/// report of that frame comes before the train leaves, or after it.
+#[test]
+fn a_report_from_before_a_pause_opens_no_video() {
+    for late in [false, true] {
+        let mut s = Ruling::begin(None);
+        s.train();
+        s.frames(5);
+        assert!(s.decided.opened());
+
+        s.decided.measure_again();
+        let (last, arrival) = s.over_the_link(1_440, 20_000);
+        let (train, reported) = s.over_the_link(46_080, 1_000_000);
+        let report = What::Report(vec![report::Entry::Frame(arrival)]);
+        let mut facts = [What::Sent(last), report, What::Train(train)];
+        if late {
+            facts.swap(1, 2);
+        }
+        for fact in facts {
+            s.tell(s.at_us, fact);
+            assert!(!s.decided.opened(), "a late report: {late}");
+            s.at_us += 1_000;
+        }
+        s.tell(s.at_us, What::Report(vec![report::Entry::Train(reported)]));
+        assert!(s.decided.opened(), "the new train's report");
+    }
 }
 
 /// Two sessions to one address take turns, and one to another address is on its own.

@@ -1,8 +1,9 @@
 //! A screen the host opens for a client: the mode it asks for, the glass the client shows the
 //! picture on, whose screen it is, and the scale it starts at.
 //!
-//! The registry builds one at acquire ([`Screen::resolve`]) and hands it to the backend it
-//! calls: `create`, and a kept display's `resize_kept` or `rejoin_kept`. A backend reads the
+//! The registry builds one at acquire and at a live resize ([`Screen::resolve`]) and hands it to
+//! the backend it calls: `create`, a kept display's `resize_kept` or `rejoin_kept`, and a
+//! streamed one's `resize_live`. A backend reads the
 //! mode from it, and the glass where it passes a size on: gamescope to Steam, Windows and macOS
 //! into the display they declare.
 //!
@@ -134,7 +135,7 @@ impl Screen {
         }
         let asked_key = (order == Order::SavedThenOperatorsThenFits).then(|| {
             let size = (mode.width, mode.height);
-            scale_key(who, size, crate::policy::Identity::Shared)
+            scale_key(who, size)
         });
         Screen {
             mode,
@@ -264,14 +265,8 @@ impl Screen {
     fn key(&self, live: &Live) -> Option<String> {
         match self.order {
             Order::SavedThenOperatorsThenFits => self.asked_key.clone(),
-            Order::Saved => {
-                let per_client = crate::policy::Identity::PerClient;
-                sized_scale_key(self.who, live.made, per_client)
-            }
-            Order::Backing => {
-                let per_client = crate::policy::Identity::PerClient;
-                Some(scale_key(self.who, live.made, per_client))
-            }
+            Order::Saved => sized_scale_key(self.who, live.made),
+            Order::Backing => Some(scale_key(self.who, live.made)),
             _ => None,
         }
     }

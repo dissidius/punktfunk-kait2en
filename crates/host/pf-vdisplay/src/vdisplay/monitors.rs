@@ -214,6 +214,20 @@ pub(crate) fn from_inventory(
         .collect()
 }
 
+/// The GPU, as a packed LUID, that drives the monitor `want` names: the one that renders a lit
+/// monitor, and the one the connector of a dark monitor hangs on. `None` when `inv` lists no
+/// monitor by that name. A dark monitor lists under its last name, which a lit one may hold now.
+#[cfg(any(windows, test))]
+pub fn gpu_of(inv: &[pf_win_display::snapshot::TargetInventory], want: &str) -> Option<i64> {
+    let named = inv.iter().filter(|t| t.gdi_name.eq_ignore_ascii_case(want));
+    let head = named.max_by_key(|t| t.active)?;
+    Some(if head.active {
+        head.source_adapter_luid
+    } else {
+        head.key.adapter_luid
+    })
+}
+
 /// Resolve a configured monitor name against `monitors`, exact then case-insensitive.
 ///
 /// A miss is a hard error listing available names, never a silent fallback:
@@ -386,8 +400,8 @@ pub(crate) fn power_heads(
 /// ([`crate::panel_dpms`]); the result is what [`relight`] wakes. Only heads `set` reports it
 /// changed are recorded, so a toggling dispatcher never wakes a head this call left alone.
 ///
-/// No `ours` and no keep list: gamescope owns no head on this compositor, and its darken
-/// ignores `keep_monitors` on every compositor.
+/// No `ours` and no keep list: gamescope owns no head on this compositor, and its darken reads
+/// `keep_monitors` on KWin alone.
 pub(crate) fn dpms_others(
     tag: &str,
     heads: Result<Vec<PhysicalMonitor>>,
@@ -776,6 +790,25 @@ mod windows_tests {
             source_id: target_id,
             source_adapter_luid: 0,
         }
+    }
+
+    /// A lit monitor names the GPU that renders it, a dark one the GPU of its connector, and a
+    /// lit monitor wins over a dark one that held its name.
+    #[test]
+    fn a_monitor_names_the_gpu_that_drives_it() {
+        const PIN: &str = r"\\.\DISPLAY1";
+        let on = |id, name, active, connector, renders| TargetInventory {
+            key: CcdTargetKey::new(connector, id),
+            source_adapter_luid: renders,
+            ..target(id, name, active)
+        };
+        let dark = on(1, PIN, false, 10, 0);
+        let lit = on(2, PIN, true, 20, 21);
+        let other = on(3, r"\\.\DISPLAY2", true, 30, 31);
+        assert_eq!(gpu_of(&[dark.clone(), other.clone()], PIN), Some(10));
+        assert_eq!(gpu_of(&[lit.clone(), dark.clone()], PIN), Some(21));
+        assert_eq!(gpu_of(&[dark, lit], r"\\.\display1"), Some(21));
+        assert_eq!(gpu_of(&[other], PIN), None);
     }
 
     /// The list a read of `targets` leaves in the console.

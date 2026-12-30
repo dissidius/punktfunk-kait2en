@@ -23,6 +23,8 @@ pub struct RuleFeed {
     config: Option<Config>,
     /// The last rate the session was given.
     rate_kbps: Option<u32>,
+    /// The last rate the user fixed, which the encoder may run below. `None` while there is none.
+    fixed_kbps: Option<u32>,
     /// The newest frame sent: its index on the wire, and the rule's.
     newest: Option<(u32, u64)>,
     /// When each of the last arrivals was complete, client clock.
@@ -44,10 +46,12 @@ fn interval_us(config: &Config) -> f64 {
     1e9 / f64::from(config.refresh_mhz.clamp(1_000, 1_000_000))
 }
 
-/// Bytes per frame the mode can use. The rule bounds it by the encoder's largest rate.
-fn upper(config: &Config) -> f64 {
+/// The least and the most bytes per frame the mode can use. The rule bounds both by the rates an
+/// encoder is asked for.
+fn bounds(config: &Config) -> (f64, f64) {
+    let least = config.lower_kbps.map_or(0.0, speed);
     let most = config.upper_kbps.map_or(f64::INFINITY, speed);
-    most * interval_us(config)
+    (least * interval_us(config), most * interval_us(config))
 }
 
 /// What the rule is told of a session of `config` that joins.
@@ -55,10 +59,12 @@ fn rule_config(config: &Config) -> frame_rule::Config {
     let interval_us = interval_us(config);
     let opening = speed(config.opening_kbps.unwrap_or(OPENING_KBPS)) * interval_us;
     let ports = [port(config.host_link), port(config.client_link)];
+    let (least, upper) = bounds(config);
     frame_rule::Config {
         address: config.path.unwrap_or(0).into(),
         interval_us,
-        upper: upper(config),
+        least,
+        upper,
         opening,
         // A clock that names no error proves no stretched arrival.
         stamp_error_us: config.stamp_error_us.map_or(f64::INFINITY, f64::from),
@@ -83,6 +89,8 @@ fn facts(index: u64, end_us: f64, sent: &Sent) -> frame_rule::Sent {
         queued: sent.queued,
         encode_wait_us: sent.encode_wait_us.map(f64::from),
         encode_us: sent.encode_us.map(f64::from),
+        encode_stay_us: sent.encode_stay_us.map(f64::from),
+        encoder_rate: (sent.target_kbps > 0).then(|| speed(sent.target_kbps)),
     }
 }
 
@@ -93,15 +101,17 @@ impl RuleFeed {
             start_us,
             config: None,
             rate_kbps: None,
+            fixed_kbps: None,
             newest: None,
             complete: VecDeque::new(),
         }
     }
 
     /// Steps the rule with what `entry`, learned `at_us` microseconds into the session, says. The
-    /// first config joins the session and the end leaves it. The opening train joins it anew:
-    /// the rule's wait for the train's report begins when the train leaves, and nothing else was
-    /// sent before. The decision is `None` when the entry is no fact of the rule.
+    /// first config joins the session and the end leaves it. A train joins it anew: the rule's
+    /// wait for the train's report begins when the train leaves. Nothing else was sent before the
+    /// opening train, and the link may be another one at the train after a pause. A rate the user
+    /// fixed stays. The decision is `None` when the entry is no fact of the rule.
     pub fn step(
         &mut self,
         host: Host,
@@ -118,6 +128,9 @@ impl RuleFeed {
             }
             Entry::Rate { kbps, by } => {
                 self.rate_kbps = Some(*kbps);
+                if *by == AskedBy::Fixed {
+                    self.fixed_kbps = Some(*kbps);
+                }
                 let fixed = self.config.as_ref().filter(|c| c.control == Control::Fixed);
                 match fixed.filter(|_| *by == AskedBy::Fixed) {
                     Some(c) => take(
@@ -135,7 +148,11 @@ impl RuleFeed {
                 let Some(config) = &self.config else {
                     return (host, None);
                 };
-                let host = host.join(id, rule_config(config), now_us);
+                let mut joins = rule_config(config);
+                if let Some((fixed, kbps)) = joins.fixed.as_mut().zip(self.fixed_kbps) {
+                    *fixed = speed(kbps) * interval_us(config);
+                }
+                let host = host.join(id, joins, now_us);
                 take(host, Fact::Sent(&facts(TRAIN_INDEX, now_us, sent)))
             }
             Entry::Arrival(arrival) => match self.report(self.index(arrival.index), arrival) {
@@ -179,8 +196,9 @@ impl RuleFeed {
         let Some(before) = before else {
             return host.join(self.id, rule_config(config), now_us);
         };
-        if (before.refresh_mhz, before.upper_kbps) != (config.refresh_mhz, config.upper_kbps) {
-            host = host.refresh(self.id, interval_us, upper(config));
+        if before.refresh_mhz != config.refresh_mhz || bounds(&before) != bounds(config) {
+            let (least, upper) = bounds(config);
+            host = host.refresh(self.id, interval_us, least, upper);
         }
         let new_codec = before.codec != config.codec;
         if new_codec || (before.width, before.height) != (config.width, config.height) {
@@ -244,7 +262,7 @@ impl RuleFeed {
 
 #[cfg(test)]
 mod tests {
-    use super::super::frame_rule::{Decision, Stage, TRAIN_INDEX};
+    use super::super::frame_rule::{Decision, Stage, Why, TRAIN_INDEX};
     use super::super::frame_rule_sim::{run_with, scenario, settled, t4, Rng, Steps};
     use super::super::record::{self, Runs};
     use super::*;
@@ -347,6 +365,56 @@ mod tests {
         assert_eq!(sent(&mut feed, 1), Some(last + 2));
     }
 
+    /// The decisions on 60 frames of 0.45 of the 194 KB that the rule asks for, from an encoder
+    /// that applied `target_kbps`. Each stays in it `longer_us` longer than the one before.
+    fn at_applied(target_kbps: u32, longer_us: u32) -> Vec<Decision> {
+        let mut feed = RuleFeed::new(1, 0.0);
+        let mut host = Host::new(None);
+        let opening = Config {
+            opening_kbps: Some(93_300),
+            ..config()
+        };
+        let entries = (0..60).map(|index| {
+            let sent = Sent {
+                encode_us: Some(18_700),
+                encode_stay_us: Some(20_000 + longer_us * index),
+                target_kbps,
+                ..frame(index, &[(0, 1_000, 87_000)])
+            };
+            (300_000 + 18_700 * u64::from(index), Entry::Sent(sent))
+        });
+        let config = [(0, Entry::Config(opening))];
+        let steps = config
+            .into_iter()
+            .chain(entries)
+            .filter_map(|(at_us, entry)| {
+                let (next, decision) = feed.step(host.clone(), at_us, &entry);
+                host = next;
+                decision
+            });
+        steps.collect()
+    }
+
+    /// The encoder applies half of what the rule asks, and frames near that half wait in it longer
+    /// and longer. They are full frames, so a smaller size is tried.
+    #[test]
+    fn an_encoder_is_full_at_the_rate_it_applied() {
+        let tried = |target_kbps| {
+            let cut = |d: &Decision| d.stage == Stage::Encoder && d.target < 87_000.0;
+            at_applied(target_kbps, 2_000).iter().any(cut)
+        };
+        assert!(tried(46_650), "0.9 of what it applied");
+        assert!(!tried(93_300), "far under what it applied");
+    }
+
+    /// Frames that fill what the encoder applied are no sign of a picture that needs less.
+    #[test]
+    fn a_picture_needs_more_than_the_encoder_applied() {
+        let why = |target_kbps| at_applied(target_kbps, 0).pop().unwrap().why;
+        assert_eq!(why(46_650), Why::Bound);
+        assert_eq!(why(93_300), Why::PictureNeedsNoMore);
+    }
+
     /// Each entry steps the rule as its fact does, and the others step nothing.
     #[test]
     fn each_entry_is_its_fact() {
@@ -418,6 +486,8 @@ mod tests {
         let by = AskedBy::Host;
         let own = Entry::Rate { kbps: 40_000, by };
         assert!(step(300_000, own).is_none(), "not the user's");
+        let train = Entry::Train(frame(0, &[(0, 40, 46_080)]));
+        assert_eq!(mbit(step(300_000, train)), 50.0, "a train after a pause");
         let av1 = Config {
             codec: "av1".into(),
             ..fixed
@@ -480,6 +550,7 @@ mod tests {
             let config = Config {
                 refresh_mhz: (1e9 / cfg.interval_us).round() as u32,
                 stamp_error_us: Some(cfg.stamp_error_us as u32),
+                lower_kbps: kbps(cfg.least),
                 upper_kbps: kbps(cfg.upper),
                 opening_kbps: kbps(cfg.opening),
                 ..config()
@@ -530,7 +601,9 @@ mod tests {
                         queued: s.queued,
                         packets: s.packets,
                         encode_us: s.encode_us.map(us),
+                        encode_stay_us: s.encode_stay_us.map(us),
                         encode_wait_us: s.encode_wait_us.map(us),
+                        target_kbps: s.encoder_rate.map_or(0, |rate| us(rate * 8e3)),
                         runs,
                         ..Sent::default()
                     };
@@ -706,6 +779,7 @@ mod tests {
                         Entry::Sent(Sent {
                             packets: number(rng, 80.0),
                             encode_us: some(rng, 4_000),
+                            encode_stay_us: some(rng, 30_000),
                             encode_wait_us: some(rng, 100),
                             ..frame(newest, &[(0, end, number(rng, 9e4))])
                         })
@@ -732,6 +806,7 @@ mod tests {
                         } else {
                             Control::ClientAsks
                         },
+                        lower_kbps: Some(number(rng, 9e4)),
                         upper_kbps: Some(number(rng, 9e5)),
                         opening_kbps: Some(number(rng, 9e4)),
                         ..config()

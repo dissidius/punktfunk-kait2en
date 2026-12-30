@@ -8,8 +8,10 @@ import org.json.JSONObject
  * (`session/connect.rs`, `ConnectRequest`), which is where each one is read.
  *
  * The identity is presented when both PEMs are non-empty, else the session is anonymous.
- * [pinHex] empty = trust-on-first-use (read [NativeBridge.nativeHostFingerprint] after); else the
- * 64-hex host SHA-256 to pin (mismatch → `0`). [timeoutMs] is the handshake budget — short for a
+ * [pinHex] is the P-256 fingerprint the host goes by, 64 hex: the saved one, or for a host with
+ * no saved record its advert's `fp`. Empty = trust-on-first-use, which with an ML-DSA-87 identity
+ * reports the ML-DSA-87 fingerprint ([NativeBridge.nativeHostFingerprint]): no advert's `fp` and
+ * no probe answers to that one. [timeoutMs] is the handshake budget — short for a
  * normal connect, long (≥ the host's approval-park window) for the no-PIN "request access" path.
  */
 data class ConnectRequest(
@@ -92,7 +94,7 @@ data class ConnectRequest(
     val presetId: String? = null,
     /** That preset's name, for people. */
     val presetName: String? = null,
-    /** `2` dials a network check's probes-only session; `0` streams. */
+    /** `2` dials a network check's probes-only session, `4` a pad session; `0` streams. */
     val deliveryFlags: Int = 0,
     /** The host profile to play as (its id); `null` sends none. Rides the Hello as `profile`. */
     val profile: String? = null,
@@ -117,16 +119,28 @@ data class ConnectRequest(
      *  unknown and writes neither key: the host takes the picture for the whole monitor. */
     val monitorWidthMm: Int = 0,
     val monitorHeightMm: Int = 0,
-    /** This device's ML-DSA-87 identity, both halves or neither. A connect on [certPem] offers
-     *  it, and a host that takes the offer moves this device's pin to it ([NativeBridge.nativePqPin]). */
+    /** This device's ML-DSA-87 identity, both halves or neither. With it the connect shows the
+     *  host this certificate alone; [certPem] only tells the name a host may list this device
+     *  under. */
     val pqCertPem: String = "",
     val pqKeyPem: String = "",
-    /** The host's ML-DSA-87 pin as [NativeBridge.nativePqPin] gave it, 64 hex, or empty. Dialed
-     *  first, on [pqCertPem]. */
+    /** The host's ML-DSA-87 pin, 64 hex: the saved one ([NativeBridge.nativePqPin]), or for a
+     *  host with no saved record its advert's `pq`. Empty beside [pinHex]: a host that moved to
+     *  ML-DSA-87 is `pair-again`. */
     val pqPinHex: String = "",
-    /** The saved pin was confirmed: a connect on it that fails does not fall back to [pinHex]. */
+    /** A connect ran on [pqPinHex] before. Both kinds are dialed alike. */
     val pqPinConfirmed: Boolean = false,
+    /** The invite server to join the host through, `host[:port]`: [host], [port] and [pinHex] are
+     *  then read for nothing, and [pqPinHex] and the ML-DSA-87 identity are needed. */
+    val inviteServer: String = "",
+    /** The invite's code as its link writes it, 32 characters: it holds a secret. */
+    val inviteCode: String = "",
+    /** The token [NativeBridge.nativeJoined] gave at the last join, 32 hex, or empty: a secret. */
+    val inviteRejoinHex: String = "",
 ) {
+    /** Private keys and an invite's secrets are among the fields, so no field is written. */
+    override fun toString() = "ConnectRequest"
+
     fun toJson(): String = JSONObject()
         .put("host", host)
         .put("port", port)
@@ -171,6 +185,10 @@ data class ConnectRequest(
         .put("view_height", viewHeight)
         .put("host_screen", hostScreen)
         .apply {
+            if (inviteServer.isNotEmpty()) {
+                put("invite_server", inviteServer).put("invite_code", inviteCode)
+                put("invite_rejoin_hex", inviteRejoinHex)
+            }
             if (displayWidthMm > 0 && displayHeightMm > 0) {
                 put("display_width_mm", displayWidthMm).put("display_height_mm", displayHeightMm)
             }

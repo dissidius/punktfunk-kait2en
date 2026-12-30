@@ -72,6 +72,21 @@ final class DeepLinkRouterTests: XCTestCase {
         XCTAssertEqual(out, .alreadyHere)
     }
 
+    /// While this device is a controller, a link streams nothing beside it, that host included,
+    /// and the notice names what runs.
+    func testALinkSaysThisDeviceIsAController() throws {
+        let saved = host()
+        let other = host("Couch", address: "10.0.0.3")
+        for target in [saved, other] {
+            let out = DeepLinkRouter.resolve(
+                link: try link("punktfunk://connect/\(target.id.uuidString)"),
+                hosts: [saved, other], catalog: PresetCatalog(presets: []),
+                session: .init(isIdle: false, activeHostID: saved.id, controls: "Desk"),
+                browse: false)
+            XCTAssertEqual(out, .notice(L10n.controllerConnected(host: "Desk")))
+        }
+    }
+
     func testAnUnknownPresetRefusesRatherThanInheriting() throws {
         // The quiet degrade is the dangerous one: it streams with settings nobody asked for.
         let saved = host()
@@ -106,7 +121,8 @@ final class DeepLinkRouterTests: XCTestCase {
 
     func testALinkToAHostWithNoPinOffersItsPairing() throws {
         let fp = String(repeating: "cd", count: 32)
-        let parsed = try link("punktfunk://connect/203.0.113.7:9777?fp=\(fp)&name=Desk")
+        let pq = String(repeating: "ef", count: 32)
+        let parsed = try link("punktfunk://connect/203.0.113.7:9777?fp=\(fp)&pq=\(pq)&name=Desk")
         // Added by its address, so it holds no certificate: the link's one still counts.
         let typed = host(address: "203.0.113.7")
         for saved in [[], [typed]] {
@@ -115,7 +131,7 @@ final class DeepLinkRouterTests: XCTestCase {
                 browse: false)
             guard case .pair(let h, _, let named) = out else { return XCTFail("got \(out)") }
             XCTAssertEqual(h.address, "203.0.113.7")
-            XCTAssertEqual(named, fp)
+            XCTAssertEqual(named, HostPins(fp: fp, pq: pq))
             if let kept = saved.first { XCTAssertEqual(h.id, kept.id) }
         }
     }

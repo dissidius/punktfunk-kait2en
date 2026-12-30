@@ -96,11 +96,17 @@ let
     # One vendor tree for every package, built once and shared.
     cargoVendorDir = craneLib.vendorCargoDeps {
       inherit src;
+      # Keyed by the whole `source` string in Cargo.lock. Evaluation clones a source with no entry
+      # here, so scripts/ci/check-packaging-policy.py fails when the two differ.
       outputHashes = {
         "git+https://github.com/microsoft/windows-rs?rev=58217a690#58217a690d6256ee229044a174de67d72d28bc35" =
           "sha256-zarqTTlHYV0NYyBbVhe8UNHYpn8RFcfl8uBQF1T5Nqc=";
-        "git+https://github.com/unom-io/usbfs-iso?rev=ff5468ac68cea3de64ecc4a1e16b4dbdba2f8b39#ff5468ac68cea3de64ecc4a1e16b4dbdba2f8b39" =
-          "sha256-4y84oeUPEXC3c/45X/sBIYjJwxID6XvZU283/dLgNKk=";
+        "git+https://github.com/unom-io/hermir?rev=eb27825ec4afd57be8738c6215ac7f8e61231ead#eb27825ec4afd57be8738c6215ac7f8e61231ead" =
+          "sha256-UNrtFTfTfgLjqxw0eK+K9L/+U3L9JKD2oDnrmR9m5TA=";
+        "git+https://github.com/unom-io/omur?rev=18981af0cd66380b06cbf520ce340f51a195cc8c#18981af0cd66380b06cbf520ce340f51a195cc8c" =
+          "sha256-RKpiC4Wod7drx9m+8Fsju8yUdcMqSpcjs4Yg6whN9kM=";
+        "git+https://github.com/unom-io/usbfs-iso?rev=cb838399ad63c4c34bf47d8f1a920d9042274831#cb838399ad63c4c34bf47d8f1a920d9042274831" =
+          "sha256-vsoJtTe8fL6FaLSAgHrOlMjm8yCOeRtApAUk7axZTSQ=";
       };
     };
 
@@ -364,6 +370,8 @@ in
           substituteInPlace "$out/lib/systemd/system/$f" \
             --replace-fail /usr/libexec/punktfunk "$out/libexec/punktfunk"
         done
+        # Its host is another package's: the module sets the store path.
+        install -Dm0644 scripts/punktfunk-seat-desk@.service "$out/lib/systemd/user/punktfunk-seat-desk@.service"
         install -Dm0644 packaging/linux/punktfunk-seats.tmpfiles "$out/lib/tmpfiles.d/punktfunk-seats.conf"
         # A seat's pads: the rule runs `punktfunk-seats node-owner` from this store path.
         install -Dm0644 packaging/linux/65-punktfunk-seats.rules "$out/lib/udev/rules.d/65-punktfunk-seats.rules"

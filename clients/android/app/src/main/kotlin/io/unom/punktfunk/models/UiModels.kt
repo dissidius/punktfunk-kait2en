@@ -46,9 +46,17 @@ data class PendingTrust(
     val launch: String? = null,
     /** Opened by a link: pairing on its way continues into the link's connect. */
     val fromLink: Boolean = false,
-    /** Why a request for access came to the PIN instead: the host's words, over the PIN field. */
+    /** Why this came to the PIN: the host's words or this app's, over the PIN field. */
     val said: String? = null,
+    /**
+     * The ML-DSA-87 pin beside [advertisedFp], from the same advert or link; null when that gave
+     * none. For a host with no saved record only: a record's pin is never filled in from here.
+     */
+    val advertisedPq: String? = null,
 ) {
+    /** The fingerprint to compare with the host's own ([HostPins.heldTo]); null when none is known. */
+    val shownFp: String? get() = HostPins(advertisedFp.orEmpty(), advertisedPq.orEmpty()).heldTo.ifEmpty { null }
+
     enum class Kind { TRUST_NEW, FP_CHANGED, PAIR, REQUEST_ACCESS }
 }
 
@@ -70,7 +78,8 @@ data class PendingLinkConnect(
 )
 
 /**
- * A stream session that just opened, and the state the stream screen needs about it.
+ * A session that just opened, and the state its screen needs about it: a stream's, or a pad
+ * session's ([padOnly]).
  *
  * [settings] is the settings the connect ACTUALLY used, resolved once at connect time — not
  * "whatever the settings store says now". Every post-connect read (the stats tier, the touch and
@@ -117,10 +126,15 @@ data class ActiveSession(
      * or a launch from the console shelf, which holds its own.
      */
     val launchHold: LaunchHold? = null,
-    /** The dial that started this session, for a redial after the connection is lost. */
+    /**
+     * The dial that started this session, for a redial after the connection is lost. Null in a pad
+     * session, so nothing dials it again.
+     */
     val redial: io.unom.punktfunk.DialSpec? = null,
     /** A redial of a lost session opened this one: a loss here keeps the chain's redial budget. */
     val redialed: Boolean = false,
+    /** A pad session: this device's controllers go to the host and nothing comes back to show. */
+    val padOnly: Boolean = false,
 )
 
 /**

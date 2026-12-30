@@ -10,8 +10,8 @@ import Foundation
 /// it without the shared module taking a dependency on the kit.
 public let punktfunkDefaultMgmtPort: UInt16 = 47990
 
-/// A host's ML-DSA-87 pin: the SHA-256 of its ML-DSA-87 certificate. `confirmed` once a connect
-/// ran on it, and from then the host is dialed on nothing else.
+/// A host's ML-DSA-87 pin: the SHA-256 of its ML-DSA-87 certificate, which every dial of the host
+/// must be shown. `confirmed` once a connect ran on it.
 public struct PQPin: Codable, Hashable, Sendable {
     public var sha256: Data
     public var confirmed: Bool
@@ -27,11 +27,12 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
     public var name: String
     public var address: String
     public var port: UInt16 = 9777
-    /// SHA-256 of the host's certificate, set after the user explicitly trusted it. It is the
-    /// host's name: the record is keyed by it for good, also once the host's pin moves to `pqPin`.
+    /// SHA-256 of the host's P-256 certificate, set after the user explicitly trusted it. It is
+    /// the host's name: adverts state it and the record is keyed by it. `pqPin` proves the host.
     public var pinnedSHA256: Data?
-    /// The host's ML-DSA-87 pin, learned by a connect on this paired record. nil until then, and
-    /// again after pairing anew. Optional for the same forward-compat reason as `mgmtPort`.
+    /// The host's ML-DSA-87 pin, from its pairing or from a connect of an older app version. A
+    /// paired record without one has to pair again: nothing else vouches for the certificate.
+    /// Optional for the same forward-compat reason as `mgmtPort`.
     public var pqPin: PQPin?
     /// Last time a streaming session actually started (nil until the first one).
     public var lastConnected: Date?
@@ -91,6 +92,9 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
     /// The host offers VR, as its advert or a connect last said (`heardVrOffer`). nil = it never
     /// said so, or a connect said no; nil keeps the key out of the JSON.
     public var offersVr: Bool?
+    /// The host is joined through an invite, and `address` may be empty. The invite itself is in
+    /// the Keychain: this JSON is shared with the widgets. nil for a host dialed at its address.
+    public var invite: InviteMark?
 
     /// Keeps a connect's answer about VR, yes or no; nil (no answer) changes nothing. Returns
     /// whether the stored value changed.
@@ -100,8 +104,8 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
         return setOffersVr(said)
     }
 
-    /// Keeps an advert's yes. An advert without `vr=2` changes nothing: the host builds its
-    /// advert once at its start, so a later connect knows better. Returns whether it changed.
+    /// Keeps an advert's yes. An advert without `vr=2` changes nothing: a host that just started
+    /// may still look for SteamVR, and a connect knows better. Returns whether it changed.
     @discardableResult
     public mutating func heardVrOffer(inAdvert vr: Bool) -> Bool { vr && setOffersVr(true) }
 
@@ -154,6 +158,7 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
         case pqPin
         case addedAddresses
         case offersVr
+        case invite
         /// Pre-rename keys (design/preset-rename.md): read when the new key is absent, and
         /// written beside it so an older build keeps the bindings.
         case profileID, pinnedProfileIDs
@@ -184,6 +189,7 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
         pqPin = try c.decodeIfPresent(PQPin.self, forKey: .pqPin)
         addedAddresses = try c.decodeIfPresent([HostEndpoint].self, forKey: .addedAddresses)
         offersVr = try c.decodeIfPresent(Bool.self, forKey: .offersVr)
+        invite = try c.decodeIfPresent(InviteMark.self, forKey: .invite)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -211,6 +217,7 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
         try c.encodeIfPresent(pqPin, forKey: .pqPin)
         try c.encodeIfPresent(addedAddresses, forKey: .addedAddresses)
         try c.encodeIfPresent(offersVr, forKey: .offersVr)
+        try c.encodeIfPresent(invite, forKey: .invite)
     }
 
     public var displayName: String { name.isEmpty ? address : name }
@@ -235,6 +242,14 @@ public struct StoredHost: Identifiable, Codable, Hashable, Sendable {
         if let last = advertName, !last.isEmpty, name == last { name = advertised }
         advertName = advertised
         return true
+    }
+
+    /// Bind title `game` to a preset, or with nil clear its binding. The last one cleared leaves
+    /// no key in the JSON. Mirrors the Rust `KnownHost::bind_game_preset`.
+    public mutating func bindGamePreset(_ game: String, presetID: String?) {
+        var bound = gamePresets ?? [:]
+        bound[game] = presetID
+        gamePresets = bound.isEmpty ? nil : bound
     }
 
     /// Re-point at `address`:`port`, remembering the address it leaves. One the player gave
@@ -284,5 +299,13 @@ private struct FailableHost: Decodable {
     let host: StoredHost?
     init(from decoder: Decoder) throws {
         host = try? StoredHost(from: decoder)
+    }
+}
+
+extension [StoredHost] {
+    /// How many titles always stream with `presetID`. A title on two hosts counts twice: each host
+    /// holds its own choice.
+    public func gameCount(presetID: String) -> Int {
+        reduce(0) { $0 + ($1.gamePresets ?? [:]).values.filter { $0 == presetID }.count }
     }
 }

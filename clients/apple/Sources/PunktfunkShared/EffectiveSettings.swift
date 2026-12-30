@@ -24,6 +24,7 @@ public struct EffectiveSettings: Equatable, Sendable {
     /// PyroWave quality, bits per pixel (`DefaultsKey.pyrowaveBpp`).
     public var pyrowaveBpp = SettingDefault.pyrowaveBpp
     public var renderScale = SettingDefault.renderScale
+    public var upscale = SettingDefault.upscale
     /// A `VideoFit` raw value; unknown reads as fit.
     public var videoFit = SettingDefault.videoFit
     /// `"all"`: a host screen on each display; anything else is this one.
@@ -53,10 +54,6 @@ public struct EffectiveSettings: Equatable, Sendable {
     public var inhibitShortcuts = SettingDefault.inhibitShortcuts
     public var gamepadType = SettingDefault.gamepadType
     public var gamepadForwarding = SettingDefault.gamepadForwarding
-    /// Steam Controller 2 as-is passthrough (`DefaultsKey.sc2Capture`). Read at connect beside
-    /// `gamepadForwarding`. Deliberately NOT presetable (no overlay field): the toggle is about
-    /// hardware this device captures, not about how a host is streamed.
-    public var sc2Capture = SettingDefault.sc2Capture
     /// Cross-client `system_buttons`: "auto" | "forward" | "local".
     public var systemButtons = SettingDefault.systemButtons
     /// The retired `guide_gesture` ("auto" | "on" | "off"): it decides the Hold Select row of
@@ -64,6 +61,7 @@ public struct EffectiveSettings: Equatable, Sendable {
     public var guideGesture = SettingDefault.guideGesture
     /// A `StatsVerbosity` raw value; the enum lives in PunktfunkKit, which this module can't see.
     public var statsVerbosity = SettingDefault.statsVerbosity
+    public var statsScalePct = SettingDefault.statsScalePct
     public var fullscreenWhileStreaming = SettingDefault.fullscreenWhileStreaming
     public var enable444 = SettingDefault.enable444
     /// Cross-client `ten_bit_sdr`. Subsumed by `hdrEnabled`, which advertises the depth already.
@@ -112,6 +110,7 @@ public struct EffectiveSettings: Equatable, Sendable {
         bitrateKbps = int(DefaultsKey.bitrateKbps, bitrateKbps)
         pyrowaveBpp = dbl(DefaultsKey.pyrowaveBpp, pyrowaveBpp)
         renderScale = dbl(DefaultsKey.renderScale, renderScale)
+        upscale = bool(DefaultsKey.upscale, upscale)
         videoFit = str(DefaultsKey.videoFit, videoFit)
         screens = str(DefaultsKey.screens, screens)
         codec = str(DefaultsKey.codec, codec)
@@ -130,10 +129,10 @@ public struct EffectiveSettings: Equatable, Sendable {
         inhibitShortcuts = bool(DefaultsKey.inhibitShortcuts, inhibitShortcuts)
         gamepadType = int(DefaultsKey.gamepadType, gamepadType)
         gamepadForwarding = bool(DefaultsKey.gamepadForwarding, gamepadForwarding)
-        sc2Capture = bool(DefaultsKey.sc2Capture, sc2Capture)
         systemButtons = str(DefaultsKey.systemButtons, systemButtons)
         guideGesture = str(DefaultsKey.guideGesture, guideGesture)
         statsVerbosity = Self.storedStatsVerbosity(defaults)
+        statsScalePct = int(DefaultsKey.statsScalePct, statsScalePct)
         fullscreenWhileStreaming = bool(
             DefaultsKey.fullscreenWhileStreaming, fullscreenWhileStreaming)
         enable444 = bool(DefaultsKey.enable444, enable444)
@@ -191,6 +190,29 @@ public struct EffectiveSettings: Equatable, Sendable {
         #endif
     }
 
+    /// These settings for a pad session. Its controllers are all it sends, so they are forwarded
+    /// whatever the stream's setting says. Of the shortcuts only a controller's own stay, and of
+    /// those the ones that need no picture: End stream leaves the session, Guide and Quick Access
+    /// press a button on the host's controller. A player whose shortcuts give a controller no way
+    /// to leave gets the platform's defaults.
+    public var forPadSession: EffectiveSettings {
+        var s = self
+        s.gamepadForwarding = true
+        if s.padLeaveTrigger == nil { s.shortcuts = "" }
+        let acts: [Shortcuts.Action] = [.slot(.endStream), .slot(.guide), .slot(.qam)]
+        s.shortcuts = Shortcuts(
+            bindings: s.resolvedShortcuts.bindings.filter {
+                $0.trigger.device == .pad && acts.contains($0.action)
+            }
+        ).toJSON()
+        return s
+    }
+
+    /// What a controller presses to end a session; nil when no shortcut does.
+    public var padLeaveTrigger: Shortcuts.Trigger? {
+        resolvedShortcuts.trigger(for: .slot(.endStream), device: .pad)
+    }
+
     /// The one resolution seam: this overlay on top of these settings. Pure — no store reads, no
     /// clock — so it is testable field by field. A `.some` that happens to equal the base is a
     /// legitimate PIN: it keeps its value when the global later moves.
@@ -203,6 +225,7 @@ public struct EffectiveSettings: Equatable, Sendable {
         if let v = overlay.bitrateKbps { s.bitrateKbps = v }
         if let v = overlay.pyrowaveBpp { s.pyrowaveBpp = v }
         if let v = overlay.renderScale { s.renderScale = v }
+        if let v = overlay.upscale { s.upscale = v }
         if let v = overlay.videoFit { s.videoFit = v }
         if let v = overlay.screens { s.screens = v }
         if let v = overlay.hostScreen { s.hostScreen = v }
@@ -225,6 +248,7 @@ public struct EffectiveSettings: Equatable, Sendable {
         if let v = overlay.systemButtons { s.systemButtons = v }
         if let v = overlay.guideGesture { s.guideGesture = v }
         if let v = overlay.statsVerbosity { s.statsVerbosity = v }
+        if let v = overlay.statsScalePct { s.statsScalePct = v }
         if let v = overlay.fullscreenWhileStreaming { s.fullscreenWhileStreaming = v }
         if let v = overlay.enable444 { s.enable444 = v }
         if let v = overlay.tenBitSdr { s.tenBitSdr = v }
@@ -256,11 +280,15 @@ public struct EffectiveSettings: Equatable, Sendable {
                 return (catalog ?? PresetCatalog.load()).binding(for: host, launch: launch)
             }
         }()
-        guard let preset else { return base }
-        var out = base.applying(preset.overrides)
-        out.presetID = preset.id
-        out.presetName = preset.name
-        out.presetAccent = preset.accent
+        var out = base
+        if let preset {
+            out = base.applying(preset.overrides)
+            out.presetID = preset.id
+            out.presetName = preset.name
+            out.presetAccent = preset.accent
+        }
+        // Settings hides the picked size under Match window, so a connect never asks for it.
+        if out.matchWindow { (out.width, out.height) = (0, 0) }
         return out
     }
 }
@@ -401,14 +429,6 @@ public enum RefreshRate {
         guard milliHz % 1000 != 0 else { return String(milliHz / 1000) }
         return (Double(milliHz) / 1000).formatted(.number.precision(.fractionLength(2)))
     }
-
-    /// The rate as the core's stats lines write it: `60`, else `59.94` with a point.
-    public static func statsLabel(milliHz: UInt32) -> String {
-        guard milliHz % 1000 != 0 else { return String(milliHz / 1000) }
-        let hundredths = (milliHz + 5) / 10
-        let fraction = hundredths % 100
-        return "\(hundredths / 100).\(fraction < 10 ? "0" : "")\(fraction)"
-    }
 }
 
 extension EffectiveSettings {
@@ -424,6 +444,17 @@ extension EffectiveSettings {
             maxDimension: RenderScale.maxDimension(codec: codec))
         let hz = refreshHz == 0 ? max(native.hz, 30) : refreshHz
         return (mode.width, mode.height, UInt32(clamping: hz))
+    }
+
+    /// These settings with the size a session starts at. Match window starts at `window`'s
+    /// pixels, the size `MatchWindowFollower` keeps from there: a host that can't resize a
+    /// running stream shows no other. nil, a picture off the window, changes nothing: `resolve`
+    /// left the size at Native.
+    public func starting(in window: (width: Int, height: Int)?) -> EffectiveSettings {
+        guard matchWindow, let window, window.width > 0, window.height > 0 else { return self }
+        var s = self
+        (s.width, s.height) = window
+        return s
     }
 
     /// The mode a session takes when its picture moves from a screen whose Native is `old` to

@@ -70,6 +70,8 @@ pub(crate) struct BoxFacts {
     pub steam_box: Option<PathBuf>,
     /// Where Steam registers itself. Read only when `steam_box` is `None`.
     pub steam_registered: Option<PathBuf>,
+    /// The Steam at the desk is older than the links that keep the seats' Steams apart from it.
+    pub steam_older: bool,
     pub seat_sound: bool,
     pub has_seats: bool,
 }
@@ -190,6 +192,7 @@ pub(crate) fn report_rows(facts: BoxFacts) -> Vec<Diagnostic> {
     rows.push(steam_row(
         facts.steam_box.as_deref(),
         facts.steam_registered.as_deref(),
+        facts.steam_older,
     ));
     if facts.has_seats && !facts.seat_sound {
         rows.push(
@@ -301,7 +304,16 @@ fn pin_row(pin: Option<Result<(), BackendError>>) -> Diagnostic {
 }
 
 /// Where the box's Steam is, as seats see it. Seats copy only a Steam in its usual folder.
-fn steam_row(installed: Option<&Path>, registered: Option<&Path>) -> Diagnostic {
+fn steam_row(installed: Option<&Path>, registered: Option<&Path>, older: bool) -> Diagnostic {
+    if older {
+        return Diagnostic::warning(
+            "steam",
+            "Steam was already open on this PC when seats came on, so links and game starts don't \
+             reach a Steam that is open on a seat. Quit Steam once on the PC and on the seats, then \
+             open it again.",
+        )
+        .worded("seatcheck_steam_older");
+    }
     if let Some(dir) = installed {
         return Diagnostic::info(
             "steam",
@@ -413,14 +425,6 @@ fn account_row(seat: &Seat, inspection: &AccountInspection, group: &str) -> Diag
                 "Punktfunk's saved password for the Windows account {account} is missing. Remove the profile and add it again."
             ))
         })
-    } else if inspection.administrator {
-        Some((
-            "seatcheck_account_administrator",
-            format!(
-                "Its Windows account {account} is an administrator, but a seat's account must be \
-             a standard user. Change it to a standard user in Windows."
-            ),
-        ))
     } else if !inspection.rdp_member || !inspection.deny_console || inspection.deny_remote {
         Some((
             "seatcheck_account_rights",
@@ -446,6 +450,15 @@ fn account_row(seat: &Seat, inspection: &AccountInspection, group: &str) -> Diag
         )
         .worded("seatcheck_account_group")
         .param("group", group),
+        None if inspection.administrator => seat_diagnostic(
+            DiagnosticLevel::Info,
+            "account",
+            format!(
+                "Its Windows account {account} is set up. It is an administrator, so its player can change this PC and open the other seats' files."
+            ),
+            seat,
+        )
+        .worded("seatcheck_account_set_up_administrator"),
         None if adopted => seat_diagnostic(
             DiagnosticLevel::Info,
             "account",
@@ -596,6 +609,7 @@ mod tests {
             pin: Some(Ok(())),
             steam_box: Some(PathBuf::from(r"C:\Program Files (x86)\Steam")),
             steam_registered: None,
+            steam_older: false,
             seat_sound: true,
             has_seats: true,
         }
@@ -1023,6 +1037,20 @@ mod tests {
                 "Steam isn't installed, so seats have no Steam.".into()
             )
         );
+        let older = report_rows(BoxFacts {
+            steam_older: true,
+            ..healthy()
+        });
+        assert_eq!(
+            pick(&older, "steam"),
+            (
+                Warning,
+                "Steam was already open on this PC when seats came on, so links and game starts \
+                 don't reach a Steam that is open on a seat. Quit Steam once on the PC and on the \
+                 seats, then open it again."
+                    .into()
+            )
+        );
     }
 
     /// Sound is owed only to a box with seats.
@@ -1221,8 +1249,8 @@ mod tests {
                 ..inspection()
             }),
             (
-                Error,
-                "Its Windows account pfs-one is an administrator, but a seat's account must be a standard user. Change it to a standard user in Windows."
+                Info,
+                "Its Windows account pfs-one is set up. It is an administrator, so its player can change this PC and open the other seats' files."
                     .into()
             )
         );
@@ -1321,8 +1349,8 @@ mod tests {
                 ..inspection()
             }),
             (
-                Error,
-                "Its Windows account Bärbel Ott is an administrator, but a seat's account must be a standard user. Change it to a standard user in Windows."
+                Info,
+                "Its Windows account Bärbel Ott is set up. It is an administrator, so its player can change this PC and open the other seats' files."
                     .into()
             )
         );

@@ -1,6 +1,7 @@
 //! The rows the shell reads: the saved hosts with their live state, their pinned profile
 //! cards, the hosts only advertised, and a library in the shell's terms.
 use pf_client_core::host_list::same_host;
+use pf_client_core::trust;
 use pf_console_ui::{HostAction, HostRow, LibraryGame};
 
 use super::Service;
@@ -14,6 +15,12 @@ impl Service {
     /// The adverts heard within [`crate::services::discovery::ADVERT_FOR`].
     pub(super) fn adverts(&self) -> impl Iterator<Item = &DiscoveredHost> {
         self.discovered.iter().map(|(d, _)| d)
+    }
+
+    /// The ML-DSA-87 fingerprint advertised beside `fp_hex`, while that host is on the network.
+    pub fn advertised_pq(&self, fp_hex: &str) -> Option<[u8; 32]> {
+        let named = |d: &&DiscoveredHost| trust::same_pin(&d.fp_hex, fp_hex) == Some(true);
+        trust::parse_hex32(&self.adverts().find(named)?.pq_hex)
     }
 
     /// The home carousel: saved hosts in the order they were added, which the shell sorts by
@@ -109,7 +116,10 @@ impl Service {
     pub(super) fn saved_row(&self, h: &KnownHost) -> HostRow {
         let key = shared::known_host_key(h);
         let advert = self.adverts().find(|d| same_host(h, d));
-        let online = advert.is_some() || self.reachable.get(&key).copied().unwrap_or(false);
+        let invite_ended = h.invite.as_ref().map(|i| i.ended);
+        // A join goes through the invite server, so an answer on this network says nothing.
+        let online = invite_ended.is_none()
+            && (advert.is_some() || self.reachable.get(&key).copied().unwrap_or(false));
         HostRow {
             // The store record's own id, which is what the shell's default host names.
             id: h.id.clone(),
@@ -124,6 +134,7 @@ impl Service {
             paired: h.is_paired(),
             saved: true,
             online,
+            invite_ended,
             // The live advert first, then what was saved from an earlier one: reading only the
             // advert is how a host on a moved management port loses its library the moment
             // mDNS goes quiet.
@@ -131,7 +142,7 @@ impl Service {
                 .and_then(|d| d.mgmt_port)
                 .or(h.mgmt_port)
                 .unwrap_or(DEFAULT_MGMT_PORT),
-            can_wake: !online && !h.mac.is_empty(),
+            can_wake: !online && invite_ended.is_none() && !h.mac.is_empty(),
             // OK on a sleeping host wakes it only while Auto-wake is on.
             auto_wake_off: !self.store.with(|s| s.settings.auto_wake),
             // This client has no per-host clipboard flag; see `ConsoleCmd::SetClipboard`.
@@ -238,6 +249,7 @@ fn discovered_row(d: &DiscoveredHost) -> HostRow {
         saved: false,
         // It is answering mDNS right now, which is the whole of what "online" claims.
         online: true,
+        invite_ended: None,
         mgmt_port: d.mgmt_port.unwrap_or(DEFAULT_MGMT_PORT),
         can_wake: false,
         auto_wake_off: false,
@@ -282,6 +294,10 @@ pub(super) fn to_model(games: &[GameEntry]) -> Vec<LibraryGame> {
             developer: None,
             year: None,
             genres: Vec::new(),
+            description: None,
+            players: None,
+            art: Default::default(),
+            age_ratings: Vec::new(),
             // Host state, and this client never asks for it — see `ConsoleCmd::RefreshRunning`.
             running: false,
             endable: false,

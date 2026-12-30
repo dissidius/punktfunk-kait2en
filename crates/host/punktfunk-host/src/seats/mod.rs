@@ -19,9 +19,10 @@ pub(crate) mod wake;
 use crate::profiles::OsAccount;
 use hosts::{Answer, Forwarded, Target};
 use pf_seats::ipc::{ApiError, Command, CommandResult, ErrorCode};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// One request to the seat supervisor. Blocking: call it off the async workers.
@@ -99,6 +100,8 @@ pub(crate) struct Snapshot {
     pub occupants: BTreeMap<String, Vec<Occupant>>,
     /// Seat id → its host's `/status` as it answered, for the same seats.
     pub statuses: BTreeMap<String, serde_json::Value>,
+    /// The seats that failed within [`FAILURE_SHOWS`].
+    pub failed_lately: BTreeSet<String>,
 }
 
 impl Snapshot {
@@ -152,6 +155,28 @@ pub(crate) fn profile_on(
         .map(|p| p.id.to_string())
 }
 
+/// Whether the door advertises VR, as [`keep_vr_offer`] last left it.
+pub(crate) static VR_OFFER: LazyLock<Arc<AtomicBool>> = LazyLock::new(Arc::default);
+
+/// Keeps the door's `offer` of VR: yes while the host of any running seat offers VR. A VR connect
+/// lands on the seat of the profile its card picked, and one advert speaks for every card: where
+/// that seat has no VR, its own host answers the connect. A status without `vr` is a no.
+///
+/// It turns to no only once every running seat answered. A seat host that misses its time, as under
+/// load or in a restart, and a supervisor that doesn't answer leave it as it is.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn keep_vr_offer(snap: &Snapshot, offer: &AtomicBool) {
+    let yes = snap.statuses.values().any(|status| status["vr"] == true);
+    let all_answered = snap
+        .seats
+        .iter()
+        .filter(|s| s.runtime.state == pf_seats::RuntimeState::Running)
+        .all(|s| snap.statuses.contains_key(s.id.as_str()));
+    if snap.on && (yes || all_answered) {
+        offer.store(yes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The seat supervisor didn't list the seats: which rows exist is unknown.
 #[derive(Debug)]
 pub(crate) struct Silent;
@@ -191,6 +216,51 @@ static LAST: Mutex<Cache> = Mutex::new(Cache {
 /// Held while one caller reads the seats afresh.
 static READING: Mutex<()> = Mutex::new(());
 
+/// How long a failed seat lists as one that can't play. An app that waits for the seat reads the
+/// list every 2 s and ends its wait on that line. After it the seat lists as stopped, so the next
+/// pick starts it again.
+const FAILURE_SHOWS: Duration = Duration::from_secs(30);
+
+/// Seat id → when [`ledger`] first read it as failed. The seat events thread reads the ledger
+/// every 3 s, so this is close to when the seat failed.
+static FAILED: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+
+/// The failed ones of `seats` whose failure is younger than [`FAILURE_SHOWS`] at `now`. `since`
+/// gains the newly failed and loses every other seat.
+fn failed_lately(
+    since: &mut BTreeMap<String, Instant>,
+    seats: &[pf_seats::Seat],
+    now: Instant,
+) -> BTreeSet<String> {
+    let failed: BTreeMap<String, Instant> = seats
+        .iter()
+        .filter(|s| s.runtime.state == pf_seats::RuntimeState::Failed)
+        .map(|s| {
+            let id = s.id.as_str();
+            (id.to_string(), since.get(id).copied().unwrap_or(now))
+        })
+        .collect();
+    *since = failed;
+    since
+        .iter()
+        .filter(|(_, at)| now.saturating_duration_since(**at) < FAILURE_SHOWS)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// A start of `id` returned: if it failed again, that failure is a new one. Called after the
+/// start, never before: a start can queue behind another seat's for a minute, and the seat still
+/// reads as failed meanwhile.
+pub(crate) fn start_returned(id: &str) {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    invalidate();
+}
+
+/// Rows a test has the supervisor list, until its `ConfigDirOverride` drops. On Windows a
+/// person's change asks the ledger for its seat, and no supervisor runs under a test.
+#[cfg(test)]
+pub(crate) static LISTED: std::sync::Mutex<Vec<pf_seats::Seat>> = std::sync::Mutex::new(Vec::new());
+
 /// The ledger and whether seats are on, with no seat host asked who plays there.
 pub(crate) fn ledger() -> Snapshot {
     if !has_supervisor() {
@@ -207,12 +277,20 @@ pub(crate) fn ledger() -> Snapshot {
         tracing::debug!(code = ?e.code, "seats ledger did not load: {}", e.message);
         Vec::new()
     });
+    #[cfg(test)]
+    let seats = [seats, LISTED.lock().unwrap().clone()].concat();
+    let failed_lately = failed_lately(
+        &mut FAILED.lock().unwrap_or_else(|e| e.into_inner()),
+        &seats,
+        Instant::now(),
+    );
     Snapshot {
         on,
         single_session: single_session(),
         seats,
         occupants: BTreeMap::new(),
         statuses: BTreeMap::new(),
+        failed_lately,
     }
 }
 
@@ -353,14 +431,15 @@ pub(crate) fn other_client_on_a_seat(fp_hex: &str) -> bool {
     any_on_a_seat(|o| !crate::session_status::is_client(&o.client, fp_hex)).unwrap_or(true)
 }
 
-/// Whether `fp_hex` streams on the seat `seat_id`, the one the door sent it to; `None` when that
-/// seat's host or the ledger can't say. No other seat is asked: the player on a seat controls
-/// that seat's host, and so what it lists. Blocking, as [`snapshot`].
+/// Whether `fp_hex` streams on the seat `seat_id`, the one the door sent it to, or is a
+/// controller there; `None` when that seat's host or the ledger can't say. No other seat is
+/// asked: the player on a seat controls that seat's host, and so what it lists. Blocking, as
+/// [`snapshot`].
 pub(crate) fn plays_on(seat_id: &str, fp_hex: &str) -> Option<bool> {
     if !in_play() {
         return Some(false);
     }
-    on_seat(&list().ok()?, seat_id, fp_hex, occupants)
+    on_seat(&list().ok()?, seat_id, fp_hex, devices_on)
 }
 
 /// Whether `ask` lists `fp_hex` on the seat `seat_id` of `seats`. A seat that is gone or not
@@ -482,6 +561,10 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// `seat`'s host's loopback `/status`. `None` when the seat host does not answer.
 fn status_of(seat: &pf_seats::Seat) -> Option<serde_json::Value> {
+    #[cfg(test)]
+    if let Some(answer) = placement::plane_fake::host(seat, "GET", "/api/v1/status") {
+        return answer;
+    }
     let client = crate::ctl::client::Client::seat(
         seat_pin(seat)?,
         &host_dir(seat),
@@ -494,8 +577,14 @@ fn status_of(seat: &pf_seats::Seat) -> Option<serde_json::Value> {
 
 /// Who streams on a seat, as its `/status` lists them.
 pub(crate) fn occupants_in(status: &serde_json::Value) -> Vec<Occupant> {
+    devices_in(status, "sessions")
+}
+
+/// The devices of one list of a seat's `/status`: `sessions`, or `controllers` for its pad
+/// sessions.
+fn devices_in(status: &serde_json::Value, list: &str) -> Vec<Occupant> {
     status
-        .get("sessions")
+        .get(list)
         .and_then(|rows| rows.as_array())
         .into_iter()
         .flatten()
@@ -516,9 +605,31 @@ pub(crate) fn occupants(seat: &pf_seats::Seat) -> Option<Vec<Occupant>> {
     status_of(seat).as_ref().map(occupants_in)
 }
 
+/// Who streams on `seat` or is a controller there. `None` when the seat host does not answer.
+fn devices_on(seat: &pf_seats::Seat) -> Option<Vec<Occupant>> {
+    status_of(seat).as_ref().map(devices_of)
+}
+
+/// The devices a seat's `/status` lists, pad sessions among them. A device that is only a
+/// controller holds its session count and its redirect record as one that streams does, and
+/// is no occupant.
+fn devices_of(status: &serde_json::Value) -> Vec<Occupant> {
+    let mut who = occupants_in(status);
+    who.extend(devices_in(status, "controllers"));
+    who
+}
+
 /// Ends every session on `seat` through its host's loopback API. `false` when it didn't answer.
 pub(crate) fn end_sessions(seat: &pf_seats::Seat) -> bool {
     stop_on(seat, "/api/v1/session")
+}
+
+/// [`end_sessions`] for a take-over by the device with fingerprint `by`: the seat host ends each
+/// session as stolen, so the desktop and its game stay for that device, and names it to the ones
+/// that lose their stream. A seat host that predates the reason ends them plainly.
+pub(crate) fn take_sessions(seat: &pf_seats::Seat, by: Option<&str>) -> bool {
+    let by = by.map(|fp| format!("&by={fp}")).unwrap_or_default();
+    stop_on(seat, &format!("/api/v1/session?reason=taken{by}"))
 }
 
 /// [`end_sessions`] for a power action: the seat host closes each session as the door's own
@@ -529,6 +640,10 @@ fn end_sessions_for_power(seat: &pf_seats::Seat) -> bool {
 }
 
 fn stop_on(seat: &pf_seats::Seat, path: &str) -> bool {
+    #[cfg(test)]
+    if let Some(answer) = placement::plane_fake::host(seat, "DELETE", path) {
+        return answer.is_some();
+    }
     let Some(pin) = seat_pin(seat) else {
         return false;
     };
@@ -689,6 +804,82 @@ mod tests {
     use super::{seen_on, Occupant};
     use std::collections::BTreeMap;
 
+    /// A failure shows for [`super::FAILURE_SHOWS`] from when it was first read. A seat that
+    /// leaves the failed state and fails again starts anew.
+    #[test]
+    fn a_failure_shows_for_a_while_and_anew_after_a_retry() {
+        use super::{failed_lately, FAILURE_SHOWS};
+        let seat = |state: &str| -> Vec<pf_seats::Seat> {
+            let row = serde_json::json!({
+                "id": "a".repeat(32), "name": "Kid", "account": "a", "display_slot": 12,
+                "native_port": 9778, "mgmt_port": 47992, "runtime": { "state": state },
+            });
+            vec![serde_json::from_value(row).unwrap()]
+        };
+        let (mut since, start) = (BTreeMap::new(), std::time::Instant::now());
+        let mut shows = |state: &str, at| !failed_lately(&mut since, &seat(state), at).is_empty();
+        assert!(!shows("stopped", start));
+        assert!(shows("failed", start));
+        assert!(shows("failed", start + FAILURE_SHOWS / 2));
+        let old = start + FAILURE_SHOWS;
+        assert!(!shows("failed", old));
+        assert!(!shows("starting", old));
+        assert!(shows("failed", old), "the retry failed too");
+    }
+
+    /// A yes from any seat's host, the owner's or another, is the door's at once. A no needs an
+    /// answer of every running seat: one that is silent, and seats that are off, change nothing.
+    #[test]
+    fn the_door_offers_vr_while_a_seat_does() {
+        use super::AtomicBool;
+        let vr = |vr: serde_json::Value| serde_json::json!({ "vr": vr, "sessions": [] });
+        let [yes, no, text] = [true.into(), false.into(), "2".into()].map(vr);
+        let old = serde_json::json!({ "sessions": [] });
+        // The offer after a look at the owner's seat and the child's, from yes and from no. A seat
+        // is `None` when it is down, `Some(None)` when it runs and its host is silent.
+        let look = |on: bool, seats: [Option<Option<&serde_json::Value>>; 2]| {
+            let mut snap = super::Snapshot {
+                on,
+                ..Default::default()
+            };
+            for (id, status) in ["a".repeat(32), "b".repeat(32)].into_iter().zip(seats) {
+                let state = if status.is_some() {
+                    "running"
+                } else {
+                    "stopped"
+                };
+                let row = serde_json::json!({
+                    "id": id, "name": id, "account": "a", "display_slot": 12, "native_port": 9778,
+                    "mgmt_port": 47992, "owner": id.starts_with('a'), "runtime": { "state": state },
+                });
+                snap.seats.push(serde_json::from_value(row).unwrap());
+                snap.statuses
+                    .extend(status.flatten().map(|s| (id, s.clone())));
+            }
+            [true, false].map(|before| {
+                let offer = AtomicBool::new(before);
+                super::keep_vr_offer(&snap, &offer);
+                offer.into_inner()
+            })
+        };
+        let (set, cleared, left) = ([true; 2], [false; 2], [true, false]);
+        for seats in [
+            [Some(Some(&old)), Some(Some(&yes))],
+            [Some(Some(&yes)), Some(Some(&old))],
+            [Some(None), Some(Some(&yes))],
+            [None, Some(Some(&yes))],
+        ] {
+            assert_eq!(look(true, seats), set, "{seats:?}");
+        }
+        for answer in [&old, &no, &text] {
+            assert_eq!(look(true, [Some(Some(&no)), Some(Some(answer))]), cleared);
+            assert_eq!(look(true, [Some(Some(answer)), None]), cleared, "one down");
+            assert_eq!(look(true, [Some(Some(answer)), Some(None)]), left);
+        }
+        assert_eq!(look(true, [None, None]), cleared);
+        assert_eq!(look(false, [None, None]), left);
+    }
+
     /// Callers that find the snapshot stale at once share one read of the seats.
     #[test]
     fn a_burst_of_stale_readers_reads_the_seats_once() {
@@ -779,6 +970,21 @@ mod tests {
         assert_eq!(seen_on(&seats, mine), None, "seat-2 may have it");
         seats.insert("seat-1".to_string(), on);
         assert_eq!(seen_on(&seats, mine), Some(true), "seen on seat-1");
+    }
+
+    /// A device that is a controller on a seat is one of the seat's devices, and no occupant.
+    #[test]
+    fn a_controller_on_a_seat_is_a_device_and_no_occupant() {
+        let status = serde_json::json!({
+            "sessions": [{"client": "112233445566"}],
+            "controllers": [{"client": "aabbccddeeff", "client_name": "Phone"}],
+        });
+        let occupants = super::occupants_in(&status);
+        assert_eq!(occupants.len(), 1);
+        assert_eq!(occupants[0].client, "112233445566");
+        let devices = super::devices_of(&status);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[1].name.as_deref(), Some("Phone"));
     }
 
     /// Only the seat the door sent a device to holds it. Another seat that lists the device is

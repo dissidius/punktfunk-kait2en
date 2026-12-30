@@ -108,6 +108,8 @@ pub struct SettingsOverlay {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stats_verbosity: Option<StatsVerbosity>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats_scale_pct: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fullscreen_on_stream: Option<bool>,
     /// First-class so a preset authored on any client applies here
     /// instead of riding `extra` unapplied.
@@ -119,6 +121,8 @@ pub struct SettingsOverlay {
     pub vsync: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_vrr: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upscale: Option<bool>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -135,7 +139,7 @@ macro_rules! overlay_fields {
             audio_format mic_enabled echo_cancel touch_mode mouse_mode
             invert_scroll overlay_actions shortcuts inhibit_shortcuts gamepad gamepad_forwarding
             system_buttons guide_gesture fullscreen_on_stream present_priority smooth_buffer vsync
-            allow_vrr; host_screen stats_verbosity
+            allow_vrr upscale stats_scale_pct; host_screen stats_verbosity
         }
     };
 }
@@ -564,11 +568,13 @@ pub(crate) mod tests {
             "system_buttons",
             "guide_gesture",
             "stats_verbosity",
+            "stats_scale_pct",
             "fullscreen_on_stream",
             "present_priority",
             "smooth_buffer",
             "vsync",
             "allow_vrr",
+            "upscale",
         ];
         // The global host screen is always empty; a preset editor steps its value in.
         let from = Settings {
@@ -718,6 +724,7 @@ pub(crate) mod tests {
             smooth_buffer: Some(3),
             vsync: Some(false),
             allow_vrr: Some(false),
+            upscale: Some(true),
             ..Default::default()
         };
         assert!(!overlay.is_empty());
@@ -747,6 +754,7 @@ pub(crate) mod tests {
         assert_eq!(out.smooth_buffer, 3);
         assert!(!out.vsync);
         assert!(!out.allow_vrr);
+        assert!(out.upscale);
         // Through the setter, so the legacy `show_stats` bool stays coherent.
         assert!(out.show_stats);
         // Tier-G/H fields are not in the overlay — decoder, endpoints, clipboard survive.
@@ -994,6 +1002,22 @@ pub(crate) mod tests {
         let out = overlay.apply(&base);
         assert_eq!(out.stats_verbosity(), StatsVerbosity::Off);
         assert!(!out.show_stats);
+    }
+
+    /// A preset's statistics size beats the device's, across a save; one without leaves it.
+    #[test]
+    fn overlay_carries_the_statistics_size() {
+        let base = Settings {
+            stats_scale_pct: 150,
+            ..Settings::default()
+        };
+        let mut overlay = SettingsOverlay::default();
+        assert_eq!(overlay.apply(&base).stats_scale_pct, 150);
+        overlay.stats_scale_pct = Some(200);
+        let text = serde_json::to_string(&overlay).unwrap();
+        let round: SettingsOverlay = serde_json::from_str(&text).unwrap();
+        assert_eq!(round.apply(&base).stats_scale_pct, 200);
+        assert!(round.extra.is_empty());
     }
 
     /// Unknown codec strings stay as written; unknown overlay keys survive

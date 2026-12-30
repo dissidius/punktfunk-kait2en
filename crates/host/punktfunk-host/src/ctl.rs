@@ -58,7 +58,9 @@ fn run(args: &[&str], json: bool) -> Result<()> {
             Ok(())
         }
         "status" => {
-            let v = Client::one_shot()?.get("/api/v1/status")?;
+            let c = Client::one_shot()?;
+            let mut v = c.get("/api/v1/status")?;
+            v["fingerprint"] = c.get("/api/v1/host")?["pq_fingerprint"].take();
             out(json, &v, render_status);
             Ok(())
         }
@@ -141,10 +143,19 @@ fn run(args: &[&str], json: bool) -> Result<()> {
         // See `console_stub` — the point is that reading the 0600 token IS the proof.
         #[cfg(unix)]
         "console-url" => {
-            let url = console_stub();
+            let url = console_stub(console_page(rest));
             #[cfg(target_os = "linux")]
             if url.as_ref().is_err_and(|f| f.code == client::EXIT_PIN) {
-                notify_unverified();
+                notify(pf_l10n::tools::tray_console_unverified);
+            }
+            #[cfg(target_os = "linux")]
+            if rest.contains(&"--open") {
+                let up = url.is_ok() || client::console_listens(CONSOLE);
+                match page_to_open(&url, up) {
+                    Some(page) => open_in_browser(page)?,
+                    None if !up => notify(pf_l10n::tools::tray_console_not_running),
+                    None => {}
+                }
             }
             let url = url?;
             #[cfg(target_os = "macos")]
@@ -804,7 +815,7 @@ fn render_stats(v: &Value) {
 ///
 /// **Why a file and not the URL.** `/proc/<pid>/cmdline` is world-readable, so a ticket passed to
 /// the browser as an argument is legible to every other local user for its whole lifetime. The
-/// ticket lives in a 0600 file under `$XDG_RUNTIME_DIR/punktfunk`, on macOS under
+/// ticket lives in a 0600 file under `$XDG_RUNTIME_DIR` ([`stub_dir`]), on macOS under
 /// `<config_dir>/run`, and only its PATH reaches argv. No runtime dir means no private place to
 /// put it, so this fails.
 ///
@@ -813,15 +824,16 @@ fn render_stats(v: &Value) {
 /// ticket is signed.
 ///
 /// TTL and single-use are the redeemer's to enforce: a stub left from an earlier launch is spent.
+/// `page` is where the operator's browser lands ([`console_page`]).
 #[cfg(unix)]
-fn console_stub() -> Result<String> {
+fn console_stub(page: Option<&str>) -> Result<String> {
     let dir = pf_paths::config_dir();
     // macOS sets no XDG_RUNTIME_DIR; the config dir is the user's own private folder.
     #[cfg(target_os = "macos")]
     let runtime = dir.join("run");
     #[cfg(not(target_os = "macos"))]
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(|r| std::path::Path::new(&r).join("punktfunk"))
+        .map(|r| stub_dir(std::path::Path::new(&r), html_snap().as_deref()))
         .ok_or_else(|| {
             Failure::unreachable(
                 "no XDG_RUNTIME_DIR — there is nowhere to put a ticket that another local user \
@@ -829,7 +841,63 @@ fn console_stub() -> Result<String> {
                     .to_string(),
             )
         })?;
-    console_stub_in(&dir, &runtime, CONSOLE)
+    console_stub_in(&dir, &runtime, CONSOLE, page)
+}
+
+/// The folder of the one-shot page in the runtime dir `run`. AppArmor lets a browser that is a
+/// snap read only the snap's own folder there, which is as private as the rest of `run`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn stub_dir(run: &std::path::Path, snap: Option<&str>) -> std::path::PathBuf {
+    match snap {
+        Some(snap) => run.join(format!("snap.{snap}")).join("punktfunk"),
+        None => run.join("punktfunk"),
+    }
+}
+
+/// The snap that opens HTML files for this user, if one does.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn html_snap() -> Option<String> {
+    let asked = std::process::Command::new("xdg-mime")
+        .args(["query", "default", "text/html"])
+        .output()
+        .ok()?;
+    let entry = String::from_utf8(asked.stdout).ok()?;
+    let entries = std::path::Path::new("/var/lib/snapd/desktop/applications");
+    snap_in(&std::fs::read_to_string(entries.join(entry.trim())).ok()?).map(str::to_string)
+}
+
+/// The snap's name in a desktop entry that snapd wrote.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn snap_in(entry: &str) -> Option<&str> {
+    let name = entry
+        .lines()
+        .find_map(|l| l.strip_prefix("X-SnapInstanceName="))?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    (!name.is_empty() && name.chars().all(plain)).then_some(name)
+}
+
+/// The console page the flags of `console-url` name, encoded for a query: the invite sheet, the
+/// Devices page, or `None` for Home. Only the operator's console has the two.
+#[cfg(any(unix, test))]
+fn console_page(flags: &[&str]) -> Option<&'static str> {
+    let named = |flag| flags.contains(&flag);
+    match () {
+        _ if named("--invite") => Some("/devices%3Finvite"),
+        _ if named("--devices") => Some("/devices"),
+        _ => None,
+    }
+}
+
+/// The address at `console` that redeems the operator's `ticket` and lands on `page`.
+#[cfg(any(unix, test))]
+fn handoff_url(console: std::net::SocketAddr, page: Option<&str>, ticket: &str) -> String {
+    let next = page.map(|p| format!("next={p}&")).unwrap_or_default();
+    format!("https://{console}/_auth/handoff?{next}t={ticket}")
+}
+
+/// The address at `console` that redeems a person's `ticket` and lands on Home.
+fn person_url(console: std::net::SocketAddr, ticket: &str) -> String {
+    format!("https://{console}/_auth/person?ticket={ticket}")
 }
 
 /// [`console_stub`] with the host's files in `dir`, the page in `runtime`, and the console at
@@ -839,6 +907,7 @@ fn console_stub_in(
     dir: &std::path::Path,
     runtime: &std::path::Path,
     console: std::net::SocketAddr,
+    page: Option<&str>,
 ) -> Result<String> {
     #[allow(unused_mut)]
     let mut pins = client::host_pins(dir);
@@ -853,8 +922,7 @@ fn console_stub_in(
     rand::Rng::fill_bytes(&mut rand::rng(), &mut raw);
     let nonce = hex::encode(raw);
     let target = if crate::person_token::mints(pf_paths::seat::role()) {
-        let ticket = person_ticket(dir, ts, &nonce)?;
-        format!("https://{console}/_auth/person?ticket={ticket}")
+        person_url(console, &person_ticket(dir, ts, &nonce)?)
     } else {
         let token = crate::mgmt_token::read_persisted(dir).ok_or_else(|| {
             Failure::unreachable(format!(
@@ -863,8 +931,7 @@ fn console_stub_in(
                 dir.join("mgmt-token").display()
             ))
         })?;
-        let ticket = handoff_ticket(&token, ts, &nonce)?;
-        format!("https://{console}/_auth/handoff?t={ticket}")
+        handoff_url(console, page, &handoff_ticket(&token, ts, &nonce)?)
     };
     write_stub(runtime, &target)
 }
@@ -899,13 +966,35 @@ fn door_pins(path: &std::path::Path, owner: u32) -> Vec<[u8; 32]> {
         .collect()
 }
 
-/// Tells the person at this desktop that the console button opened nothing: a desktop
-/// notification on the session bus, in their language. Every Linux wrapper of `console-url`
-/// opens nothing on exit 4, so this is the one place that says so.
+/// The page `console-url --open` opens on Linux: the stub, else the console's refused page
+/// when the console is up but no ticket came. `None` opens nothing: no console answers, or
+/// the one that does didn't prove it is this host's.
+#[cfg(any(target_os = "linux", test))]
+fn page_to_open(url: &Result<String>, console_up: bool) -> Option<&str> {
+    match url {
+        Ok(url) => Some(url),
+        Err(f) if f.code == client::EXIT_UNREACHABLE && console_up => Some(PERSON_REFUSED),
+        Err(_) => None,
+    }
+}
+
+/// Hands `page` to the desktop's browser.
 #[cfg(target_os = "linux")]
-fn notify_unverified() {
+fn open_in_browser(page: &str) -> Result<()> {
+    match std::process::Command::new("xdg-open").arg(page).status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(Failure::api(format!("open the browser: {s}"))),
+        Err(e) => Err(Failure::api(format!("open the browser: {e}"))),
+    }
+}
+
+/// Tells the person at this desktop why the console button opened nothing: `message` as a
+/// desktop notification on the session bus, in their language. A launch from the app menu
+/// has no terminal, so this is the one place that says so.
+#[cfg(target_os = "linux")]
+fn notify(message: fn() -> &'static str) {
     pf_l10n::set_languages(&pf_l10n::os_languages());
-    let body = pf_l10n::tools::tray_console_unverified();
+    let body = message();
     let shown = pf_portal::portal_runtime().and_then(|rt| {
         rt.block_on(async {
             let call = async {
@@ -942,7 +1031,7 @@ fn notify_unverified() {
 }
 
 /// Where the browser lands when no ticket came: the console's sentence for a refused one.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", test))]
 const PERSON_REFUSED: &str = "https://127.0.0.1:47992/closed?why=refused";
 
 /// Inside a Windows seat: the person's own Punktfunk, with a ticket this session's seat host
@@ -960,7 +1049,7 @@ fn person_console_url() -> Result<String> {
         ));
     }
     client::console_presents(CONSOLE, &pins)?;
-    Ok(format!("https://{CONSOLE}/_auth/person?ticket={ticket}"))
+    Ok(person_url(CONSOLE, &ticket))
 }
 
 /// Inside a seat: a ticket for the seat's own profile, signed with the person token its host
@@ -999,16 +1088,19 @@ fn handoff_ticket(token: &str, ts: u64, nonce: &str) -> Result<String> {
 /// Put `target` behind a 0600 page in `dir`, and return the `file://` URL of that page.
 ///
 /// The directory is forced to 0700 because it is the only thing standing between the ticket and
-/// another local user; the file is opened 0600 rather than chmod'ed afterwards, since the window
-/// between create and chmod is the exposure this whole path exists to close.
+/// another local user, and each parent it makes is 0700 too; the file is opened 0600 rather than
+/// chmod'ed afterwards, since the window between create and chmod is the exposure this whole path
+/// exists to close.
 #[cfg(unix)]
 fn write_stub(dir: &std::path::Path, target: &str) -> Result<String> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
     let path = dir.join("console-open.html");
     let io = |e: std::io::Error| Failure::api(format!("write {}: {e}", path.display()));
-    std::fs::create_dir_all(dir).map_err(io)?;
+    let mut private = std::fs::DirBuilder::new();
+    private.recursive(true).mode(0o700);
+    private.create(dir).map_err(io)?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(io)?;
     // No escaping: every byte of the ticket is `[0-9a-f.]` by construction, so it is inert in an
     // attribute and in a href. The link is the fallback for a browser that ignores refresh.
@@ -1099,6 +1191,10 @@ fn render_status(v: &Value) {
     );
     if v["pin_pending"].as_bool().unwrap_or(false) {
         println!("pin       PENDING — run `ctl pair status` for the ceremony identity");
+    }
+    // What `punktfunk pair --request-access --fp` takes.
+    if let Some(fp) = v["fingerprint"].as_str() {
+        println!("fp        {fp}");
     }
     render_games(v);
 }
@@ -1191,20 +1287,30 @@ fn render_pending(v: &Value) {
     println!("\napprove with `ctl approve <ID>`, refuse with `ctl deny <ID>`");
 }
 
+/// The `clients` line of a device of the native plane. One still on a P-256 key says that the
+/// host takes it no more: pairing the device again adds a row beside this one.
+fn native_line(r: &Value) -> String {
+    format!(
+        "{:<11} {:<25} {:<12} {:<11} {}{}",
+        "native",
+        trunc(r["name"].as_str().unwrap_or("(unnamed)"), 25),
+        tail(r["fingerprint"].as_str().unwrap_or("")),
+        r["access_level"].as_str().unwrap_or("—"),
+        match r["expires_unix"].as_i64() {
+            None => "permanent".to_string(),
+            Some(t) => format!("unix {t}"),
+        },
+        match r["key_algorithm"].as_str() {
+            Some("p256") => "  no longer works: its key is P-256, pair it again",
+            _ => "",
+        }
+    )
+}
+
 fn render_clients(v: &Value) {
     println!("PLANE       NAME                      FINGERPRINT  ACCESS      EXPIRES");
     for r in v["native"].as_array().into_iter().flatten() {
-        println!(
-            "{:<11} {:<25} {:<12} {:<11} {}",
-            "native",
-            trunc(r["name"].as_str().unwrap_or("(unnamed)"), 25),
-            tail(r["fingerprint"].as_str().unwrap_or("")),
-            r["access_level"].as_str().unwrap_or("—"),
-            match r["expires_unix"].as_i64() {
-                None => "permanent".to_string(),
-                Some(t) => format!("unix {t}"),
-            }
-        );
+        println!("{}", native_line(r));
     }
     for r in v["gamestream"].as_array().into_iter().flatten() {
         // GameStream devices are pinned certificates: no grants, no expiry.
@@ -1312,7 +1418,10 @@ CONSOLE
                                  where every local user can read it.
                                  Inside a seat it opens that person's own Punktfunk instead.
                                  Windows: inside a seat only; prints the URL.
-                                 --open also opens it (Windows, macOS).
+                                 In the operator's console --devices lands on the Devices
+                                 page, and --invite there with the invite sheet open.
+                                 --open also opens it. On Linux, with no console running it
+                                 opens nothing and shows a desktop notification.
                                  The console must first present this host's certificate and
                                  name this connection; when it doesn't, nothing is written or
                                  opened and the exit is 4 (Linux also shows a notification).
@@ -1350,6 +1459,22 @@ accepted on the command line or from the environment."#;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A device this host refuses for its key says so in the list, and no other device does.
+    #[test]
+    fn a_p256_pairing_is_listed_as_dead() {
+        let line = |key: &str| {
+            native_line(&serde_json::json!({
+                "name": "Deck", "fingerprint": "ab".repeat(32), "key_algorithm": key,
+            }))
+        };
+        assert!(
+            line("p256").ends_with("permanent  no longer works: its key is P-256, pair it again")
+        );
+        for works in ["p384", "mldsa87"] {
+            assert!(line(works).ends_with("permanent"), "{works}");
+        }
+    }
 
     /// Pins the cross-language contract. The expected MAC was computed outside this code (openssl
     /// and python agree), so a change to the signed string fails here instead of silently handing
@@ -1393,6 +1518,31 @@ mod tests {
         assert!(!page.contains("t=1.a.b"), "the spent ticket is gone");
     }
 
+    /// A browser that is a snap finds the page in the snap's own folder, which is made 0700 when
+    /// the snap has not run yet. Any other browser finds it in ours.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_snap_browser_gets_the_page_in_its_own_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let entry = "[Desktop Entry]\nX-SnapInstanceName=firefox\nExec=/snap/bin/firefox %u\n";
+        assert_eq!(snap_in(entry), Some("firefox"));
+        for other in [
+            "[Desktop Entry]\nExec=firefox %u\n",
+            "X-SnapInstanceName=../x\n",
+            "X-SnapInstanceName=\n",
+        ] {
+            assert_eq!(snap_in(other), None, "{other}");
+        }
+        let run = tempfile::tempdir().unwrap();
+        assert_eq!(stub_dir(run.path(), None), run.path().join("punktfunk"));
+        let url = write_stub(&stub_dir(run.path(), snap_in(entry)), "https://x/?t=1.a.b").unwrap();
+        let folder = run.path().join("snap.firefox");
+        let page = folder.join("punktfunk/console-open.html");
+        assert_eq!(url, format!("file://{}", page.display()));
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
     /// A console that presents another certificate gets exit 4 and no page is written.
     #[cfg(unix)]
     #[test]
@@ -1413,9 +1563,41 @@ mod tests {
             let _ = conn.complete_io(&mut sock);
         });
         let runtime = tmp.path().join("run");
-        let err = console_stub_in(tmp.path(), &runtime, at).unwrap_err();
+        let err = console_stub_in(tmp.path(), &runtime, at, None).unwrap_err();
         assert_eq!(err.code, client::EXIT_PIN, "{}", err.message);
         assert!(!runtime.join("console-open.html").exists());
+    }
+
+    /// Each flag reaches the operator's address as one query value.
+    #[test]
+    fn a_console_link_lands_on_the_page_its_flag_names() {
+        for (flags, next) in [
+            (&["--open"][..], ""),
+            (&["--devices", "--open"], "next=/devices&"),
+            (&["--open", "--invite"], "next=/devices%3Finvite&"),
+            (&["--devices", "--invite"], "next=/devices%3Finvite&"),
+        ] {
+            assert_eq!(
+                handoff_url(CONSOLE, console_page(flags), "1.a.b"),
+                format!("https://127.0.0.1:47992/_auth/handoff?{next}t=1.a.b")
+            );
+        }
+        assert_eq!(
+            person_url(CONSOLE, "1.a.b"),
+            "https://127.0.0.1:47992/_auth/person?ticket=1.a.b"
+        );
+    }
+
+    /// `--open` on Linux opens the refused page only where a console is up to serve it.
+    #[test]
+    fn open_lands_on_a_page_only_a_running_console_can_serve() {
+        let stub = Ok("file:///run/user/1000/punktfunk/console-open.html".to_string());
+        assert_eq!(page_to_open(&stub, true), stub.as_deref().ok());
+        let no_ticket = Err(Failure::unreachable("no person token"));
+        assert_eq!(page_to_open(&no_ticket, true), Some(PERSON_REFUSED));
+        assert_eq!(page_to_open(&no_ticket, false), None);
+        let unverified = Err(Failure::new(client::EXIT_PIN, "not this host's"));
+        assert_eq!(page_to_open(&unverified, true), None);
     }
 
     /// The door's pins count only from a file its owner alone writes, in a folder likewise.

@@ -28,7 +28,7 @@ use pf_client_core::display_targets::{Pick, Targets};
 use pf_client_core::host_list::same_host;
 use pf_client_core::library::GameOverrides;
 use pf_client_core::trust::{self, Answered, HostEdit};
-use pf_console_ui::{ConsoleCmd, ConsoleHandles, RequestKey};
+use pf_console_ui::{ConsoleCmd, ConsoleHandles, RequestKey, WakeStatus};
 use punktfunk_core::client::{NativeClient, PqPin};
 use punktfunk_core::PunktfunkError;
 
@@ -39,7 +39,8 @@ use crate::services::power::PowerRights;
 use crate::services::store::console::ConsoleStore;
 use crate::services::store::{self, shared};
 
-use workers::{ArtReceiver, PairOutcome, Swept};
+pub use workers::Pairings;
+use workers::{ArtReceiver, Swept};
 
 /// How often every row is re-probed for its presence pip. Ten seconds is the desktop's
 /// cadence; a console probes sequentially on one thread rather than in parallel, so the sweep
@@ -54,6 +55,8 @@ const SERVICE_EVERY: Duration = Duration::from_millis(100);
 
 /// What the client the service runs in hands it at start.
 pub struct Client {
+    /// What a host that does not know this device lists its speed test as.
+    pub device_name: String,
     /// The first line of a log bundle a host receives: the app and its build.
     pub build: String,
     /// The third-party notices the client ships, deflated, for the Licences screen.
@@ -128,13 +131,23 @@ pub struct Service {
     overrides: (String, HashMap<String, GameOverrides>),
     /// Covers as they arrive, encoded — see [`workers::spawn_art`].
     art: Option<ArtReceiver>,
-    pair: Option<Receiver<PairOutcome>>,
+    /// The pairings this service saves; see [`Pairings`].
+    pub pairings: Pairings,
     /// The waiting `RequestAccess` and the flag a `CancelPair` under its key sets.
     pair_cancel: Option<(RequestKey, Arc<AtomicBool>)>,
     /// Set for the wake worker to see; taking it is how a cancel or a second wake stops it.
     wake_cancel: Option<Arc<AtomicBool>>,
+    /// The host being woken, and where its worker hears of the addresses it advertises from.
+    waking: Option<(trust::KnownHost, Sender<(String, u16)>)>,
+    /// A woken host as it was saved, where it answered and its online status, from the worker.
+    woken_tx: Sender<(trust::KnownHost, Answered, WakeStatus)>,
+    woken: Receiver<(trust::KnownHost, Answered, WakeStatus)>,
+    /// A woken host's online status, until the rows with the address it answered at are out.
+    woke: Option<WakeStatus>,
     /// The console's input test is up: the menu loop feeds it the pads instead of menu moves.
     pad_test: bool,
+    /// The controller it tests, as its `PadInfo::id`; `None` tests whichever drives the console.
+    tested_pad: Option<String>,
 }
 
 impl Service {
@@ -151,6 +164,7 @@ impl Service {
         let (picked_tx, picked) = std::sync::mpsc::channel();
         let (pq_kept_tx, pq_kept) = std::sync::mpsc::channel();
         let (typed_tx, typed) = std::sync::mpsc::channel();
+        let (woken_tx, woken) = std::sync::mpsc::channel();
         Self {
             handles,
             store,
@@ -175,16 +189,26 @@ impl Service {
             games: None,
             overrides: (String::new(), HashMap::new()),
             art: None,
-            pair: None,
+            pairings: Pairings::default(),
             pair_cancel: None,
             wake_cancel: None,
+            waking: None,
+            woken_tx,
+            woken,
+            woke: None,
             pad_test: false,
+            tested_pad: None,
         }
     }
 
     /// Whether the console's input test is on; see [`ConsoleCmd::PadTest`].
     pub fn pad_test(&self) -> bool {
         self.pad_test
+    }
+
+    /// The controller the input test names, as its `PadInfo::id`.
+    pub fn tested_pad(&self) -> Option<&str> {
+        self.tested_pad.as_deref()
     }
 
     /// One menu tick: fold in whatever the background answered, start a sweep if one is due,
@@ -202,17 +226,22 @@ impl Service {
             self.service();
         }
         self.publish_rows();
+        if let Some(status) = self.woke.take() {
+            self.handles.console.set_wake(Some(status));
+        }
     }
 
-    /// The background's answers, on the service cadence: adverts, sweeps, games, art, pairing,
-    /// the rows a screen pick read back, and the ML-DSA-87 pins a speed test's dial changed.
+    /// The background's answers, on the service cadence: adverts, sweeps, games, art, pairing, a
+    /// woken host, the rows a screen pick read back, and the ML-DSA-87 pins a speed test's dial
+    /// changed.
     fn service(&mut self) {
         self.hear_adverts();
         self.drain_sweep();
         self.drain_typed();
         self.drain_games();
         self.drain_art();
-        self.drain_pair();
+        self.drain_pairings();
+        self.drain_woken();
         for (key, rows) in self.picked.try_iter() {
             self.screens.insert(key, (Instant::now(), Some(rows)));
             self.rows_dirty = true;
@@ -223,13 +252,18 @@ impl Service {
         }
     }
 
-    /// Folds what the browse heard into the live adverts, and teaches each advert's saved host
-    /// what it carries.
+    /// Folds what the browse heard into the live adverts, teaches each advert's saved host what it
+    /// carries, and tells a wake where its host advertises from.
     fn hear_adverts(&mut self) {
         let Some(browse) = self.client.browse.as_mut() else {
             return;
         };
         let arrived = browse.poll();
+        if let Some((waking, heard)) = &self.waking {
+            for d in arrived.iter().filter(|d| same_host(waking, d)) {
+                let _ = heard.send((d.addr.clone(), d.port));
+            }
+        }
         for host in &arrived {
             self.store.edit(|state| {
                 let mut changed = false;
@@ -259,6 +293,7 @@ impl Service {
         if let Some(cancel) = self.wake_cancel.take() {
             cancel.store(true, Ordering::SeqCst);
         }
+        self.waking = None;
         self.keep_pq_pins();
     }
 
@@ -277,22 +312,23 @@ impl Service {
                 pin,
                 device_name,
                 req,
-            } => self.start_pair(addr, port, req, move |addr, port, id| {
-                // Gated on somebody walking to their PC, so the long host budget.
-                NativeClient::pair(
-                    addr,
-                    port,
-                    (&id.0, &id.1),
-                    store::pq_offer(),
-                    &pin,
-                    &device_name,
-                    budget::HOST_WAIT,
-                )
-                .map_err(|e| crate::core::errors::pair_message(&e))
-            }),
+            } => {
+                let wording = trust::pair_error_message;
+                self.start_pair(addr, port, req, wording, move |addr, port, id| {
+                    NativeClient::pair(
+                        addr,
+                        port,
+                        (&id.0, &id.1),
+                        Some(store::pq_offer()),
+                        &pin,
+                        &device_name,
+                        budget::PAIR,
+                    )
+                });
+            }
             // The host parks this console until its operator approves it or a `CancelPair` under
-            // `req` withdraws it, held to the advertised fingerprint. Never streams. The console
-            // offers a request only for a row with one.
+            // `req` withdraws it, held to its record's ML-DSA-87 pin or, with no record, to its
+            // advert's. Never streams. The shell offers a request only for a row with a pin.
             ConsoleCmd::RequestAccess {
                 addr,
                 port,
@@ -301,24 +337,27 @@ impl Service {
                 req,
             } => {
                 let pin = shared::parse_fp(&fp_hex);
+                let held = pin.and_then(|name| {
+                    let named = self.store.with(|s| s.named(&name).map(|h| h.pq()));
+                    named.unwrap_or_else(|| self.advertised_pq(&fp_hex).map(PqPin::Pending))
+                });
+                let console = self.handles.console.clone();
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.pair_cancel = Some((req.clone(), cancel.clone()));
-                self.start_pair(addr, port, req, move |addr, port, id| {
-                    let Some(pin) = pin else {
-                        let e = PunktfunkError::InvalidArg("fingerprint");
-                        return Err(crate::core::errors::access_message(&e));
-                    };
+                let wording = trust::access_error_message;
+                self.start_pair(addr, port, req, wording, move |addr, port, id| {
+                    let pin = pin.ok_or(PunktfunkError::InvalidArg("fingerprint"))?;
                     NativeClient::request_access(
                         addr,
                         port,
                         (&id.0, &id.1),
-                        store::pq_offer(),
+                        Some(&store::pq_trust(held)),
                         pin,
                         &device_name,
                         budget::HOST_WAIT,
                         Some(cancel),
+                        Some(&|code| console.set_device_code(code)),
                     )
-                    .map_err(|e| crate::core::errors::access_message(&e))
                 });
             }
             // The Pair screen closed as it sent this, so the failure the withdrawal ends in
@@ -442,7 +481,7 @@ impl Service {
                 id,
             } => self.wake_profile(addr, mgmt, fp_hex, id),
             ConsoleCmd::SetProfile { key, profile } => self.set_profile(&key, profile),
-            ConsoleCmd::PadTest { on, .. } => self.pad_test = on,
+            ConsoleCmd::PadTest { on, pad } => (self.pad_test, self.tested_pad) = (on, pad),
             ConsoleCmd::SetScreen {
                 addr,
                 mgmt,
@@ -454,7 +493,8 @@ impl Service {
             } => self.set_screen(addr, mgmt, fp_hex, Pick { screen, topology }, label),
             // Nothing to do: no status client (Resume badges stay off), no clipboard, no prompt
             // here, no title is endable or installable (`rows::to_model`), no shelf hides a
-            // title, no card offers a Keep address row, no row is `local`, and no updater runs.
+            // title, no card offers a Keep address row, no row is `local`, no updater runs, and the
+            // device's own power is not offered.
             ConsoleCmd::RefreshRunning { .. }
             | ConsoleCmd::SetClipboard { .. }
             | ConsoleCmd::PromptAnswer { .. }
@@ -464,7 +504,10 @@ impl Service {
             | ConsoleCmd::FetchHidden { .. }
             | ConsoleCmd::SetKeepAddress { .. }
             | ConsoleCmd::LaunchLocal { .. }
-            | ConsoleCmd::AppUpdate(_) => {}
+            | ConsoleCmd::PadSession { .. }
+            | ConsoleCmd::LeavePadSession { .. }
+            | ConsoleCmd::AppUpdate(_)
+            | ConsoleCmd::DevicePower { .. } => {}
         }
     }
 
@@ -476,7 +519,7 @@ impl Service {
     /// pin its record holds ([`store::mgmt_certs`]).
     fn mgmt_certs(&self, name: [u8; 32]) -> ((String, String), [u8; 32]) {
         let held = self.store.with(|s| s.pq_of(&name));
-        let (identity, pin) = store::mgmt_certs(&self.identity, name, held);
+        let (identity, pin) = store::mgmt_certs(name, held);
         (identity.clone(), pin)
     }
 

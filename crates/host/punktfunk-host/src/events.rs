@@ -247,8 +247,8 @@ pub struct BitrateSpan {
 
 /// Everything the host knows about one finished session.
 ///
-/// The `session.ended` payload AND the body of `GET /api/v1/session/last`: one struct,
-/// so a screenshot of the console card is the API answer a bug report would have carried.
+/// The `session.ended` payload, a row of `GET /api/v1/session/last` and the `session.json` of
+/// a diagnostics export.
 /// A number the host does not accumulate per session is absent rather than zero.
 #[derive(Serialize, Deserialize, ToSchema, Clone, Debug)]
 pub struct SessionSummary {
@@ -450,6 +450,23 @@ pub enum EventKind {
     /// Deadline fire on a live session. A device with no session expires silently.
     #[serde(rename = "access.expired")]
     AccessExpired { device: DeviceRef },
+    /// A listed device tried to connect with a P-256 key, which this host no longer accepts. Its
+    /// app needs an update, or it pairs again. Once a device until the host restarts.
+    #[serde(rename = "access.refused")]
+    AccessRefused { device: DeviceRef },
+    /// A device asks to be let in through a friend invite, once per device and invite. Its name,
+    /// its platform and its fingerprint are its own claims until a handshake proves them.
+    #[serde(rename = "invite.knock")]
+    InviteKnock {
+        device: DeviceRef,
+        /// The code the device shows its user, to compare before approving.
+        code: String,
+        platform: String,
+        /// The invite's id.
+        invite: String,
+        /// The knock's id, which the approve and deny routes take.
+        knock: String,
+    },
     #[serde(rename = "display.created")]
     DisplayCreated {
         /// `VirtualDisplay::name` of the backend that minted it.
@@ -546,6 +563,8 @@ impl EventKind {
             EventKind::AccessGranted { .. } => "access.granted",
             EventKind::AccessChanged { .. } => "access.changed",
             EventKind::AccessExpired { .. } => "access.expired",
+            EventKind::AccessRefused { .. } => "access.refused",
+            EventKind::InviteKnock { .. } => "invite.knock",
             EventKind::DisplayCreated { .. } => "display.created",
             EventKind::DisplayReleased { .. } => "display.released",
             EventKind::LibraryChanged { .. } => "library.changed",
@@ -594,7 +613,9 @@ impl EventKind {
             | EventKind::PairingDenied { device }
             | EventKind::AccessGranted { device, .. }
             | EventKind::AccessChanged { device, .. }
-            | EventKind::AccessExpired { device } => Some(Subject::Device(device)),
+            | EventKind::AccessExpired { device }
+            | EventKind::AccessRefused { device }
+            | EventKind::InviteKnock { device, .. } => Some(Subject::Device(device)),
             EventKind::ActionInvoked { device, .. } => device.as_ref().map(Subject::Device),
             EventKind::DisplayCreated { .. }
             | EventKind::DisplayReleased { .. }
@@ -815,6 +836,17 @@ pub fn bus() -> &'static EventBus {
 /// Non-blocking; safe from any thread, including RAII `Drop` paths.
 pub fn emit(kind: EventKind) {
     bus().emit(kind);
+}
+
+/// How often `access.refused` named the device `fingerprint`.
+#[cfg(test)]
+pub(crate) fn refusals(fingerprint: &str) -> usize {
+    let seen = bus().subscribe(0).catch_up;
+    let named = |e: &&HostEvent| match &e.kind {
+        EventKind::AccessRefused { device } => device.fingerprint == fingerprint,
+        _ => false,
+    };
+    seen.iter().filter(named).count()
 }
 
 #[cfg(test)]
@@ -1288,6 +1320,32 @@ mod tests {
             r#"{"seq":9,"ts_ms":1700000000000,"schema":1,"kind":"access.changed","device":{"name":"Guest Deck","fingerprint":"ab12","plane":"native"},"grants":63}"#
         );
 
+        let ev = HostEvent {
+            seq: 10,
+            ts_ms: 1_700_000_000_000,
+            schema: 1,
+            seat: None,
+            kind: EventKind::InviteKnock {
+                device: device.clone(),
+                code: "4F2A 91C3 07BE D512".into(),
+                platform: "ios".into(),
+                invite: "5f0c9a1e".into(),
+                knock: "0101".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&ev).unwrap(),
+            r#"{"seq":10,"ts_ms":1700000000000,"schema":1,"kind":"invite.knock","device":{"name":"Guest Deck","fingerprint":"ab12","plane":"native"},"code":"4F2A 91C3 07BE D512","platform":"ios","invite":"5f0c9a1e","knock":"0101"}"#
+        );
+
+        let refused = EventKind::AccessRefused {
+            device: device.clone(),
+        };
+        assert_eq!(
+            serde_json::to_string(&refused).unwrap(),
+            r#"{"kind":"access.refused","device":{"name":"Guest Deck","fingerprint":"ab12","plane":"native"}}"#
+        );
+
         let expired = EventKind::AccessExpired { device };
         assert_eq!(expired.name(), "access.expired");
         assert!(kind_matches("access.*", expired.name()));
@@ -1600,6 +1658,22 @@ mod tests {
             (
                 EventKind::AccessExpired {
                     device: device.clone(),
+                },
+                dev,
+            ),
+            (
+                EventKind::AccessRefused {
+                    device: device.clone(),
+                },
+                dev,
+            ),
+            (
+                EventKind::InviteKnock {
+                    device: device.clone(),
+                    code: String::new(),
+                    platform: String::new(),
+                    invite: String::new(),
+                    knock: String::new(),
                 },
                 dev,
             ),

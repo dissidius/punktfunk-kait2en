@@ -50,7 +50,7 @@ const KEY_ALGORITHMS: Record<string, string> = {
 	mldsa87: "ML-DSA-87",
 };
 
-/** A Punktfunk device that still proves itself with a P-256 key, which 1.0 refuses. */
+/** A Punktfunk device that still proves itself with a P-256 key, which the host refuses. */
 export const stillOnP256 = (r: PairedRow): boolean =>
 	r.protocol === "native" && r.keyAlgorithm === "p256";
 
@@ -163,16 +163,19 @@ export function storedAccess(
 }
 
 /**
- * Whether the device with this certificate is streaming: a native session's `client` is its
+ * The live session of the device with this certificate: a native session's `client` is its
  * fingerprint's prefix. A `local` row's is the key `desk`, which names no device.
  */
-export const isStreaming = (sessions: SessionRow[], fingerprint: string) =>
-	sessions.some(
+export const sessionOf = (sessions: SessionRow[], fingerprint: string) =>
+	sessions.find(
 		(s) =>
 			s.plane !== "gamestream" &&
 			s.plane !== "local" &&
 			fingerprint.startsWith(s.client),
 	);
+
+export const isStreaming = (sessions: SessionRow[], fingerprint: string) =>
+	sessionOf(sessions, fingerprint) !== undefined;
 
 /** The protocols holding a row; only those have an unpair-all endpoint worth calling. */
 export function planesWithRows(rows: PairedRow[]) {

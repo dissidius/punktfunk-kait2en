@@ -6,7 +6,8 @@
 //                   one combined engine otherwise), a RumbleRenderer per pad,
 //   lightbar      → GCDeviceLight,
 //   player LEDs   → GCController.playerIndex (the DS bit patterns map to player 1–4),
-//   trigger FX    → DualSenseTriggerEffect.parse → GCDualSenseAdaptiveTrigger.
+//   trigger FX    → DualSenseTriggerEffect.parse → GCDualSenseAdaptiveTrigger,
+//   pad sound     → PadAudio (macOS, a DualSense on USB; its own thread and core plane).
 //
 // Every forwarded controller on the session's side gets a per-pad feedback slot (its
 // RumbleRenderer + last light / player-LED / trigger state) keyed on the wire index GamepadCapture
@@ -18,7 +19,7 @@
 // forwarded set is reset (triggers off, player index unset) and its renderer silenced.
 //
 // `.hidRaw` never reaches main, as no GameController profile is involved. The drain hands it to
-// `setHidRawSink`'s sink (Steam's raw writes to an as-is Steam Controller 2). On macOS a virtual
+// `setSc2`'s capture (Steam's raw writes to an as-is Steam Controller 2). On macOS a virtual
 // Switch Pro's rumble report also goes to the pad's RumbleRenderer, for a physical Switch Pro.
 
 import Combine
@@ -59,7 +60,7 @@ public final class GamepadFeedback {
     private var rumbleByPad: [UInt8: RumbleRenderer] = [:]
     /// Another window's session owns the pads: rumble drops, and lightbar, player-LED and trigger
     /// writes are only cached until `setSilenced(false)` replays them. Guarded by `routingLock`.
-    private var silenced = false
+    private(set) var silenced = false
     /// `stop()` ran: no renderer is built or retargeted after it. Guarded by `routingLock`.
     private var stopped = false
 
@@ -71,6 +72,9 @@ public final class GamepadFeedback {
     /// queue anyway. nil (no capture registered) drops the event — the shape every unroutable
     /// feedback takes.
     private var hidRawSink: ((_ pad: UInt8, _ kind: UInt8, _ data: [UInt8]) -> Void)?
+    /// The same capture's `Sc2Capture.onRumble(pad:low:high:)`, for a rumble no renderer takes:
+    /// true when the capture holds that pad. Guarded by `routingLock`.
+    private var sc2RumbleSink: ((_ pad: UInt8, _ low: UInt16, _ high: UInt16) -> Bool)?
 
     /// Opt-in device mirror (`DefaultsKey.rumbleOnDevice`, iPhone only): rumble the host
     /// addresses to controller 1 (wire pad 0) is ALSO rendered on this device's own Taptic
@@ -79,10 +83,18 @@ public final class GamepadFeedback {
     /// when off or where the device has no haptic actuator.
     private let deviceRumble: RumbleRenderer?
 
+    #if os(macOS)
+    /// A game's haptics and speaker sound, on the DualSense that plays them.
+    private let padAudio: PadAudio
+    #endif
+
     public init(connection: PunktfunkConnection, manager: GamepadManager, side: UUID) {
         self.connection = connection
         self.manager = manager
         self.side = side
+        #if os(macOS)
+        padAudio = PadAudio(connection: connection, hostSends: connection.hostSendsPadAudio)
+        #endif
         #if os(iOS) || os(visionOS)
         if UserDefaults.standard.bool(forKey: DefaultsKey.rumbleOnDevice),
             CHHapticEngine.capabilitiesForHardware().supportsHaptics {
@@ -169,6 +181,9 @@ public final class GamepadFeedback {
                 }
             }
         }
+        #if os(macOS)
+        padAudio.update(withRouting { rumbleByPad })
+        #endif
     }
 
     public func start() {
@@ -225,11 +240,15 @@ public final class GamepadFeedback {
             drainDone.wait()
             drainStarted = false
         }
+        #if os(macOS)
+        padAudio.stop()
+        #endif
         let renderers = withRouting { () -> [RumbleRenderer] in
             stopped = true
             let r = Array(rumbleByPad.values)
             rumbleByPad.removeAll()
             hidRawSink = nil // no raw replay onto a capture the session owner is tearing down
+            sc2RumbleSink = nil
             return r
         }
         for r in renderers { r.stop() }
@@ -244,19 +263,23 @@ public final class GamepadFeedback {
         }
     }
 
-    /// Route one engine command to its pad's renderer (drain thread). A command for a pad with no
-    /// live renderer — one that just left the forwarded set — is dropped.
+    /// Route one engine command to its pad's renderer, or to the Steam Controller capture that
+    /// holds the pad (drain thread). A command for any other pad — one that just left the
+    /// forwarded set — is dropped.
     private func routeRumble(
         pad: UInt8, low: UInt16, high: UInt16, leftTrigger: UInt16, rightTrigger: UInt16
     ) {
-        guard let renderer = withRouting({ silenced ? nil : rumbleByPad[pad] }) else { return }
+        let (renderer, sc2) = withRouting { (silenced ? nil : rumbleByPad[pad], sc2RumbleSink) }
         // Controller rumble off plays every command as a stop, so a motor already running halts.
-        if Self.rumbleOff {
-            renderer.apply(low: 0, high: 0, leftTrigger: 0, rightTrigger: 0)
-            if pad == 0 { deviceRumble?.apply(low: 0, high: 0) }
+        let off = Self.rumbleOff
+        let (low, high) = off ? (0, 0) : (low, high)
+        if let renderer {
+            renderer.apply(
+                low: low, high: high,
+                leftTrigger: off ? 0 : leftTrigger, rightTrigger: off ? 0 : rightTrigger)
+        } else if sc2?(pad, low, high) != true {
             return
         }
-        renderer.apply(low: low, high: high, leftTrigger: leftTrigger, rightTrigger: rightTrigger)
         // The opt-in mirror follows controller 1 ungated (probing cannot see a motor-less MFi
         // pad), handles only: folding trigger rumble onto the phone's one actuator would buzz it
         // at levels the game never asked for, so it drops them like any pad without trigger motors.
@@ -275,11 +298,14 @@ public final class GamepadFeedback {
             renderer.apply(low: 0, high: 0, leftTrigger: 0, rightTrigger: 0)
             renderer.releaseSwitch()
         }
+        #if os(macOS)
+        padAudio.setSilenced(on)
+        #endif
         if !on { for (pad, slot) in slots { replay(pad, slot) } }
     }
 
     /// Controller rumble is switched off in Settings; an unset key is on.
-    private static var rumbleOff: Bool {
+    static var rumbleOff: Bool {
         UserDefaults.standard.object(forKey: DefaultsKey.padRumble) as? Bool == false
     }
 
@@ -292,13 +318,14 @@ public final class GamepadFeedback {
     /// No pad renderer and no raw sink: every rumble and HID command would be dropped.
     private var hasNoTarget: Bool { withRouting { rumbleByPad.isEmpty && hidRawSink == nil } }
 
-    /// Register (or clear) the `.hidRaw` sink — the session owner wires `Sc2Capture.onHidRaw`
-    /// here beside starting the capture, and clears it BEFORE stopping either side, as Android's
-    /// teardown does.
-    public func setHidRawSink(
-        _ sink: ((_ pad: UInt8, _ kind: UInt8, _ data: [UInt8]) -> Void)?
-    ) {
-        withRouting { hidRawSink = sink }
+    /// Register (or clear) the Steam Controller capture that plays `.hidRaw` events and its own
+    /// pads' rumble. The session owner sets it beside starting the capture, and clears it BEFORE
+    /// stopping either side, as Android's teardown does.
+    public func setSc2(_ capture: Sc2Capture?) {
+        withRouting {
+            hidRawSink = capture?.onHidRaw
+            sc2RumbleSink = capture?.onRumble
+        }
     }
 
     private func render(_ ev: PunktfunkConnection.HidOutputEvent) {
@@ -318,6 +345,12 @@ public final class GamepadFeedback {
             sink?(pad, kind, muted ? [0x80] + [UInt8](repeating: 0, count: 9) : data)
             return
         }
+        #if os(macOS)
+        if case let .audioControl(pad, flags, raw) = ev {
+            withRouting { silenced ? nil : rumbleByPad[pad] }?.playAudioControl(flags: flags, raw: raw)
+            return
+        }
+        #endif
         DispatchQueue.main.async {
             MainActor.assumeIsolated { self.apply(ev) }
         }
@@ -354,6 +387,10 @@ public final class GamepadFeedback {
             // Routed on the drain thread (`render`) straight to the registered sink — a raw
             // report never touches a GameController profile, so it never reaches this actor.
             break
+        #if os(macOS)
+        case .audioControl:
+            break // `render` hands it to the pad's renderer
+        #endif
         }
     }
 

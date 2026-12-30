@@ -116,6 +116,7 @@ impl Row {
     }
 
     fn snapshot(&self) -> GameSnapshot {
+        let trackable = (self.lease.as_ref()).is_none_or(|l| l.shared().is_trackable());
         let (state, awaiting_window) = match (&self.outcome, &self.lease) {
             (Some(_), _) => ("exited", false),
             (None, Some(lease)) => {
@@ -133,6 +134,7 @@ impl Row {
             plane: Plane::Local,
             state,
             awaiting_window,
+            trackable,
             grace_remaining_s: None,
             launched_by: Some(KEY.into()),
             outcome: self.outcome.as_ref().map(|(o, _)| o.clone()),
@@ -729,7 +731,7 @@ fn run(n: u64, target: LaunchTarget, profile: Option<ProfileRef>, at: At, cancel
         &at,
     );
     if !spawned.now && claim.as_ref().is_none_or(|c| c.must_spawn()) {
-        return refused(n, not_started(&target.game.title));
+        return refused(n, spawned.verdict(&target.game.title, None));
     }
     #[cfg(target_os = "linux")]
     let window = crate::session_launch::window_source(

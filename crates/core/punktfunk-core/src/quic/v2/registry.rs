@@ -22,9 +22,9 @@ pub const MEDIA_EXPORTER_LABEL: &[u8] = b"EXPORTER-punktfunk/2 media";
 /// holds it first, so the bound is what one unknown frame can make the peer buffer.
 pub const UNKNOWN_MAX_BODY: usize = 64 * 1024;
 
-// Frame types. Handshake 0x01–0x0F, pairing 0x10–0x1F, session control 0x20–0x3F,
-// clipboard 0x40–0x4F, input 0x50–0x5F. Never hand out 0x27, 0x2E, 0x2F, 0x36 or 0x37:
-// clients up to 0.43 send them ([`super::dgram::RetiredFeedback`]).
+// Frame types. Handshake 0x01–0x0F, pairing 0x10–0x1F, session control 0x20–0x3F then
+// 0x60–0x6F, clipboard 0x40–0x4F, input 0x50–0x5F. Never hand out 0x27, 0x2E, 0x2F, 0x36 or
+// 0x37: clients up to 0.43 send them ([`super::dgram::RetiredFeedback`]).
 
 /// `client → host`, first frame: everything the client knows about itself and its ask.
 pub const MSG_CLIENT_HELLO: u64 = 0x01;
@@ -43,8 +43,12 @@ pub const MSG_REFUSED: u64 = 0x06;
 /// key proof (`ProfileUnlock`). Never on the dial a `Redirect` sends.
 pub const MSG_PROFILE_UNLOCK: u64 = 0x07;
 /// `host → client`, instead of `ServerHello`: the host holds the pin the hello offered; dial
-/// again with the ML-DSA-87 certificate (`Rollover`).
+/// again with the ML-DSA-87 certificate (`Rollover`). Only a client of 0.49 or 0.50 offers one
+/// and reads this; a later one dials with that certificate from the start.
 pub const MSG_ROLLOVER: u64 = 0x08;
+/// `client → host`, first frame, in place of `ClientHello` and with its fields: the client asks
+/// for a pad session. A host that does not know the type fails the frame, so it never streams.
+pub const MSG_PAD_HELLO: u64 = 0x09;
 
 /// `client → host`: begin pairing (`PairRequest`).
 pub const MSG_PAIR_REQUEST: u64 = 0x10;
@@ -78,6 +82,9 @@ pub const MSG_PIPELINE_GAP: u64 = 0x26;
 pub const MSG_SCREEN_LAYOUT: u64 = 0x28;
 /// `client → host`: the screens the client shows now (`Screens`). Under [`FEATURE_SCREENS`].
 pub const MSG_SCREENS: u64 = 0x29;
+/// `host → client`: how busy the host's CPU and GPU are (`HostLoad`). Under
+/// [`FEATURE_HOST_LOAD`].
+pub const MSG_HOST_LOAD: u64 = 0x2A;
 /// `client → host`: a bandwidth probe, smooth or shaped.
 pub const MSG_PROBE_REQUEST: u64 = 0x2B;
 /// `host → client`: the probe's counts.
@@ -112,6 +119,9 @@ pub const MSG_SESSION_CAPS: u64 = 0x3D;
 /// `host → client`: the video rate in force and what sets it (`RateLine`). Under
 /// [`FEATURE_HOST_DECIDES`].
 pub const MSG_RATE_LINE: u64 = 0x3E;
+/// `client → host`: send the host's sound, or stop it (`AudioWanted`). Under
+/// [`FEATURE_PAD_SESSION_AUDIO`].
+pub const MSG_AUDIO_WANTED: u64 = 0x3F;
 
 /// `client → host`, control stream: turn the shared clipboard on or off.
 pub const MSG_CLIP_CONTROL: u64 = 0x40;
@@ -123,6 +133,26 @@ pub const MSG_CLIP_OFFER: u64 = 0x42;
 pub const MSG_CLIP_FETCH: u64 = 0x43;
 /// Transfer stream, answer: status and size, then the bytes until FIN.
 pub const MSG_CLIP_FETCH_HDR: u64 = 0x44;
+/// `client → host`, transfer stream, first frame: one file of a send (`FilePut`). Under
+/// [`FEATURE_FILES`].
+pub const MSG_FILE_PUT: u64 = 0x45;
+/// `host → client`, transfer stream, twice: whether the file may come, then where it landed
+/// (`FileAnswer`).
+pub const MSG_FILE_ANSWER: u64 = 0x46;
+
+/// Transfer stream, first frame: a question about copied files (`FileAsk`).
+pub const MSG_FILE_ASK: u64 = 0x47;
+/// Transfer stream: the answer to it (`FileTell`), then the list or the bytes until FIN.
+pub const MSG_FILE_TELL: u64 = 0x48;
+/// Transfer stream, after a `FileTell`: one entry of a list (`FileEntry`).
+pub const MSG_FILE_ENTRY: u64 = 0x49;
+/// `client → host`, control stream: the pointer left the stream with a button held, so what
+/// is being dragged there (`DragAsk`). Under [`FEATURE_FILE_DRAG`].
+pub const MSG_DRAG_ASK: u64 = 0x4A;
+/// `host → client`, control stream: the files in that drag, or none (`DragFiles`).
+pub const MSG_DRAG_FILES: u64 = 0x4B;
+/// `client → host`, control stream: what the client did with the drag (`DragEnd`).
+pub const MSG_DRAG_END: u64 = 0x4C;
 
 /// Control stream: one input edge ([`crate::quic::InputEdge`]) — a key or mouse-button press or
 /// release, or a character of text — that must not be lost, in order with the others. The body
@@ -135,6 +165,10 @@ pub const MSG_PAD_IDENTITY: u64 = 0x51;
 /// device, for the physical pad (`PadFeature`). Under [`FEATURE_PAD_WRITES`].
 pub const MSG_PAD_FEATURE: u64 = 0x52;
 
+/// `client → host`: send no video for now, or send it again (`VideoPause`). Under
+/// [`FEATURE_VIDEO_PAUSE`].
+pub const MSG_VIDEO_PAUSE: u64 = 0x60;
+
 /// The end of a connection that reads a frame type. A browser is a client: it alone reads
 /// [`MSG_AUTH_CHALLENGE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +176,7 @@ pub enum Reader {
     Host,
     Client,
     Both,
-    /// A retired type: a peer that gets one skips it.
+    /// A type this version does not read: a peer that gets one skips it.
     Nobody,
 }
 
@@ -158,7 +192,8 @@ pub const FRAMES: &[(&str, u64, usize, Reader)] = {
         ("MSG_REDIRECT", MSG_REDIRECT, 1024, Client),
         ("MSG_REFUSED", MSG_REFUSED, 1024, Client),
         ("MSG_PROFILE_UNLOCK", MSG_PROFILE_UNLOCK, 2048, Host),
-        ("MSG_ROLLOVER", MSG_ROLLOVER, 256, Client),
+        ("MSG_ROLLOVER", MSG_ROLLOVER, 256, Nobody),
+        ("MSG_PAD_HELLO", MSG_PAD_HELLO, 16 * 1024, Host),
         ("MSG_PAIR_REQUEST", MSG_PAIR_REQUEST, 8 * 1024, Host),
         ("MSG_PAIR_CHALLENGE", MSG_PAIR_CHALLENGE, 1024, Client),
         ("MSG_PAIR_PROOF", MSG_PAIR_PROOF, 256, Host),
@@ -174,6 +209,7 @@ pub const FRAMES: &[(&str, u64, usize, Reader)] = {
         ("MSG_PIPELINE_GAP", MSG_PIPELINE_GAP, 256, Client),
         ("MSG_SCREEN_LAYOUT", MSG_SCREEN_LAYOUT, 1024, Client),
         ("MSG_SCREENS", MSG_SCREENS, 1024, Host),
+        ("MSG_HOST_LOAD", MSG_HOST_LOAD, 256, Client),
         ("MSG_PROBE_REQUEST", MSG_PROBE_REQUEST, 256, Host),
         ("MSG_PROBE_RESULT", MSG_PROBE_RESULT, 256, Client),
         ("MSG_PHASE_REPORT", MSG_PHASE_REPORT, 256, Nobody),
@@ -195,14 +231,24 @@ pub const FRAMES: &[(&str, u64, usize, Reader)] = {
         ("MSG_START_STATUS", MSG_START_STATUS, 256, Client),
         ("MSG_SESSION_CAPS", MSG_SESSION_CAPS, 256, Client),
         ("MSG_RATE_LINE", MSG_RATE_LINE, 256, Client),
+        ("MSG_AUDIO_WANTED", MSG_AUDIO_WANTED, 256, Host),
         ("MSG_CLIP_CONTROL", MSG_CLIP_CONTROL, 256, Host),
         ("MSG_CLIP_STATE", MSG_CLIP_STATE, 256, Client),
         ("MSG_CLIP_OFFER", MSG_CLIP_OFFER, 8 * 1024, Both),
         ("MSG_CLIP_FETCH", MSG_CLIP_FETCH, 1024, Both),
         ("MSG_CLIP_FETCH_HDR", MSG_CLIP_FETCH_HDR, 256, Both),
+        ("MSG_FILE_PUT", MSG_FILE_PUT, 2048, Host),
+        ("MSG_FILE_ANSWER", MSG_FILE_ANSWER, 4096, Client),
+        ("MSG_FILE_ASK", MSG_FILE_ASK, 2048, Both),
+        ("MSG_FILE_TELL", MSG_FILE_TELL, 256, Both),
+        ("MSG_FILE_ENTRY", MSG_FILE_ENTRY, 2048, Both),
+        ("MSG_DRAG_ASK", MSG_DRAG_ASK, 256, Host),
+        ("MSG_DRAG_FILES", MSG_DRAG_FILES, 256, Client),
+        ("MSG_DRAG_END", MSG_DRAG_END, 256, Host),
         ("MSG_INPUT_EVENT", MSG_INPUT_EVENT, 256, Host),
         ("MSG_PAD_IDENTITY", MSG_PAD_IDENTITY, 8 * 1024, Host),
         ("MSG_PAD_FEATURE", MSG_PAD_FEATURE, 256, Client),
+        ("MSG_VIDEO_PAUSE", MSG_VIDEO_PAUSE, 256, Host),
     ]
 };
 
@@ -271,7 +317,8 @@ pub const STREAM_CONTROL: u64 = 0x00;
 /// Client → host, unidirectional: reserved for input edges. This release sends them on the
 /// control stream as [`MSG_INPUT_EVENT`].
 pub const STREAM_INPUT: u64 = 0x01;
-/// Bidirectional, one per transfer: clipboard formats and files.
+/// Bidirectional, one per transfer: clipboard formats and files. A connection whose first
+/// stream is a transfer carries the files a device sends, beside the device's session.
 pub const STREAM_TRANSFER: u64 = 0x02;
 /// Bidirectional, one per request: the management API.
 pub const STREAM_MANAGEMENT: u64 = 0x03;
@@ -479,6 +526,38 @@ pub const FEATURE_FRAME_REPORT: u32 = 53;
 /// the video rate from the frame report. It sends an opening train and `RateLine`; the client
 /// asks for no rate and measures no link. The user's own choice still goes out as `SetBitrate`.
 pub const FEATURE_HOST_DECIDES: u32 = 54;
+/// Both ends: the host sends how busy its CPU and GPU are (`HostLoad`), at most once a second. A
+/// client whose overlay has the figures sets it, open or not: the host measures nothing until
+/// one does.
+pub const FEATURE_HOST_LOAD: u32 = 55;
+/// Host only, in the `ServerHello` that answers a `PadHello`: the session is a pad session. It
+/// carries the client's controllers and no picture, so the hello's video fields say nothing.
+pub const FEATURE_PAD_SESSION: u32 = 56;
+/// Both ends, in a pad session only: the host sends its sound when the client asks
+/// (`AudioWanted`). It sends none before that, and captures nothing. The `Welcome`'s audio fields
+/// state the format.
+pub const FEATURE_PAD_SESSION_AUDIO: u32 = 57;
+/// Both ends: the client may send files, one transfer stream each (`FilePut`, `FileAnswer`). A
+/// host without it drops such a stream unanswered.
+pub const FEATURE_FILES: u32 = 58;
+/// Host, beside [`FEATURE_FILES`]: its setting takes files, so a send can land. The client
+/// offers it to read it, and opens no transfer without it.
+pub const FEATURE_FILES_OPEN: u32 = 59;
+/// Both ends: the client may ask what is dragged where its pointer left the stream
+/// (`DragAsk`) and take those files. A host sets it where it can look at a drag and its
+/// setting takes files.
+pub const FEATURE_FILE_DRAG: u32 = 60;
+/// Both ends: the client may stop the session's video and start it again (`VideoPause`). Sound,
+/// input and the session go on. Video starts again with a keyframe, after an opening train
+/// where the host decides the rate.
+pub const FEATURE_VIDEO_PAUSE: u32 = 61;
+/// Client: this build names a `TakenOver` close. A host sends that close only to a client that
+/// sets it, any other gets a plain end.
+pub const FEATURE_TAKEN_OVER: u32 = 62;
+/// Client: while it waits for the host's operator it shows the device code of the certificate
+/// `Pending::device` names. A host parks an ML-DSA-87 certificate it holds no record of only for
+/// such a client; an older one would show its P-256 code.
+pub const FEATURE_DEVICE_CODE: u32 = 63;
 
 #[cfg(test)]
 mod tests {
@@ -538,6 +617,15 @@ mod tests {
         ("FEATURE_LIVE_CAPS", FEATURE_LIVE_CAPS),
         ("FEATURE_FRAME_REPORT", FEATURE_FRAME_REPORT),
         ("FEATURE_HOST_DECIDES", FEATURE_HOST_DECIDES),
+        ("FEATURE_HOST_LOAD", FEATURE_HOST_LOAD),
+        ("FEATURE_PAD_SESSION", FEATURE_PAD_SESSION),
+        ("FEATURE_PAD_SESSION_AUDIO", FEATURE_PAD_SESSION_AUDIO),
+        ("FEATURE_FILES", FEATURE_FILES),
+        ("FEATURE_FILES_OPEN", FEATURE_FILES_OPEN),
+        ("FEATURE_FILE_DRAG", FEATURE_FILE_DRAG),
+        ("FEATURE_VIDEO_PAUSE", FEATURE_VIDEO_PAUSE),
+        ("FEATURE_TAKEN_OVER", FEATURE_TAKEN_OVER),
+        ("FEATURE_DEVICE_CODE", FEATURE_DEVICE_CODE),
     ];
 
     const VR_MODELS: &[(&str, u16)] = &[
@@ -586,6 +674,7 @@ mod tests {
             ("RICH_HID_REPORT", RICH_HID_REPORT),
             ("RICH_PEN", RICH_PEN),
             ("RICH_TOUCHPAD_FRAME", RICH_TOUCHPAD_FRAME),
+            ("RICH_PAD_STATUS", RICH_PAD_STATUS),
         ]
     };
 

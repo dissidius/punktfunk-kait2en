@@ -364,8 +364,7 @@ impl VirtualDisplay for MangoDisplay {
     /// Called before every `create`; peeks the slot `create` will resolve, as on Umbriel.
     fn set_client_identity(&mut self, fingerprint: Option<[u8; 32]>) {
         self.client_fp = fingerprint;
-        let default = crate::policy::Identity::Shared;
-        self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
+        self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0));
     }
 
     fn client_identity(&self) -> Option<[u8; 32]> {
@@ -400,11 +399,7 @@ impl VirtualDisplay for MangoDisplay {
     fn create(&mut self, screen: &crate::Screen) -> Result<VirtualOutput> {
         let mode = screen.mode();
         probe()?;
-        self.last_slot = crate::identity::resolve_slot(
-            self.client_fp,
-            (mode.width, mode.height),
-            crate::policy::Identity::Shared,
-        );
+        self.last_slot = crate::identity::resolve_slot(self.client_fp, (mode.width, mode.height));
         let mhz = mode.millihz().max(1000);
         let (output, reused, made) = {
             let mut live = live();
@@ -479,15 +474,16 @@ mod tests {
         assert_eq!(pick(None, &[]), ("PF-0".into(), false));
         assert_eq!(pick(None, &[head("PF-0", false)]), ("PF-0".into(), true));
         let heads = [
+            // No process has the number 0, so no new name is one of these.
             head("DP-1", false),
             head("PF-office", false),
             head("PF-3", true),
             head("PF-0", true),
-            head("PF-77-2", true),
-            head("PF-77-1", false),
+            head("PF-0-2", true),
+            head("PF-0-1", false),
         ];
-        assert_eq!(pick(Some(3), &heads), ("PF-77-1".into(), true));
-        assert_eq!(pick(None, &heads), ("PF-77-1".into(), true));
+        assert_eq!(pick(Some(3), &heads), ("PF-0-1".into(), true));
+        assert_eq!(pick(None, &heads), ("PF-0-1".into(), true));
         let (fresh, listed) = pick(None, &heads[..5]);
         assert!(is_counter_name(&fresh) && !listed, "{fresh}");
         assert!(!heads.iter().any(|h| h.name == fresh));

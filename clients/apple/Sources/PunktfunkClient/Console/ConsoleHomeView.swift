@@ -22,7 +22,7 @@ struct ConsoleHomeView: View {
     /// window): the console's Pair screen takes it. Cleared once taken.
     @Binding var pairing: StoredHost?
     /// A connect to a host with no pin, in place of the app's alert: the console's Pair screen
-    /// takes it, with the fingerprint a request for access needs. Cleared once taken.
+    /// takes it, with the fingerprints a request for access needs. Cleared once taken.
     @Binding var approval: ApprovalRequest?
     /// A link waiting on the player's word: the console asks, in place of a system alert.
     @Binding var linkConfirm: ContentView.DeepLinkConfirm?
@@ -36,11 +36,16 @@ struct ConsoleHomeView: View {
     let launchTitle: (LibraryTarget, String, ConnectFlow.ProfileChoice) -> Void
     let connectShelf: (LibraryTarget) -> Void
     let wakeOnly: (StoredHost) -> Void
+    /// Cancel on the console's connect card.
+    var cancelConnect: () -> Void = {}
+    /// "Use as controller" in a host's details: this device becomes a controller for the host.
+    var useAsController: (StoredHost, ConnectFlow.ProfileChoice) -> Void = { _, _ in }
     /// The console asked to quit: a Mac's exit question answered yes, or a Back the console
     /// did not take. Only a Mac acts on it (`SideView.quitApp`).
     var onQuit: () -> Void = {}
-    /// The host parked the connect for its operator; the console draws the wait.
-    var awaitingApproval = false
+    /// The host parked the connect for its operator, who sees this device under this code; the
+    /// console draws the wait.
+    var approvalCode: String?
     /// The window's sides, where the device offers more than one.
     var sides: WindowSides?
 
@@ -72,15 +77,15 @@ struct ConsoleHomeView: View {
                     discovery: discovery, power: .shared, nowPlaying: .shared)
             }
             .onChange(of: model.phase) { was, now in report(from: was, to: now) }
-            .onChange(of: awaitingApproval) { _, now in
-                if now, model.phase == .connecting { console?.session(.awaitingApproval) }
+            .onChange(of: model.pictureText) { _, _ in reportPicture() }
+            .onChange(of: approvalCode) { _, code in
+                if let code, model.phase == .connecting { console?.awaitingApproval(code: code) }
             }
             .onChange(of: model.errorMessage) { _, message in
                 // The app's "Connection failed" alert stays down while the console is up, so the
-                // console says it — on the card that asked for the connect. A console about to
-                // close leaves it to the alert.
+                // console says it. A console about to close leaves it to the alert.
                 guard let message, !message.isEmpty, !leavesWithHold else { return }
-                console?.session(.failed, message: message)
+                console?.failed(message, pairs: model.pairAgain)
                 model.errorMessage = nil
             }
             .onChange(of: notice) { _, text in
@@ -123,16 +128,17 @@ struct ConsoleHomeView: View {
                 entry: opening?.host, stream: opening?.stream ?? false,
                 pin: opening.flatMap(preset(of:)), store: store,
                 discovery: discovery, presets: presets, power: .shared, nowPlaying: .shared,
-                waker: waker,
+                waker: waker, side: model.side,
                 actions: ConsoleModel.Actions(
                     connect: connect, connectDiscovered: connectDiscovered,
-                    launchTitle: launchTitle, connectShelf: connectShelf, wakeOnly: wakeOnly,
-                    cancelConnect: { self.model.disconnect() },
+                    launchTitle: launchTitle, connectShelf: connectShelf,
+                    useAsController: useAsController, wakeOnly: wakeOnly,
+                    cancelConnect: cancelConnect,
                     showStream: { self.model.revealStream() },
                     holding: { held in
                         self.model.consoleHold = held
                         self.model.consoleNav =
-                            held ? { [weak console = self.console] in console?.nav($0) } : nil
+                            held ? { [weak console = self.console] in console?.nav($0, pad: $1) } : nil
                     },
                     paired: onPaired, quit: onQuit))
         else {
@@ -141,12 +147,16 @@ struct ConsoleHomeView: View {
             return
         }
         built.attach()
-        if let sides { built.join(sides, side: model.side) }
+        built.follow(model)
+        if let sides { built.join(sides) }
         console = built
         // `onChange` never sees a session that ended while the console was off screen. Told here,
         // the console says why, and keeps reading what the host runs for a while.
         let message = model.errorMessage ?? ""
-        if !message.isEmpty || NowPlayingStore.shared.settling {
+        if let host = model.pairAgain {
+            built.failed(message, pairs: host)
+            model.errorMessage = nil
+        } else if !message.isEmpty || NowPlayingStore.shared.settling {
             built.session(.ended, message: message)
             model.errorMessage = nil
         }
@@ -164,7 +174,7 @@ struct ConsoleHomeView: View {
     private func takeApproval() {
         guard let asked = approval, let console else { return }
         approval = nil
-        console.pair(asked.host, fingerprint: asked.advertisedFingerprint)
+        console.pair(asked.host, pins: asked.pins)
     }
 
     private func takeLinkConfirm() {
@@ -184,14 +194,24 @@ struct ConsoleHomeView: View {
         shelf.pinnedPresetID.flatMap { id in presets.presets.first { $0.id == id } }
     }
 
-    /// Where the session the console asked for stands, in the shell's own vocabulary. Idle
-    /// is only news after a session: at launch it is where the app already is.
+    /// The stream under the console has its first picture: the console's launch hold counts from it.
+    private func reportPicture() {
+        if !model.pictureText.isEmpty { console?.firstPicture() }
+    }
+
+    /// Where the stream the console asked for stands, in the shell's own vocabulary. Idle is
+    /// only news after a session: at launch it is where the app already is. The console hears of
+    /// its own pad session through `ConsoleModel.follow`, and of no other.
     private func report(from was: SessionModel.Phase, to now: SessionModel.Phase) {
+        guard console?.pad == nil else { return }
         switch now {
         case .connecting, .awaitingTrust: console?.session(.connecting)
-        case .streaming: console?.session(.streaming)
+        case .streaming:
+            console?.session(.streaming)
+            // One that the trust card covered decoded before this.
+            reportPicture()
         case .idle where was != .idle: console?.session(.ended)
-        case .idle: break
+        case .idle, .controlling: break
         }
     }
 }

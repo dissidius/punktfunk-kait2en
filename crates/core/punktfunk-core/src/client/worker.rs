@@ -85,8 +85,9 @@ pub(crate) struct ClientShared {
     pub(crate) reconnect: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Ends the data pump's wait between datagrams ([`Self::wake_pump`]). Every dial replaces it.
     pub(crate) pump_wake: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-    /// The host answered `Pending`: its operator is deciding about this device.
-    pub(crate) pending: AtomicBool,
+    /// Set once the host answers `Pending`, usually because its operator is deciding about this
+    /// device: the device code to show.
+    pub(crate) pending: std::sync::OnceLock<String>,
     /// Keyframe asks sent; the pump drains them per report window as the ABR recovery signal.
     pub(crate) recovery_kf: AtomicU32,
     /// Keyframe asks no lost frame stands behind: a starved, rebuilt or shed decoder's.
@@ -102,6 +103,9 @@ pub(crate) struct ClientShared {
     pub(crate) draining: AtomicBool,
     /// This dial asked for probes only ([`crate::quic::EXT_DELIVERY_PROBE_ONLY`]).
     pub(crate) probe_only: AtomicBool,
+    /// The embedder wants no video ([`super::NativeClient::set_video_paused`]). The pump follows
+    /// it.
+    pub(crate) video_paused: AtomicBool,
     /// A clone of the data socket: the same socket as the pump's, so its receive drops and
     /// buffer grant can be read on demand without touching the pump.
     pub(crate) data_sock: Mutex<Option<std::net::UdpSocket>>,
@@ -136,6 +140,8 @@ pub(crate) struct ClientShared {
     pub(crate) live_bitrate_kbps: AtomicU32,
     /// The newest [`RateLine`](crate::quic::RateLine) of a host that decides the rate.
     pub(crate) rate_line: Mutex<Option<crate::quic::RateLine>>,
+    /// The host's newest report of its load. A host that sends none leaves both figures unset.
+    pub(crate) host_load: Mutex<crate::quic::HostLoad>,
     /// [`crate::hud::RateCut`] code the pump publishes each window; `0` = no standing cut.
     pub(crate) rate_cut: AtomicU8,
     /// Automatic PyroWave's floor (kbps) while the session is held there; `0` = not held.
@@ -173,6 +179,8 @@ pub(crate) struct ClientShared {
     pub(crate) end_reject_code: AtomicU32,
     /// What the host said with that close. Set once, only when it said something.
     pub(crate) end_reject_said: std::sync::OnceLock<crate::quic::Refused>,
+    /// A whole video frame arrived, whether or not a decoder exists.
+    pub(crate) frame_arrived: AtomicBool,
     /// A frame reached the embedder: the host got as far as streaming.
     pub(crate) streamed: AtomicBool,
     /// AU memory the embedder installed and the pump has not yet handed its session
@@ -214,7 +222,7 @@ impl ClientShared {
             pts_index: Mutex::default(),
             reconnect: Mutex::new(None),
             pump_wake: Mutex::new(None),
-            pending: AtomicBool::new(false),
+            pending: std::sync::OnceLock::new(),
             recovery_kf: AtomicU32::new(0),
             starved_kf: AtomicU32::new(0),
             client_link: Mutex::default(),
@@ -222,6 +230,7 @@ impl ClientShared {
             wake_shape: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             probe_only: AtomicBool::new(false),
+            video_paused: AtomicBool::new(false),
             data_sock: Mutex::default(),
             demux: Mutex::default(),
             local_ip: Mutex::default(),
@@ -236,6 +245,7 @@ impl ClientShared {
             audio_out: Mutex::default(),
             live_bitrate_kbps: AtomicU32::new(0),
             rate_line: Mutex::default(),
+            host_load: Mutex::default(),
             rate_cut: AtomicU8::new(0),
             quality_floor_kbps: AtomicU32::new(0),
             recent_rfis: Mutex::default(),
@@ -253,6 +263,7 @@ impl ClientShared {
             host_caps: Mutex::default(),
             end_reject_code: AtomicU32::new(0),
             end_reject_said: std::sync::OnceLock::new(),
+            frame_arrived: AtomicBool::new(false),
             streamed: AtomicBool::new(false),
             au_memory: Mutex::default(),
             screens: Default::default(),
@@ -328,7 +339,7 @@ impl ClientShared {
         &self,
         ev: super::RecoveryEvent,
         report: bool,
-    ) -> super::recovery::RecoveryStep {
+    ) -> super::RecoveryStep {
         use crate::packet::{FLAG_SOF, USER_FLAG_RECOVERY_ANCHOR as ANCHOR};
         let restart = matches!(ev, super::RecoveryEvent::Decoded(d)
             if d.keyframe || d.flags & (u32::from(FLAG_SOF) | ANCHOR) != 0);
@@ -419,6 +430,13 @@ impl ClientShared {
     }
 }
 
+/// Returns once `shutdown` is set.
+pub(crate) async fn cancelled(shutdown: &AtomicBool) {
+    while !shutdown.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Sends one feedback datagram ([`ClientShared::feedback_tx`]).
 pub(crate) type FeedbackTx = Box<dyn Fn(&crate::quic::v2::dgram::Feedback) + Send + Sync>;
 
@@ -439,6 +457,9 @@ pub(crate) struct WorkerArgs {
     pub(crate) ctrl_rx: tokio::sync::mpsc::Receiver<CtrlRequest>,
     pub(crate) ctrl_tx: tokio::sync::mpsc::Sender<CtrlRequest>,
     pub(crate) clip_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ClipCommand>,
+    pub(crate) file_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<crate::files::FileCommand>,
+    /// For the clipboard task: what the host asks about copied files goes to the file task.
+    pub(crate) file_cmd_tx: tokio::sync::mpsc::UnboundedSender<crate::files::FileCommand>,
     pub(crate) ready_tx: std::sync::mpsc::Sender<Result<Negotiated>>,
 }
 

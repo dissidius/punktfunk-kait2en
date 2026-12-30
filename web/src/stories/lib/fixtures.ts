@@ -9,6 +9,9 @@ import type { DisplayPolicy } from "@/api/gen/model/displayPolicy";
 import type { EffectivePolicy } from "@/api/gen/model/effectivePolicy";
 import type { GameEntry } from "@/api/gen/model/gameEntry";
 import type { HostInfo } from "@/api/gen/model/hostInfo";
+import type { InviteInfo } from "@/api/gen/model/inviteInfo";
+import type { InviteList } from "@/api/gen/model/inviteList";
+import type { LinkMinute } from "@/api/gen/model/linkMinute";
 import type { NativeClient } from "@/api/gen/model/nativeClient";
 import type { NativePairStatus } from "@/api/gen/model/nativePairStatus";
 import type { OverridesDoc } from "@/api/gen/model/overridesDoc";
@@ -404,14 +407,63 @@ export const captureMetas: CaptureMeta[] = [
 	},
 ];
 
+// A session's link by the minute: clean, then a weak stretch around minutes 8 to 12, then a last
+// partial minute. `linkKbps` far above the stream stays off the bitrate chart.
+function buildLink(
+	sessionId: number,
+	n: number,
+	linkKbps: (minute: number) => number,
+): LinkMinute[] {
+	return Array.from({ length: n }, (_, i) => {
+		const bad = Math.max(0, 3 - Math.abs(i - 10));
+		const rate = 60_000 - bad * 14_000;
+		return {
+			session_id: sessionId,
+			secs: i === n - 1 ? 23 : 60,
+			windows: 80,
+			loss_windows: bad * 9,
+			loss_max_ppm: bad * 21_000,
+			loss_mean_ppm: bad * 3_000,
+			unrecovered: bad * 2,
+			rfi: bad * 3,
+			rfi_declined: bad > 1 ? bad - 1 : 0,
+			anchor_p: bad * 2,
+			intra_refresh: 0,
+			acked_p: 0,
+			keyframe_req: bad > 1 ? 2 : 0,
+			idr: bad > 1 ? 1 : 0,
+			fec_min_pct: 5,
+			fec_max_pct: 5 + bad * 8,
+			abr_min_kbps: rate - (bad ? 9_000 : 0),
+			abr_max_kbps: rate,
+			abr_backoffs: bad,
+			retargets: bad * 2,
+			gaps: 0,
+			egress_kbps: Math.round(rate * 1.04 - bad * 5_000),
+			link_kbps: linkKbps(i),
+			shape: "auto",
+			resend_pkts: bad * 140,
+			loss_head: bad * 46,
+			loss_mid: bad * 120 + (i % 5 === 0 ? 12 : 0),
+			loss_tail: bad * 71,
+			sock_drops: bad > 2 ? 30 : 0,
+		};
+	});
+}
+
 export const captureDetail: Capture = {
 	meta: captureMetas[0] as CaptureMeta,
 	samples: buildSamples(60),
+	link: buildLink(1, 24, (i) => (i < 8 ? 0 : i < 14 ? 90_000 : 800_000)),
 };
 
 export const captureDetailDriver: Capture = {
 	meta: captureMetas[1] as CaptureMeta,
 	samples: buildDriverSamples(60),
+	link: [
+		...buildLink(1, 120, () => 1_000_000),
+		...buildLink(2, 1, () => 1_000_000),
+	],
 };
 
 // --- Pairing page ------------------------------------------------------------
@@ -426,6 +478,59 @@ export const nativePairArmed: NativePairStatus = {
 
 /** Fixed "now" for every access countdown in the stories — screenshots must not drift. */
 export const accessNowUnix = 1_755_200_000;
+
+const invite: InviteInfo = {
+	id: "5f0c9a1e",
+	link: "punktfunk://invite/7K2M9QXR4TB6WCNP5HJ8D3VFY0ZE1GSA?server=invite.punktfunk.unom.io",
+	web_link:
+		"https://punktfunk.unom.io/invite#7K2M9QXR4TB6WCNP5HJ8D3VFY0ZE1GSA?server=invite.punktfunk.unom.io",
+	created_unix: accessNowUnix - 3600,
+	expires_unix: accessNowUnix + 23 * 3600,
+	state: "registered",
+	grants: 0x01,
+	access_level: "controller",
+	until_disconnect: false,
+	until_invite_ends: true,
+	shares_screen: true,
+	knocks: [],
+	devices: [],
+};
+
+export const inviteList: InviteList = {
+	server: "invite.punktfunk.unom.io",
+	punktfunk_server: "invite.punktfunk.unom.io",
+	invites: [
+		{
+			...invite,
+			knocks: [
+				{
+					id: "9b2c4d5e",
+					name: "toms-deck",
+					platform: "linux",
+					code: "4F2A 91C3 07BE D512",
+					state: "waiting",
+					first_unix: accessNowUnix - 40,
+				},
+			],
+			devices: [
+				{
+					name: "annas-pixel",
+					fingerprint: "ab12",
+					code: "AB12 34CD 56EF 7890",
+					admitted_unix: accessNowUnix - 1800,
+					connected: true,
+				},
+			],
+		},
+		{
+			...invite,
+			id: "77aa01bc",
+			state: "no_answer",
+			grants: 0,
+			shares_screen: false,
+		},
+	],
+};
 
 export const pendingDevices: PendingDevice[] = [
 	{
@@ -827,7 +932,7 @@ export const profilesDoor: ProfileAdmin[] = [
 
 /**
  * Controllers on a Windows box (`profilesWindows`): one at this PC and a twin of it Leon plays
- * with, a DualSense parked on Oma's stopped seat, Kid's Deck live, and Oma's Pro Controller
+ * with, a Bluetooth DualSense parked on Oma's stopped seat, Kid's Deck live, and Oma's Pro Controller
  * unplugged.
  */
 export const deskPads: DeskPad[] = [
@@ -836,6 +941,7 @@ export const deskPads: DeskPad[] = [
 		name: "Xbox Wireless Controller",
 		vendor_id: 0x045e,
 		product_id: 0x0b13,
+		bluetooth: false,
 		present: true,
 		state: "desk",
 	},
@@ -844,15 +950,17 @@ export const deskPads: DeskPad[] = [
 		name: "Xbox Wireless Controller",
 		vendor_id: 0x045e,
 		product_id: 0x0b13,
+		bluetooth: false,
 		present: true,
 		state: "live",
 		profile: "7e1f3b5d9a2c",
 	},
 	{
-		key: "usb-054c-0ce6-s-94C2D1",
+		key: "bt-054c-0ce6-a0b0c0000094",
 		name: "DualSense Wireless Controller",
 		vendor_id: 0x054c,
 		product_id: 0x0ce6,
+		bluetooth: true,
 		present: true,
 		state: "parked",
 		profile: "3d5f7b9a1c3e",
@@ -862,6 +970,7 @@ export const deskPads: DeskPad[] = [
 		name: "Steam Deck Controller",
 		vendor_id: 0x28de,
 		product_id: 0x1205,
+		bluetooth: false,
 		present: true,
 		state: "live",
 		profile: "9a3f1c2b7e40",
@@ -871,6 +980,7 @@ export const deskPads: DeskPad[] = [
 		name: "Pro Controller",
 		vendor_id: 0x057e,
 		product_id: 0x2009,
+		bluetooth: false,
 		present: false,
 		state: "parked",
 		profile: "3d5f7b9a1c3e",

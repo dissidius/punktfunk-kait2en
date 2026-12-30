@@ -356,7 +356,7 @@ const ECHO_LIMIT: usize = 4 << 10;
 /// explicit bind without one owns its port; a port that `connect` picks can be shared with
 /// another socket's `connect` on Linux and Windows. A peer that accepted and hung up at once
 /// counts as connected: macOS reports it as a failed connect, and the peer's address tells the
-/// two apart.
+/// two apart. Windows names a peer for a connect that nothing answered, so it isn't asked there.
 fn probe_socket(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpStream> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
@@ -366,10 +366,16 @@ fn probe_socket(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpStre
     };
     socket.bind(&local.into())?;
     match socket.connect_timeout(&addr.into(), PROBE_CONNECT) {
-        Err(_) if socket.peer_addr().is_ok() => {}
+        Err(_) if cfg!(target_os = "macos") && socket.peer_addr().is_ok() => {}
         connected => connected?,
     }
     Ok(socket.into())
+}
+
+/// Whether anything accepts a connection at `addr`, the console's port.
+#[cfg(target_os = "linux")]
+pub fn console_listens(addr: std::net::SocketAddr) -> bool {
+    probe_socket(addr).is_ok()
 }
 
 /// Whether the console at `addr` is the one this host runs, before `ctl console-url` hands it a

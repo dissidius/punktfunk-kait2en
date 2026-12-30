@@ -3,13 +3,17 @@
 // the host stands at the same place over the game's picture.
 //
 // The main thread draws the words with Core Text into a bitmap (`VrCardLayout`), which
-// `VrRenderer` puts into a texture. The presenter's link thread places the card for each refresh
-// (`VrCardRule`), and the lens shader draws it for each eye.
+// `VrCards` puts into a texture. The presenter's render thread places the card for each refresh
+// (`VrCardRule`), and the shader draws it for each eye.
 //
 // Axes are the tracking axes: metres, +x right, +y up, -z forward.
 
+#if os(macOS) || os(visionOS)
 #if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import CoreText
 import simd
 
@@ -31,7 +35,7 @@ struct VrCardLayout {
     static let lineDeg: Float = 32
     /// From the text to the card's edge.
     static let pad = CGSize(width: 48, height: 40)
-    /// Panel codes as shares of SDR white, all grey: they need no conversion to the panel's
+    /// Codes as shares of SDR white, all grey: they need no conversion to a display's
     /// colours. Text over a bright field would glare in the dark room.
     static let ink: CGFloat = 0.8, ground: CGFloat = 0.08, edge: CGFloat = 0.22
 
@@ -168,28 +172,36 @@ struct VrCardPlace: Equatable {
         return simd_dot(simd_normalize(SIMD3(to.x, 0, to.z)), heading) < cos(Self.asideDeg * .pi / 180)
     }
 
-    /// Turns a ray from `eye`, in the axes `axes` turns into tracking axes, into a point of the
-    /// card: x right, y up, both over z, -1 to 1 across the texture. Nil from behind the card or
-    /// close to its plane.
+    /// `toPlane` for the card's texture.
     func toCard(eye: SIMD3<Float>, axes: simd_float3x3) -> simd_float3x3? {
         let right = SIMD3(-ahead.z, 0, ahead.x)
         let up = simd_normalize(simd_cross(right, centre - head))
         let half = Self.distance * tan(Self.spanDeg / 2 * .pi / 180)
-        let m = simd_float3x3(
-            half * right, half * Float(VrCardLayout.height) / Float(VrCardLayout.width) * up, centre - eye)
-        // The determinant is the eye's distance from the plane times the texture's half sides.
+        return Self.toPlane(
+            centre: centre, halfRight: half * right,
+            halfUp: half * Float(VrCardLayout.height) / Float(VrCardLayout.width) * up, eye: eye, axes: axes)
+    }
+
+    /// Turns a ray from `eye`, in the axes `axes` turns into tracking axes, into a point of a
+    /// rectangle: x right, y up, both over z, -1 to 1 from side to side. Nil from behind the
+    /// rectangle or close to its plane.
+    static func toPlane(centre: SIMD3<Float>, halfRight: SIMD3<Float>, halfUp: SIMD3<Float>,
+                        eye: SIMD3<Float>, axes: simd_float3x3) -> simd_float3x3? {
+        let m = simd_float3x3(halfRight, halfUp, centre - eye)
+        // The determinant is the eye's distance from the plane times the rectangle's half sides.
         guard m.determinant < -0.01 else { return nil }
         return m.inverse * axes
     }
 
-    private static func heading(_ view: VrView) -> SIMD3<Float>? {
+    /// The level direction a head looks in.
+    static func heading(_ view: VrView) -> SIMD3<Float>? {
         let f = view.orientation.act(SIMD3<Float>(0, 0, -1)), level = SIMD3(f.x, 0, f.z)
         // Within 15° of straight up or down the direction turns with every small move.
         return simd_length(level) > sin(15 * .pi / 180) ? simd_normalize(level) : nil
     }
 }
 
-/// The card as one refresh draws it: the number `VrRenderer.write` gave it.
+/// The card as one refresh draws it: the number `VrCards.write` gave it.
 struct VrCardDraw: Equatable {
     let number: UInt64
     let place: VrCardPlace
@@ -199,7 +211,7 @@ struct VrCardDraw: Equatable {
 }
 
 /// Which card a refresh draws, where, and how much of it: a change of words or of place fades
-/// the card out and in again. The link thread's own; it allocates nothing.
+/// the card out and in again. Only the render thread uses it; it allocates nothing.
 struct VrCardRule {
     /// How long the card must have been away before it moves, so a glance to the side moves nothing.
     static let awayS = 1.0
@@ -219,7 +231,7 @@ struct VrCardRule {
     /// its way out stays on its side of the picture.
     mutating func refresh(_ newest: UInt64, overGame: Bool = false, view: VrView, generation: UInt64?,
                           at time: CFTimeInterval) -> VrCardDraw? {
-        let step = Float((time - (last ?? time)) / Self.fadeS)
+        let step = Float(max(time - (last ?? time), 0) / Self.fadeS)
         last = time
         // The poses jump into other axes, so the card does too, with no fade.
         if generation != self.generation {

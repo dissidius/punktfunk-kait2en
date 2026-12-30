@@ -9,7 +9,7 @@ convention instead.
 
 | Platform | Identifiers | Defined in |
 | --- | --- | --- |
-| Apple | Bundle `io.unom.punktfunk`, widgets `io.unom.punktfunk.widgets`, App Group `group.io.unom.punktfunk` | `clients/apple/Punktfunk.xcodeproj` |
+| Apple | Bundle `io.unom.punktfunk`, widgets `io.unom.punktfunk.widgets`, files extension `io.unom.punktfunk.files` (Mac), App Group `group.io.unom.punktfunk` | `clients/apple/Punktfunk.xcodeproj` |
 | Android | Application id and package `io.unom.punktfunk` | `clients/android/app/build.gradle.kts` |
 | Linux client | Flatpak, AppStream, GTK and Wayland app id, icon `io.unom.punktfunk`; console window app id `io.unom.punktfunk.console`; launchers `io.unom.punktfunk.desktop` and `io.unom.punktfunk.console.desktop` | `packaging/flatpak/`, `packaging/linux/`, `crates/client/pf-presenter/` |
 | Linux host | KWin grant `io.unom.punktfunk.host.desktop`, launchers `io.unom.punktfunk.starthost.desktop` and `io.unom.punktfunk.webconsole.desktop`, tray autostart `io.unom.punktfunk.tray.desktop`, D-Bus `io.unom.punktfunk.shell`, polkit `io.unom.punktfunk.dm-helper` | `packaging/linux/`, `crates/host/` |
@@ -25,6 +25,7 @@ convention instead.
 | winget | Publisher.Package | `unom.PunktfunkHost`, `unom.PunktfunkClient` |
 | URL scheme, DNS-SD service | Lowercase | `punktfunk://`, `_punktfunk._udp` |
 | GNOME Shell extension | name@domain | `punktfunk-windows@unom.io` |
+| Kodi add-on | type.name, lowercase | `script.punktfunk`, `repository.punktfunk` |
 
 ## Never rename
 
@@ -40,6 +41,8 @@ convention instead.
 - **The Windows emulator store, `NT SERVICE\PunktfunkEmulators`.** No service runs under it. The
   name derives the SID that the emulator folders grant and that the host's emulator installs run
   with.
+- **Kodi add-on ids.** Kodi finds updates, settings and the pairing by them. `repository.punktfunk`
+  also names the registry folder installed boxes look in.
 - **The host sysext image `punktfunk`.** systemd-sysext merges an image only when its
   `extension-release` name matches the file, and the feed's updater writes that file.
 

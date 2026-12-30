@@ -44,13 +44,19 @@ impl Paired {
         hex(&self.host.pin)
     }
 
+    /// The certificate a management call shows.
     fn device(&self) -> [u8; 32] {
-        fingerprint_of_pem(&self.me.0).expect("this console's fingerprint")
+        fingerprint_of_pem(&store::pq_identity().0).expect("this console's fingerprint")
+    }
+
+    /// The row a screen pick writes, named by this console's P-256 certificate.
+    fn row(&self) -> String {
+        trust::hex(&fingerprint_of_pem(&self.me.0).expect("this console's name"))
     }
 
     /// The host's management API as this console's workers call it.
     fn management(&self) -> (HostApi, ureq::Agent) {
-        let (identity, pin) = store::mgmt_certs(&self.me, self.host.pin, None);
+        let (identity, pin) = store::mgmt_certs(self.host.pin, None);
         let limits = budget::limits(budget::REQUEST);
         let https = agent_within(identity, pin, limits).expect("an agent");
         (host_api("127.0.0.1", self.host.port, identity, pin), https)
@@ -118,6 +124,7 @@ impl Paired {
                     title,
                     body,
                     can_retry,
+                    ..
                 } => Some((title, body, can_retry)),
                 _ => None,
             }
@@ -308,16 +315,16 @@ fn a_public_cover_never_sees_this_consoles_certificate() {
 }
 
 /// A power action is an empty `POST` named by its id. Taken or refused, the player reads one
-/// notice, with the lane's sentence for a refusal.
+/// sentence, with the cause of a refusal as its tail.
 #[test]
 fn a_power_action_is_an_empty_post() {
     let sent = client::hostcard_action_sent_body("Desk", "Sleep host");
     let failed = |why: &str| client::hostcard_action_failed("Sleep host", why);
     let answers = [
         (202, sent),
-        (401, failed(console::console_lib_not_paired())),
-        (403, failed(console::console_lib_not_paired())),
-        (409, failed(&console::console_lib_http(409))),
+        (401, failed(&phrase(console::console_lib_not_paired()))),
+        (403, failed(&phrase(console::console_lib_not_paired()))),
+        (409, failed(&phrase(&console::console_lib_http(409)))),
     ];
     for (status, notice) in answers {
         let mut desk = Paired::with(TestHost::start(move |_| json(status, "{}")));
@@ -439,7 +446,7 @@ fn a_screen_pick_is_put_then_the_screens_are_read_back() {
     let labels: Vec<_> = rows.targets.iter().map(|t| t.label.as_str()).collect();
     assert_eq!(labels, ["Own", "Left"]);
     let asked = desk.host.asked();
-    let row = trust::hex(&desk.device());
+    let row = desk.row();
     let put = format!("PUT /api/v1/display/clients/{row}");
     assert_eq!(
         desk.host.lines(),
@@ -519,6 +526,11 @@ fn each_failure_kind_has_its_sentence() {
             client::dial_fingerprint_changed(),
             false,
         ),
+        (
+            LibraryError::HostNeedsUpdate,
+            pf_l10n::host::reject_host_needs_update(),
+            false,
+        ),
         (LibraryError::Http(418), http.as_str(), false),
         (
             LibraryError::Unreachable(cause()),
@@ -549,18 +561,21 @@ fn each_failure_kind_has_its_sentence() {
     for (kind, sentence, retry) in kinds {
         let mut run = Run::new(hosts(vec![paired("Desk", "192.0.2.7", PIN)]));
         let why = format!("{kind:?}");
+        let pairs = matches!(kind, LibraryError::NotPaired | LibraryError::PinMismatch);
         run.load_library(PIN, Err(kind));
         let (phase, _) = run.handles.library.shelf_for_test();
         let LibraryPhase::Error {
             title,
             body,
             can_retry,
+            pair,
         } = phase
         else {
             panic!("{why} is not an error");
         };
         assert_eq!(title, client::lib_load_failed(), "{why}");
         assert_eq!((body.as_str(), can_retry), (sentence, retry), "{why}");
+        assert_eq!(pair, pairs, "{why}");
     }
 }
 
@@ -575,7 +590,7 @@ fn an_answer_that_fails_reads_as_its_kind() {
     let answers = [
         ("401", json(401, "{}"), not_paired, false),
         ("403", json(403, "{}"), not_paired, false),
-        ("500", json(500, "{}"), http.as_str(), false),
+        ("500", json(500, "{}"), http.as_str(), true),
         ("a cut body", cut, bad_reply, true),
         ("no HTTP", not_http, bad_reply, true),
         ("no JSON", json(200, "<html>"), bad_reply, true),
@@ -591,7 +606,7 @@ fn an_answer_that_fails_reads_as_its_kind() {
 }
 
 /// What can fail before a host answers, and the sentence the player reads for it: nobody
-/// listens, another certificate answers, no TLS answers, or this console's identity is broken.
+/// listens, another certificate answers or no TLS answers.
 #[test]
 fn a_connection_that_fails_reads_as_its_kind() {
     let nothing = || TestHost::start(|_| Vec::new());
@@ -630,13 +645,6 @@ fn a_connection_that_fails_reads_as_its_kind() {
         (body.as_str(), can_retry),
         (console::console_lib_tls(), false)
     );
-
-    let mut desk = Paired::with(nothing());
-    desk.run.service.identity = ("junk".into(), "junk".into());
-    desk.fetch_library();
-    let (_, body, can_retry) = desk.library_error();
-    let identity = console::console_lib_identity();
-    assert_eq!((body.as_str(), can_retry), (identity, false));
 }
 
 /// Every request a console makes of a host goes to the management port. The stream port of the
@@ -670,10 +678,10 @@ fn no_request_dials_the_stream_port() {
     desk.asked(9);
     desk.send_logs();
     desk.asked(10);
-    let (identity, pin) = store::mgmt_certs(&desk.me, desk.host.pin, None);
+    let (identity, pin) = store::mgmt_certs(desk.host.pin, None);
     power::probe_rights("127.0.0.1", desk.host.port, identity, pin).expect("the actions");
 
-    let row = trust::hex(&desk.device());
+    let row = desk.row();
     assert_eq!(
         desk.host.lines(),
         [

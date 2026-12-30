@@ -53,8 +53,8 @@ impl std::fmt::Display for DriverEncodeOpenError {
 impl std::error::Error for DriverEncodeOpenError {}
 
 impl DriverEncodeOpenError {
-    /// Windows assigned the monitor no swap-chain within the driver's wait: it committed the
-    /// path inactive, as it does while the console display is off. A driver reload changes nothing.
+    /// Windows has assigned the monitor no swap-chain: it has only just arrived, or its path is
+    /// inactive, as it is while the console display is off. A driver reload changes nothing.
     pub fn is_no_swap_chain(&self) -> bool {
         self.status == encode::SET_ENCODE_NO_DEVICE && self.name == "noswap"
     }
@@ -163,6 +163,45 @@ impl Poke {
     }
 }
 
+/// How long an open waits for Windows to assign a monitor that has just arrived its swap chain.
+/// The host's own topology settle has the same bound and says nothing about the swap chain.
+const SWAP_CHAIN_WAIT: Duration = Duration::from_millis(1500);
+
+/// The pause between two asks. The driver takes the assignment only while no IOCTL runs.
+const SWAP_CHAIN_POLL: Duration = Duration::from_millis(25);
+
+/// [`open_once`], asked again for [`SWAP_CHAIN_WAIT`] while the monitor has no swap chain. A
+/// driver that waits inside `SET_ENCODE` spends the whole bound on the first ask, so the last
+/// ask starts after the bound.
+pub(crate) fn open(
+    t: &dyn Transport,
+    params: &DriverEncodeParams,
+    clocks: Clocks,
+    poke: &Poke,
+) -> Result<Box<dyn Encoder>> {
+    let started = (clocks.now)();
+    loop {
+        let waited = (clocks.now)().saturating_duration_since(started);
+        let opened = open_once(t, params, clocks, poke);
+        let no_swap_chain = opened.as_ref().err().is_some_and(|e| {
+            e.downcast_ref::<DriverEncodeOpenError>()
+                .is_some_and(DriverEncodeOpenError::is_no_swap_chain)
+        });
+        if !no_swap_chain || waited >= SWAP_CHAIN_WAIT {
+            if !waited.is_zero() {
+                tracing::info!(
+                    target_id = t.endpoint().target_id,
+                    waited_ms = waited.as_millis() as u64,
+                    assigned = !no_swap_chain,
+                    "driver encode: waited for the monitor's swap chain"
+                );
+            }
+            return opened;
+        }
+        std::thread::sleep(SWAP_CHAIN_POLL);
+    }
+}
+
 /// Open the far side's encoder for `params` and hand back the stream loop's [`Encoder`]: plant
 /// a section in its process, stamp the header, send `SET_ENCODE`. Structured failure:
 /// [`DriverEncodeOpenError`] when the far side walked the list and none opened, else the
@@ -171,7 +210,7 @@ impl Poke {
 /// The heap holds the session's peak rate, so an IDR after a climb still fits. The framing
 /// rides the request's v10 tail, after the surface size a far side that reads no framing
 /// opens at; caps say whether it framed ([`caps_from_wire`]).
-pub(crate) fn open(
+fn open_once(
     t: &dyn Transport,
     params: &DriverEncodeParams,
     clocks: Clocks,
@@ -216,6 +255,10 @@ pub(crate) fn open(
             0
         } else {
             encode::SET_ENCODE_FLAG_STUDIO_RANGE
+        } | if params.single_reference {
+            encode::SET_ENCODE_FLAG_SINGLE_REFERENCE
+        } else {
+            0
         },
         slices: params.slices,
         // The host process carries `host.env`, so its environment is the knob source; the
@@ -333,8 +376,7 @@ pub struct EncoderProxy {
     caps: EncoderCaps,
     /// The rectangle of each surface `SET_ENCODE` asked for.
     crop: [u32; 4],
-    /// The rate this side last asked for. It stands until the driver has published past
-    /// [`Self::retarget_after`], because its stamp until then describes the rate before the ask.
+    /// The rate this side last asked for. It stands until [`Self::stamp_answers`].
     applied_bps: u64,
     /// `published_total` when the last bitrate ctl was queued.
     retarget_after: u64,
@@ -407,6 +449,13 @@ impl EncoderProxy {
                 false
             }
         }
+    }
+
+    /// Whether `h`'s rate stamp answers the last bitrate ask. The driver's encode thread takes
+    /// the ask between two access units, so the first one after it may still carry the rate
+    /// before; the second never does.
+    fn stamp_answers(&self, h: &au::AuHeader) -> bool {
+        h.published_total > self.retarget_after + 1
     }
 
     /// The header telemetry the driver keeps (`encoder_state`, `detached`, `last_au_qpc`,
@@ -593,6 +642,11 @@ impl Encoder for EncoderProxy {
         true
     }
 
+    fn complete_at_submit(&self) -> bool {
+        // The host submits nothing here.
+        false
+    }
+
     fn set_au_wake(&mut self, _wake: Option<Arc<dyn Fn() + Send + Sync>>) {
         // `ready_aus` waits on the section's own event.
     }
@@ -608,6 +662,11 @@ impl Encoder for EncoderProxy {
 
     fn poll_chunk(&mut self) -> Result<Option<AuChunk>> {
         self.au.poll_chunk(&mut |ms| self.section.wait(ms))
+    }
+
+    /// The driver pins an index at each submit, and one it dropped never comes.
+    fn wire_index(&self) -> Option<u32> {
+        Some(self.au.last_wire_seq)
     }
 
     /// The classifier's two clocks straight from the AU header: the drain worker's heartbeat and
@@ -659,8 +718,9 @@ impl Encoder for EncoderProxy {
             return false;
         }
         self.au.reader.rebase(base);
-        // The fresh encoder starts waves again until told.
+        // The fresh encoder starts waves again and holds the open's HDR metadata until told.
         self.wave_heals = self.wave_heals.map(|_| true);
+        (self.hdr_meta, self.hdr_meta_retry) = (None, None);
         true
     }
 
@@ -683,23 +743,28 @@ impl Encoder for EncoderProxy {
         false
     }
 
-    /// The driver has published an access unit past the last ask, so its stamp is the answer.
+    /// The driver's stamp is the answer to the last ask.
     fn retarget_settled(&self) -> bool {
-        self.snapshot().published_total > self.retarget_after
+        self.stamp_answers(&self.snapshot())
     }
 
     /// What the driver's backend is encoding at.
     ///
     /// The ctl is queued for the driver's encode thread and has no reply, so the ask stands
-    /// until that thread has published an access unit past it — only then does the header
-    /// stamp describe the new rate. `0` is a driver that predates the stamp, whose declines
-    /// stay invisible.
+    /// until the header's stamp describes it. `0` is a driver that predates the stamp, whose
+    /// declines stay invisible.
     fn applied_bitrate_bps(&self) -> Option<u64> {
         let h = self.snapshot();
-        if h.applied_bitrate_kbps == 0 || h.published_total <= self.retarget_after {
+        if h.applied_bitrate_kbps == 0 || !self.stamp_answers(&h) {
             return Some(self.applied_bps);
         }
         Some(u64::from(h.applied_bitrate_kbps) * 1000)
+    }
+
+    /// Linux NVENC only: the Windows driver encodes out of process and its ring carries no
+    /// quantizer. Written out for `the_proxy_writes_every_trait_method`.
+    fn last_avg_qp(&self) -> Option<u32> {
+        None
     }
 
     fn set_wire_chunking(&mut self, shard_payload: usize) {
@@ -750,7 +815,10 @@ mod tests {
     /// reaps both, a short reply (adopted) and a status refusal (adopted, then refused) none.
     #[test]
     fn a_planted_section_is_reaped_only_when_nothing_adopted_it() {
-        let no_swap = Refusal::Status(encode::SET_ENCODE_NO_DEVICE);
+        let no_swap = Refusal::NoSwapChain {
+            asks: u32::MAX,
+            held: SWAP_CHAIN_WAIT,
+        };
         for (refusal, reaped) in [
             (Refusal::Ioctl, true),
             (Refusal::ShortReply, false),
@@ -770,10 +838,34 @@ mod tests {
                 vec![]
             };
             assert_eq!(far.closed, want, "{refusal:?}");
-            if let Refusal::Status(_) = refusal {
+            if let Refusal::NoSwapChain { .. } = refusal {
                 let e = err.downcast_ref::<DriverEncodeOpenError>().unwrap();
                 assert!(e.is_no_swap_chain(), "{e}");
             }
+        }
+    }
+
+    /// A swap chain assigned after the first ask still opens the encoder, whether the driver
+    /// answers at once or waits out the whole bound itself. A display that stays dark ends the
+    /// open at the bound. Every ask plants a section of its own: the driver took the last one.
+    #[test]
+    fn an_open_asks_again_until_windows_assigns_a_swap_chain() {
+        let ms = Duration::from_millis;
+        for (asks, held, opens, sent) in [
+            (3, ms(100), true, 4),
+            (1, SWAP_CHAIN_WAIT, true, 2),
+            (u32::MAX, ms(500), false, 4),
+        ] {
+            let (t, far) = fake::transport(EncoderSite::Driver);
+            far.lock().unwrap().refuse = Some(Refusal::NoSwapChain { asks, held });
+            let params = fake::params(1920, 1080, false, 0);
+            let opened = open(&t, &params, fake::clock::CLOCKS, &Poke::default());
+            assert_eq!(opened.is_ok(), opens, "{asks} asks refused");
+            let far = far.lock().unwrap();
+            let sections: std::collections::HashSet<u64> =
+                far.set_encodes.iter().map(|r| r.section).collect();
+            assert_eq!((far.set_encodes.len(), sections.len()), (sent, sent));
+            assert!(far.closed.is_empty());
         }
     }
 
@@ -838,6 +930,48 @@ mod tests {
         assert!(heap > au::heap_bytes_for(20_000, 60));
         let req = far.lock().unwrap().set_encodes[0];
         assert_eq!(req.section_bytes, au::section_bytes(heap));
+    }
+
+    /// The access unit in flight at a bitrate ask still carries the old rate, which is no
+    /// refusal: the ask stands until the second unit, and then the stamp does, clamped or not.
+    #[test]
+    fn a_rate_stamp_from_before_the_ask_is_no_refusal() {
+        let (t, far) = fake::transport(EncoderSite::Driver);
+        let params = fake::params(1920, 1080, false, 0);
+        let mut enc = open(&t, &params, fake::clock::CLOCKS, &Poke::default()).expect("an encoder");
+        let publish = |kbps: u32| {
+            let mut far = far.lock().unwrap();
+            far.applies(kbps);
+            far.frame(false);
+        };
+        publish(20_000);
+        assert!(enc.reconfigure_bitrate(60_000_000));
+        publish(20_000);
+        assert!(!enc.retarget_settled());
+        assert_eq!(enc.applied_bitrate_bps(), Some(60_000_000));
+        publish(45_000);
+        assert!(enc.retarget_settled());
+        assert_eq!(enc.applied_bitrate_bps(), Some(45_000_000));
+    }
+
+    /// A reset encoder holds the open's HDR metadata again, so the same metadata is sent again.
+    #[test]
+    fn a_reset_sends_the_hdr_metadata_again() {
+        let (t, far) = fake::transport(EncoderSite::Driver);
+        let params = fake::params(3840, 2160, true, 0);
+        let mut enc = open(&t, &params, fake::clock::CLOCKS, &Poke::default()).expect("an encoder");
+        let sent = || {
+            let far = far.lock().unwrap();
+            let is_meta = |c: &&EncodeCtlRequest| c.op == encode::ENCODE_CTL_SET_HDR_META;
+            far.ctls.iter().filter(is_meta).count()
+        };
+        let panel = Some(pf_frame::hdr::generic_hdr10());
+        enc.set_hdr_meta(panel);
+        enc.set_hdr_meta(panel);
+        assert_eq!(sent(), 1);
+        assert!(enc.reset());
+        enc.set_hdr_meta(panel);
+        assert_eq!(sent(), 2);
     }
 
     /// A poke ends the loop's access-unit wait at once with nothing owed, and is taken; with

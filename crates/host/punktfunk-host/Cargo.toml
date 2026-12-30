@@ -28,6 +28,8 @@ pf-update-check = { path = "../../core/pf-update-check" }
 pf-paths = { path = "../pf-paths" }
 # The seat supervisor's ledger and pipe frames: the service runs it, placement reads it.
 pf-seats = { path = "../pf-seats" }
+# Friend invites: the packets for the invite server, and the keys an invite's secret derives.
+pf-invite = { path = "../../core/pf-invite", features = ["seal"] }
 # `host`: the English an API error carries beside its code is the message `apierr_<code>`.
 pf-l10n = { path = "../../../l10n", features = ["host"] }
 # Windows owner/DACL checks (planted secrets, admin-only staging dirs).
@@ -42,6 +44,8 @@ pf-zerocopy = { path = "../pf-zerocopy" }
 # Shared frame/format vocabulary (CapturedFrame/PixelFormat/…), HDR metadata, thread QoS, and the
 # Windows DXGI capture identity — the leaf both capture and encode speak.
 pf-frame = { path = "../pf-frame" }
+# Sleep, reboot and shutdown of the machine (`hostsys/power.rs`).
+pf-power = { path = "../../core/pf-power" }
 # Windows display-topology helpers (CCD/GDI mode-set, PnP monitor devnodes, display-change watch).
 # Empty on non-Windows, so it lives in the main deps.
 pf-win-display = { path = "../pf-win-display" }
@@ -82,6 +86,8 @@ tracing-log = "0.2"
 # `log::LevelFilter` for the bridge's max-level in `log_capture::install_global` (which inits the
 # tracing-log bridge with `ignore_crate("wasapi")`). Already in the tree transitively.
 log = "0.4"
+# The diagnostics export (telemetry/export.rs). Already in the tree through hermir.
+zip = { version = "9", default-features = false, features = ["deflate"] }
 axum = "0.8"
 mdns-sd = "0.22"
 # Wake-on-LAN: report the host's wake-capable NIC MAC(s) to clients via the mDNS `mac` TXT record.
@@ -198,10 +204,16 @@ h2 = "0.4"
 tempfile = "3"
 # The C ABI, driven from Rust by the native plane's connection round-trip tests (native.rs).
 punktfunk-ffi = { path = "../../client/punktfunk-ffi", features = ["quic"] }
+# Codecs to offer on a Windows box with no GPU.
+pf-encode = { path = "../pf-encode", features = ["test-support"] }
 # The scripted `FakeCapturer` the stream-loop tests drive.
 pf-capture = { path = "../pf-capture", features = ["test-support"] }
+# The invite server's logic, which the registration tests run against.
+pf-invite = { path = "../../core/pf-invite", features = ["relay"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+# The apps' link parser, for the test of a friend's join (`native/tests/invite.rs`).
+pf-client-core = { path = "../../client/pf-client-core", default-features = false }
 # A bus-less connection pair for the seat's session switch test (`seats/session_switch.rs`).
 zbus = { version = "5", default-features = false, features = ["tokio", "p2p"] }
 # The stand-in SteamVR driver the VR session tests run against the host (`native/tests/vr.rs`).
@@ -225,7 +237,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# The power assertion that keeps the display awake under a stream, and `power.sleep`.
+# The power assertion that keeps the display awake under a stream.
 objc2-core-foundation = { workspace = true }
 objc2-io-kit = { workspace = true }
 # The AppKit loop on the main thread (`hostsys/app_loop.rs`).
@@ -299,6 +311,8 @@ windows = { version = "0.62", features = [
     # declares its own in pf-audio.
     "Win32_System_Com",
     "Win32_UI_Shell_PropertiesSystem",
+    # The session user's Downloads folder, where sent files land (src/windows/interactive.rs).
+    "Win32_UI_Shell",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
     # The plugin runner task's state (src/windows/sched_task.rs).
@@ -309,17 +323,16 @@ windows = { version = "0.62", features = [
     # logger is punktfunk-core's (`crash_windows.rs`).
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",
+    # The "GPU Engine" counters (telemetry/host_load/windows.rs).
+    "Win32_System_Performance",
     # CreateToolhelp32Snapshot/Process32*W — the process scan in src/game/procscan/windows.rs;
     # the conflicting-host check (src/detect/windows.rs) reads it.
     "Win32_System_Diagnostics_ToolHelp",
     # GetApplicationUserModelId — a packaged (UWP) game's identity, which its frame window carries
     # (src/windows/game_term.rs).
     "Win32_Storage_Packaging_Appx",
-    # The host power actions (src/hostsys/power.rs, design/host-actions.md): SetSuspendState /
-    # IsPwrSuspendAllowed (Power) and InitiateSystemShutdownExW + the SeShutdownPrivilege
-    # constants (Shutdown).
+    # Windows calls back before it suspends (src/hostsys/sleep_watch.rs).
     "Win32_System_Power",
-    "Win32_System_Shutdown",
 ] }
 # The SCM plumbing for the `service` subcommand (define_windows_service! / dispatcher / control
 # handler / ServiceManager install). Wraps the Win32 service API; the supervision loop itself uses
@@ -364,7 +377,7 @@ nvenc = ["pf-encode/nvenc"]
 # (design/native-qsv-encoder.md). ⚠ Like `nvenc`: hand builds for Intel boxes need
 # `--features qsv` or the box has no QSV path.
 qsv = ["pf-encode/qsv"]
-# Raw Vulkan Video HEVC/AV1 encode on Linux (AMD/Intel) — real reference-frame-invalidation loss
+# Raw Vulkan Video H.264/HEVC/AV1 encode on Linux — real reference-frame-invalidation loss
 # recovery via explicit DPB reference slots (design/linux-vulkan-video-encode.md). OFF by default;
 # reuses pf-encode's `ash` bindings (no new dep). Runtime-gated further by PUNKTFUNK_VULKAN_ENCODE.
 vulkan-encode = ["pf-encode/vulkan-encode"]

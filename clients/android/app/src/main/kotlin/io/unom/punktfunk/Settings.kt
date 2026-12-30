@@ -135,6 +135,14 @@ data class Settings(
     /** Where the stream's sound plays: the cross-client `audio_output` ([AudioOutput]). */
     val audioOutput: AudioOutput = AudioOutput.CLIENT,
     /**
+     * "Low-latency audio": stereo plays on AAudio's MMAP output, past the system mixer. Off, it
+     * plays through the mixer, as surround always does: the way out for a device whose MMAP
+     * output stays silent. Native holds it for the whole process
+     * ([io.unom.punktfunk.kit.NativeBridge.nativeSetLowLatencyAudio]), so the console's sounds
+     * follow it too.
+     */
+    val lowLatencyAudio: Boolean = true,
+    /**
      * The screen a preset asks the host for, as the cross-client `host_screen` spells it: `only`,
      * `main`, `second` or `monitor:<connector>`. Empty is the pick on the host's card. Only a
      * preset sets it: no global value is stored ([SettingsFields.Field.global]).
@@ -317,11 +325,9 @@ data class Settings(
 
     /**
      * Render the pad's **built-in speaker**, over either link. Independent of [padHaptics] —
-     * the host sends the two as separate streams and either can play alone. Off by default: the
-     * speaker is a small, easily-startling loudspeaker in the user's hands, and unlike haptics it
-     * duplicates audio they are already hearing.
+     * the host sends the two as separate streams and either can play alone.
      */
-    val padSpeaker: Boolean = false,
+    val padSpeaker: Boolean = true,
 
     /**
      * How a physical mouse drives the host — the cross-client mouse model (see [MouseMode]).

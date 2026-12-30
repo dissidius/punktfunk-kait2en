@@ -101,6 +101,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
     public var bitrateKbps: Int?
     public var pyrowaveBpp: Double?
     public var renderScale: Double?
+    public var upscale: Bool?
     /// A `VideoFit` raw value.
     public var videoFit: String?
     /// `"this"` or `"all"`.
@@ -141,6 +142,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
     /// A `StatsVerbosity` raw value ("off"/"compact"/"normal"/"detailed") — the enum lives in
     /// PunktfunkKit, which this module must not depend on.
     public var statsVerbosity: String?
+    public var statsScalePct: Int?
     public var fullscreenWhileStreaming: Bool?
     // Presentation, video-format and modifier fields (design §3).
     public var enable444: Bool?
@@ -175,6 +177,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
         case bitrateKbps = "bitrate_kbps"
         case pyrowaveBpp = "pyrowave_bpp"
         case renderScale = "render_scale"
+        case upscale
         case videoFit = "video_fit"
         case screens
         case hostScreen = "host_screen"
@@ -197,6 +200,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
         case systemButtons = "system_buttons"
         case guideGesture = "guide_gesture"
         case statsVerbosity = "stats_verbosity"
+        case statsScalePct = "stats_scale_pct"
         case fullscreenWhileStreaming = "fullscreen_on_stream"
         case enable444 = "enable_444"
         case tenBitSdr = "ten_bit_sdr"
@@ -220,6 +224,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
         bitrateKbps = int(.bitrateKbps)
         pyrowaveBpp = dbl(.pyrowaveBpp)
         renderScale = dbl(.renderScale)
+        upscale = bool(.upscale)
         videoFit = str(.videoFit)
         screens = str(.screens)
         hostScreen = str(.hostScreen)
@@ -245,6 +250,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
         systemButtons = str(.systemButtons)
         guideGesture = str(.guideGesture)
         statsVerbosity = str(.statsVerbosity)
+        statsScalePct = int(.statsScalePct)
         fullscreenWhileStreaming = bool(.fullscreenWhileStreaming)
         enable444 = bool(.enable444)
         tenBitSdr = bool(.tenBitSdr)
@@ -270,6 +276,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
         try c.encodeIfPresent(bitrateKbps, forKey: AnyKey(Key.bitrateKbps.rawValue))
         try c.encodeIfPresent(pyrowaveBpp, forKey: AnyKey(Key.pyrowaveBpp.rawValue))
         try c.encodeIfPresent(renderScale, forKey: AnyKey(Key.renderScale.rawValue))
+        try c.encodeIfPresent(upscale, forKey: AnyKey(Key.upscale.rawValue))
         try c.encodeIfPresent(videoFit, forKey: AnyKey(Key.videoFit.rawValue))
         try c.encodeIfPresent(screens, forKey: AnyKey(Key.screens.rawValue))
         try c.encodeIfPresent(hostScreen, forKey: AnyKey(Key.hostScreen.rawValue))
@@ -293,6 +300,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
         try c.encodeIfPresent(systemButtons, forKey: AnyKey(Key.systemButtons.rawValue))
         try c.encodeIfPresent(guideGesture, forKey: AnyKey(Key.guideGesture.rawValue))
         try c.encodeIfPresent(statsVerbosity, forKey: AnyKey(Key.statsVerbosity.rawValue))
+        try c.encodeIfPresent(statsScalePct, forKey: AnyKey(Key.statsScalePct.rawValue))
         try c.encodeIfPresent(
             fullscreenWhileStreaming, forKey: AnyKey(Key.fullscreenWhileStreaming.rawValue))
         try c.encodeIfPresent(enable444, forKey: AnyKey(Key.enable444.rawValue))
@@ -334,6 +342,7 @@ public enum OverlayField {
         case "bitrate_kbps": overlay.bitrateKbps = nil
         case "pyrowave_bpp": overlay.pyrowaveBpp = nil
         case "render_scale": overlay.renderScale = nil
+        case "upscale": overlay.upscale = nil
         case "video_fit": overlay.videoFit = nil
         case "screens": overlay.screens = nil
         case "host_screen": overlay.hostScreen = nil
@@ -356,6 +365,7 @@ public enum OverlayField {
         case "system_buttons": overlay.systemButtons = nil
         case "guide_gesture": overlay.guideGesture = nil
         case "stats_verbosity": overlay.statsVerbosity = nil
+        case "stats_scale_pct": overlay.statsScalePct = nil
         case "fullscreen_on_stream": overlay.fullscreenWhileStreaming = nil
         case "enable_444": overlay.enable444 = nil
         case "ten_bit_sdr": overlay.tenBitSdr = nil
@@ -381,6 +391,7 @@ public enum OverlayField {
         case "bitrate_kbps": return o.bitrateKbps != nil
         case "pyrowave_bpp": return o.pyrowaveBpp != nil
         case "render_scale": return o.renderScale != nil
+        case "upscale": return o.upscale != nil
         case "video_fit": return o.videoFit != nil
         case "screens": return o.screens != nil
         case "host_screen": return o.hostScreen != nil
@@ -403,6 +414,7 @@ public enum OverlayField {
         case "system_buttons": return o.systemButtons != nil
         case "guide_gesture": return o.guideGesture != nil
         case "stats_verbosity": return o.statsVerbosity != nil
+        case "stats_scale_pct": return o.statsScalePct != nil
         case "fullscreen_on_stream": return o.fullscreenWhileStreaming != nil
         case "enable_444": return o.enable444 != nil
         case "ten_bit_sdr": return o.tenBitSdr != nil

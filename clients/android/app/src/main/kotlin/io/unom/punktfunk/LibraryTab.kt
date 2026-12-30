@@ -80,8 +80,9 @@ internal fun LibraryTab(
     val context = LocalContext.current
     val store = remember { KnownHostStore(context) }
     val presetStore = remember { PresetStore(context) }
-    // The fetch authenticates with the pinned identity, so only a paired host has a shelf.
-    val hosts = remember { store.all().filter { it.paired && it.fpHex.isNotEmpty() } }
+    // The fetch authenticates with the pinned identity at the host's address, so only a paired
+    // host without an invite has a shelf.
+    var hosts by remember { mutableStateOf(store.all().filter { it.answers }) }
     val shelves = remember(hosts) {
         hosts.flatMap { host -> listOf(Shelf(host)) + presetStore.pinsFor(host).map { Shelf(host, it) } }
     }
@@ -106,7 +107,7 @@ internal fun LibraryTab(
             // The laps wait while the app is away.
             lifecycle?.withStarted {}
             val up = withContext(Dispatchers.IO) {
-                hosts.map { host -> async { host.takeIf { services.answers(host, null, 1_500) } } }
+                hosts.map { host -> async { host.takeIf { services.answers(host, 1_500) } } }
                     .awaitAll().filterNotNull()
             }
             online = up.map { it.id }.toSet()
@@ -123,6 +124,7 @@ internal fun LibraryTab(
             pinnedPresetId = shelf.preset?.id,
             autoStream = autoStream,
             desktops = hosts.map { DesktopTile(it, it.id in online) },
+            onPaired = { hosts = store.all().filter { it.answers } },
             header = if (shelves.size > 1) {
                 {
                     ShelfChips(shelves, shelf.id) { picked ->

@@ -82,10 +82,18 @@ fn state() -> &'static Mutex<State> {
     })
 }
 
-/// `Instant` is too fat for one relaxed store on the input path.
+/// `Instant` is too fat for one relaxed store on the input path. Never 0, which
+/// [`LAST_INPUT_MS`] reads as no input yet.
 fn now_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+    1 + EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Seconds since a client last sent input, a stream's start counted as one. `None` before the
+/// first.
+pub(crate) fn last_input_s() -> Option<u64> {
+    let last = LAST_INPUT_MS.load(Ordering::Relaxed);
+    (last != 0).then(|| now_ms().saturating_sub(last) / 1000)
 }
 
 static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
@@ -114,12 +122,38 @@ fn input_lifts_veto(desk_uid: Option<u32>, own_uid: u32) -> bool {
     desk_uid.is_none_or(|uid| uid == own_uid)
 }
 
+/// How often client input renews the user activity it declares on macOS. Well under the
+/// shortest display-sleep setting (1 min), so a driven Mac never reads as idle.
+#[cfg(target_os = "macos")]
+const DECLARE_EVERY: Duration = Duration::from_secs(30);
+
+/// Whether client input at `now_ms` declares user activity again, stamping `last` when it does.
+/// `last` is zero until the first declaration.
+#[cfg(target_os = "macos")]
+fn declare_due(last: &AtomicU64, now_ms: u64) -> bool {
+    let at = last.load(Ordering::Relaxed);
+    let due = at == 0 || now_ms.saturating_sub(at) >= DECLARE_EVERY.as_millis() as u64;
+    if due {
+        last.store(now_ms.max(1), Ordering::Relaxed);
+    }
+    due
+}
+
 /// Stamp last client input. Releases a veto that input lifts, so an intentional Sleep is
-/// not refused by our own block.
+/// not refused by our own block. On macOS it also declares user activity, at most once per
+/// [`DECLARE_EVERY`]: the lock screen refuses the correct password while nobody is active.
 pub fn note_input() {
     #[cfg(test)]
     NOTED.set(NOTED.get() + 1);
-    LAST_INPUT_MS.store(now_ms(), Ordering::Relaxed);
+    let now = now_ms();
+    LAST_INPUT_MS.store(now, Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    {
+        static DECLARED_MS: AtomicU64 = AtomicU64::new(0);
+        if declare_due(&DECLARED_MS, now) {
+            pf_vdisplay::declare_user_activity();
+        }
+    }
     if VETOING.load(Ordering::Relaxed) {
         release("the client is sending input again — a deliberate suspend now reaches logind");
     }
@@ -585,6 +619,18 @@ mod tests {
         ] {
             assert_eq!(input_lifts_veto(desk, own), lifts, "{why}");
         }
+    }
+
+    /// The first input after a quiet spell declares at once; a stream of input renews it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn input_declares_a_user_once_per_interval() {
+        let (last, every) = (AtomicU64::new(0), DECLARE_EVERY.as_millis() as u64);
+        assert!(declare_due(&last, 0), "the first input declares");
+        assert!(!declare_due(&last, 5), "a burst declares once");
+        assert!(!declare_due(&last, every));
+        assert!(declare_due(&last, 1 + every));
+        assert!(declare_due(&last, 10 * every), "input after hours declares");
     }
 
     #[test]

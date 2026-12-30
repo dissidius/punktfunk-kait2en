@@ -1687,3 +1687,20 @@ an over-limit burst. Shell syntax and patch/digest checks passed.
 Target kernel compilation, firmware support and results remain
 pending. No new RPM build is needed. Do not set the B17 live flag
 with this module.
+
+## Build 26 staging (2026-12-30)
+
+Preserve Build 25 (7a9e015) on its development branch. Merge the
+upstream snapshot 422854fb0839 on a separate staging branch. The
+PSR V5 internal-panel regression passed on kernel 7.3.11; repeat
+the docked and undocked tests after the merge. Keep Intel as the
+primary encoder, AMD as automatic fallback, and T2 Sidecar opt-in.
+
+Build 25 Sidecar HEVC live telemetry showed low network egress, but
+the tester clarified that the reported quality difference may have
+been influenced by the Android bitrate overlay. Do not classify this
+as proven visual degradation or assume a hard encoder throughput
+limit. Keep the existing guarded Sidecar configuration for the sync.
+Perform a matched 1080p60, fixed 20 Mbps comparison with decoded
+quality, raw AU bytes, peak packet sizes, cadence, latency and skips.
+Report unavailable QP or quality measurements explicitly.

@@ -12,6 +12,9 @@ mod access;
 mod clipboard;
 mod connect;
 mod cursor;
+// It adopts file descriptors.
+#[cfg(unix)]
+mod files;
 mod input;
 mod launch;
 mod planes;
@@ -76,11 +79,11 @@ pub(crate) struct SessionHandle {
     audio: PlaneSlot<crate::audio::AudioPlayback>,
     #[cfg(target_os = "android")]
     mic: PlaneSlot<crate::mic::MicCapture>,
-    /// Tier-A DualSense pad audio (the 0xD1 plane), started by `nativeStartPadAudio` once Kotlin
-    /// has claimed the pad's audio interface and handed its descriptor over. Session-lifetime and
-    /// `Option` because a session may have no wired DualSense at all, which is the common case.
+    /// Tier-A DualSense pad audio (the 0xD1 plane), one renderer per wire pad, started by
+    /// `nativeStartPadAudio` once Kotlin has claimed the pad's audio interface and handed its
+    /// descriptor over. All empty in a session with no DualSense, which is the common case.
     #[cfg(target_os = "android")]
-    pub(crate) pad_audio: PlaneSlot<crate::pad_audio::PadAudio>,
+    pub(crate) pad_audio: [PlaneSlot<crate::pad_audio::PadAudio>; punktfunk_core::input::MAX_PADS],
     /// In-stream mic mute, set via `nativeSetMicMuted` and read per 10 ms frame by the mic's
     /// encode loop ([`crate::mic`]). Session-lifetime rather than per-[`crate::mic::MicCapture`]
     /// for the same reason the stats gate is: the mic stops and restarts across a surface
@@ -315,9 +318,23 @@ pub(crate) fn drain_frames<T>(
     }
 }
 
+/// The decoder is ready for the host's video: end the pause [`SessionHandle::start_drain`] asked
+/// for, if one runs. A video thread that `shutdown` ended says nothing. One that was stuck in a
+/// codec call can outlive the next drain's start.
+#[cfg(target_os = "android")]
+pub(crate) fn resume_video(client: &punktfunk_core::client::NativeClient, shutdown: &AtomicBool) {
+    if !shutdown.load(Ordering::SeqCst) {
+        let _ = client.set_video_paused(false);
+    }
+}
+
 impl SessionHandle {
-    /// Run the keep-alive AU drain ([`drain_frames`]), replacing any already running.
+    /// No decoder will show the video: ask the host to send none, and run the AU drain
+    /// ([`drain_frames`]) for what still comes, replacing any already running. A host that can't
+    /// pause sends on, so the drain is then what keeps the queue from standing. The next decoder
+    /// ends the pause ([`resume_video`]).
     pub(crate) fn start_drain(&self) {
+        let _ = self.client.set_video_paused(true);
         let client = self.client.clone();
         self.drain.replace(|| {
             let spawned = VideoThread::spawn("pf-video-drain", move |sd| {
@@ -333,10 +350,19 @@ impl SessionHandle {
         });
     }
 
-    /// Drop pad audio once and join its renderer before Kotlin closes the USB connection.
+    /// Wire pad `pad`'s place for a pad-audio renderer; `None` outside the wire's pad indices.
+    #[cfg(target_os = "android")]
+    pub(crate) fn pad_audio_slot(
+        &self,
+        pad: jni::sys::jint,
+    ) -> Option<&PlaneSlot<crate::pad_audio::PadAudio>> {
+        self.pad_audio.get(usize::try_from(pad).ok()?)
+    }
+
+    /// Drop every pad's audio and join the renderers before Kotlin closes the USB connections.
     #[cfg(target_os = "android")]
     pub(crate) fn stop_pad_audio(&self) {
-        self.pad_audio.stop();
+        self.pad_audio.iter().for_each(PlaneSlot::stop);
     }
 }
 

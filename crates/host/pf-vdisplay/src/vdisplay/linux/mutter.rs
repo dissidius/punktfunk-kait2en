@@ -29,6 +29,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
+#[path = "mutter/dark.rs"]
+pub(crate) mod dark;
+
 const BUS_RD: &str = "org.gnome.Mutter.RemoteDesktop";
 const BUS_SC: &str = "org.gnome.Mutter.ScreenCast";
 const BUS_DC: &str = "org.gnome.Mutter.DisplayConfig";
@@ -248,8 +251,7 @@ impl VirtualDisplay for MutterDisplay {
     /// `per-client-mode` keys on a mode only `create` has; the 0x0 peek finds none there.
     fn set_client_identity(&mut self, fingerprint: Option<[u8; 32]>) {
         self.client_fp = fingerprint;
-        let default = crate::policy::Identity::Shared;
-        self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
+        self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0));
     }
 
     fn client_identity(&self) -> Option<[u8; 32]> {
@@ -307,11 +309,7 @@ impl VirtualDisplay for MutterDisplay {
         let mode = screen.mode();
         // RecordVirtual owns EDID identity, so the slot never lands on
         // the monitor. The host keeps the screen's scale instead (`Screen::note`).
-        self.last_slot = crate::identity::resolve_slot(
-            self.client_fp,
-            (mode.width, mode.height),
-            crate::policy::Identity::Shared,
-        );
+        self.last_slot = crate::identity::resolve_slot(self.client_fp, (mode.width, mode.height));
         let made = (mode.width, mode.height);
         let remembered_scale = screen.scale(&crate::screen::Live::new(made, None));
         if let Some(scale) = remembered_scale {
@@ -473,6 +471,9 @@ fn session_thread(
         let inherited_headless = headless_opt_in() && !headless_group().members.is_empty();
         let want_config = first_in_group && topo_policy && !inherited_headless;
         let exclusive = matches!(topo, Topology::Exclusive);
+        if !exclusive {
+            dark::light();
+        }
         // Pre-virtual snapshot: the new connector is "present now, absent
         // then". Taken even when we will not touch topology (scale
         // tracking). Failure degrades to no-topology + no-scale persist.
@@ -490,9 +491,10 @@ fn session_thread(
             }
         };
 
-        // Read before the session exists: its input wakes the desk.
-        let dark = match &dc_pre {
-            Some((dc, _)) if want_config && exclusive => desk_asleep(dc).await,
+        // Read before the session exists: its input wakes the desk. Monitors kept dark for a
+        // lifted lock screen count: GNOME may have powered them on for an instant.
+        let asleep_now = match &dc_pre {
+            Some((dc, _)) if want_config && exclusive => dark::kept() || desk_asleep(dc).await,
             _ => false,
         };
         let mut asleep: Option<(u64, Vec<String>)> = None;
@@ -540,7 +542,7 @@ fn session_thread(
             match wait_virtual_connector(&dc, &pre, mode).await {
                 Ok((vconn, state)) => {
                     if want_config {
-                        if dark {
+                        if asleep_now {
                             asleep = Some(journal_asleep(&pre));
                         }
                         match make_virtual_primary(
@@ -554,11 +556,16 @@ fn session_thread(
                         )
                         .await
                         {
-                            Ok(()) => tracing::info!(
-                                exclusive,
-                                "mutter: virtual output set as the primary monitor (physicals {})",
-                                if exclusive { "disabled" } else { "kept" }
-                            ),
+                            Ok(()) => {
+                                if exclusive {
+                                    dark::leave_out(&dc, &pre).await;
+                                }
+                                tracing::info!(
+                                    exclusive,
+                                    "mutter: virtual output set as the primary monitor (physicals {})",
+                                    if exclusive { "disabled" } else { "kept" }
+                                )
+                            }
                             Err(e) => tracing::warn!(
                                 error = %format!("{e:#}"),
                                 "mutter: virtual output not made primary — streaming continues, but the desktop may render on the physical monitor"
@@ -572,9 +579,16 @@ fn session_thread(
                         match apply_virtual(&dc, mode, &state, &vconn, remembered_scale, what, build)
                             .await
                         {
-                            Ok(()) => tracing::info!(
-                                "mutter: further screen added at the end of the row, the rest kept"
-                            ),
+                            Ok(()) => {
+                                // Mutter lit the monitors for the new screen, and this layout
+                                // leaves them out again.
+                                if exclusive && dark::lit(&pre).is_empty() {
+                                    dark::leave_out(&dc, &pre).await;
+                                }
+                                tracing::info!(
+                                    "mutter: further screen added at the end of the row, the rest kept"
+                                )
+                            }
                             Err(e) => tracing::warn!(
                                 error = %format!("{e:#}"),
                                 "mutter: further screen left where Mutter put it — monitors the topology turned off may be lit"
@@ -2022,17 +2036,12 @@ fn virtual_scale(want: f64, width: u32, height: u32, supported: &[f64]) -> f64 {
             logical >= 1.0 && (logical - logical.round()).abs() < 1e-3
         })
     };
-    if let Some(scale) = supported
+    let listed: Vec<_> = supported
         .iter()
         .copied()
         .filter(|s| s.is_finite() && *s > 0.0 && integral(*s))
-        .min_by(|a, b| {
-            (a - want)
-                .abs()
-                .total_cmp(&(b - want).abs())
-                .then(a.total_cmp(b))
-        })
-    {
+        .collect();
+    if let Some(scale) = nearest_scale(&listed, want) {
         return scale;
     }
     let exact = snap_integral_scale(want, width, height);
@@ -2046,7 +2055,17 @@ fn virtual_scale(want: f64, width: u32, height: u32, supported: &[f64]) -> f64 {
         .unwrap_or(1.0)
 }
 
-/// Recover an exact ratio from a rounded desktop scale.
+/// The scale of `listed` nearest `want`, the smaller of two equally near: more room on the
+/// desktop. `listed` is a mode's supported scales as Mutter reports them, ascending.
+fn nearest_scale(listed: &[f64], want: f64) -> Option<f64> {
+    (listed.iter().copied())
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs()).then(a.total_cmp(b)))
+}
+
+/// The scale nearest `want` that gives the mode an integral logical size, for a mode whose
+/// scales Mutter does not list. Searches nearby logical widths that keep the aspect; `want`
+/// itself when none is near.
 pub(crate) fn snap_integral_scale(want: f64, width: u32, height: u32) -> f64 {
     if width == 0 || height == 0 || !want.is_finite() || want < 0.5 {
         return 1.0;
@@ -2464,9 +2483,9 @@ mod tests {
     }
 
     use super::{
-        keep_head_layout, output_value, pick_keep_mode, pick_virtual, scale_baseline,
-        shell_pins_modes, snap_integral_scale, tablet_settings, HashMap, LogicalMonitor, Mode,
-        MonitorInfo, OwnedValue, Value,
+        keep_head_layout, nearest_scale, output_value, pick_keep_mode, pick_virtual,
+        scale_baseline, shell_pins_modes, snap_integral_scale, tablet_settings, HashMap,
+        LogicalMonitor, Mode, MonitorInfo, OwnedValue, Value,
     };
 
     // (id, w, h, refresh, is_current, is_preferred)
@@ -2551,6 +2570,17 @@ mod tests {
             pick_keep_mode(pre, &state),
             Some(("s-100".to_string(), 3440, 1440))
         );
+    }
+
+    /// Mutter 51's lists: 1.5 divides neither 2560 nor 1440, 2.75 no side of 2622x1206.
+    #[test]
+    fn the_scale_applied_is_one_the_mode_lists() {
+        let qhd = [1.0, 1.25, 4.0 / 3.0, 5.0 / 3.0, 2.0, 2.5];
+        assert_eq!(nearest_scale(&qhd, 1.5), Some(4.0 / 3.0));
+        assert_eq!(nearest_scale(&qhd, 1.25), Some(1.25));
+        assert_eq!(nearest_scale(&[1.0, 1.5, 2.0], 2.75), Some(2.0));
+        assert_eq!(nearest_scale(&[], 1.5), None);
+        assert_eq!(nearest_scale(&[f64::NAN, 0.0], 1.5), None);
     }
 
     #[test]

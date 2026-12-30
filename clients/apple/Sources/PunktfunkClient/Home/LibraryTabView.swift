@@ -38,11 +38,13 @@ struct LibraryTabView: View {
     @ObservedObject var store: HostStore
     let onLaunch: (LibraryTarget, String) -> Void
     let onConnectShelf: (LibraryTarget) -> Void
-    /// Stream a saved host's desktop: the Desktops section.
+    /// Stream the desktop of a saved host other than the shelf's: the Desktops section.
     let onConnectHost: (StoredHost) -> Void
     let showHosts: () -> Void
     /// The shelf's wake offer (`LibraryView.wake`).
     var wake: ((StoredHost, @escaping () -> Void) -> Void)? = nil
+    /// The shelf's offer to pair again (`LibraryView.pair`).
+    var pair: ((StoredHost) -> Void)? = nil
     /// The search tab's query: this view is then the search tab over the remembered shelf, with
     /// no toolbar. nil for the Library tab.
     var search: Binding<String>?
@@ -111,7 +113,7 @@ struct LibraryTabView: View {
                     if let shelf {
                         library(shelf, query: query)
                             #if !os(tvOS)
-                            .toolbar { toolbar }
+                            .toolbar { toolbar(shelf) }
                             .modifier(InlineSearch(text: $query))
                             #endif
                             .onPreferenceChange(LibraryHidesFor.self) { hidesFor = $0 }
@@ -158,7 +160,7 @@ struct LibraryTabView: View {
             onConnect: { onConnectShelf(shelf) }, inTab: true, query: query,
             isSearch: search != nil, showHidden: hiddenPushed(shelf.id), reloadRequest: reloadRequest,
             onConnectHost: onConnectHost, tabHeader: filter(current: shelf, picked: picked),
-            animateIn: picked, wake: wake)
+            animateIn: picked, wake: wake, pair: pair)
         #if DEBUG
         view.shotPhase = shotPhase
         view.shotLayout = shotLayout
@@ -171,17 +173,18 @@ struct LibraryTabView: View {
     #if !os(tvOS)
     /// Sort/Group and Customize; a Mac adds Reload, where a touch screen pulls. A press while
     /// the shelf loads starts the load again.
-    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+    @ToolbarContentBuilder private func toolbar(_ shelf: LibraryTarget) -> some ToolbarContent {
+        let sortMenu = LibrarySortMenu(model: .shelf(for: shelf.host))
         #if os(macOS)
         ToolbarItemGroup {
-            LibrarySortMenu()
+            sortMenu
             customizeButton
             Button { reloadRequest += 1 } label: {
                 Label(L10n.libReload, systemImage: "arrow.clockwise")
             }
         }
         #else
-        ToolbarItem(placement: .primaryAction) { LibrarySortMenu() }
+        ToolbarItem(placement: .primaryAction) { sortMenu }
         ToolbarItem(placement: .primaryAction) { customizeButton }
         #endif
     }
@@ -219,13 +222,15 @@ struct LibraryTabView: View {
     #endif
 
     /// The host filter, when there is more than one shelf to pick. A pick forgets the shelf's
-    /// remembered title: that is for coming back from a stream, not for switching hosts.
+    /// remembered title and age limit: those are for coming back from a stream, not for
+    /// switching hosts.
     private func filter(current: LibraryTarget, picked: Bool) -> AnyView? {
         let all = shelves
         guard all.count > 1 else { return nil }
         return AnyView(ShelfFilter(shelves: all, current: current.id, picked: picked) { id in
             if let chosen = all.first(where: { $0.id == id }) {
                 LibraryScrollMemory.forget(hostID: chosen.host.id.uuidString)
+                LibraryShelfModel.shelf(for: chosen.host).agePick = ""
             }
             pickedID = id
             shelfID = id

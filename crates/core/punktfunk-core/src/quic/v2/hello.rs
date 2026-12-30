@@ -13,7 +13,7 @@ use super::features::FeatureSet;
 use super::field::*;
 use super::msg::{FieldValue, V2Message, PROFILE_ID_MAX};
 use super::registry as reg;
-use crate::config::{CompositorPref, FecConfig, FecScheme, GamepadPref, Mode};
+use crate::config::{CompositorPref, FecScheme, GamepadPref, Mode};
 use crate::crypto::MediaSuite;
 use crate::error::Result;
 use crate::quic::*;
@@ -99,6 +99,9 @@ pub struct ClientHello {
     /// [`reg::FEATURE_FRAME_REPORT`]; tag 42. A frame that took this much longer to arrive than
     /// to send proves nothing. `None` from a client that did not say.
     pub stamp_error_us: Option<u32>,
+    /// Take the asked profile over from the device that streams it; tag 43. The host that places
+    /// the profile reads it, any other host ignores it.
+    pub take_over: bool,
 }
 
 /// A device's offer of its ML-DSA-87 certificate as its pin: tag 37 the fingerprint, tags 38
@@ -244,6 +247,7 @@ impl V2Message for ClientHello {
             .when(self.stamp_error_us.is_some(), |f| {
                 f.u32(42, self.stamp_error_us.unwrap_or_default())
             })
+            .when(self.take_over, |f| f.u8(43, 1))
     }
 
     fn from_body(body: &[u8]) -> Result<Self> {
@@ -277,7 +281,7 @@ impl V2Message for ClientHello {
         let (mut screen_wish, mut exact_mhz, mut display_mm) = (None, 0, None);
         let (mut platform, mut rollover, mut monitor_mm) = (None, None, None);
         let (mut rollover_cert, mut rollover_sig, mut vr) = (Vec::new(), Vec::new(), None);
-        let mut stamp_error_us = None;
+        let (mut stamp_error_us, mut take_over) = (None, false);
         let mut seen = std::collections::HashSet::new();
         let mut r = FieldReader::new(body);
         while let Some((tag, v)) = r.next_field()? {
@@ -348,6 +352,7 @@ impl V2Message for ClientHello {
                 40 => monitor_mm = mm_of(v),
                 41 => vr = super::vr::VrHeadset::from_value(v),
                 42 => stamp_error_us = Some(u32_of(v)?),
+                43 => take_over = v.first() == Some(&1),
                 _ => {}
             }
         }
@@ -390,6 +395,7 @@ impl V2Message for ClientHello {
             rollover,
             vr,
             stamp_error_us,
+            take_over,
         })
     }
 }
@@ -712,34 +718,7 @@ impl V2Message for ServerHello {
     }
 
     fn from_body(body: &[u8]) -> Result<Self> {
-        let mut w = Welcome {
-            mode: Mode::default(),
-            fec: FecConfig {
-                scheme: FecScheme::Gf16,
-                fec_percent: 0,
-                max_data_per_block: 0,
-            },
-            shard_payload: 0,
-            frames: 0,
-            compositor: CompositorPref::Auto,
-            gamepad: GamepadPref::Auto,
-            bitrate_kbps: 0,
-            bit_depth: 8,
-            color: ColorInfo::SDR_BT709,
-            chroma_format: CHROMA_IDC_420,
-            audio_channels: 2,
-            codec: Codec::H265,
-            host_caps: 0,
-            mgmt_port: 0,
-            grants: GRANT_ALL,
-            expires_in_secs: 0,
-            audio_codec: AUDIO_CODEC_OPUS,
-            audio_rate_hz: crate::audio::SAMPLE_RATE_HZ,
-            audio_bits: crate::audio::pcm::BITS_16,
-            audio_frame_us: 0,
-            host_caps2: 0,
-            audio_layout: 0,
-        };
+        let mut w = Welcome::unstated();
         let (mut session_id, mut clock_origin_ns, mut suite) = (None, 0, None);
         let mut features = FeatureSet::default();
         let (mut profile, mut screen, mut picture, mut role) = (None, None, None, None);
@@ -837,6 +816,24 @@ impl V2Message for ServerHello {
     }
 }
 
+/// `client → host`, first frame of the control stream, in place of a [`ClientHello`]: the
+/// client asks for a pad session. The fields are a `ClientHello`'s, tag for tag; the host reads
+/// the device, its profile and its controller from them, and nothing about a picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PadHello(pub ClientHello);
+
+impl V2Message for PadHello {
+    const TYPE: u64 = reg::MSG_PAD_HELLO;
+
+    fn fields(&self) -> Fields {
+        self.0.fields()
+    }
+
+    fn from_body(body: &[u8]) -> Result<Self> {
+        ClientHello::from_body(body).map(PadHello)
+    }
+}
+
 /// `client → host`: reassembler and decoder exist; send the first frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ready {}
@@ -858,6 +855,7 @@ impl V2Message for Ready {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::FecConfig;
     use proptest::prelude::*;
 
     fn hello_strategy() -> impl Strategy<Value = Hello> {
@@ -1013,7 +1011,7 @@ mod tests {
         /// changes nothing.
         #[test]
         fn hellos_settle_after_one_trip(h in hello_strategy(), w in welcome_strategy()) {
-            let ch = ClientHello { hello: h, client_label: None, abr_features: 0, preset: None, link: LinkFacts::default(), probe_only: false, pyrowave_bpp_x100: 0, slices: 0, resume: None, suites: vec![], features: FeatureSet::default(), profile: None, access_only: false, screens: vec![], view: None, screen_wish: None, display_mm: None, monitor_mm: None, platform: None, rollover: None, vr: None, stamp_error_us: None };
+            let ch = ClientHello { hello: h, client_label: None, abr_features: 0, preset: None, link: LinkFacts::default(), probe_only: false, pyrowave_bpp_x100: 0, slices: 0, resume: None, suites: vec![], features: FeatureSet::default(), profile: None, access_only: false, screens: vec![], view: None, screen_wish: None, display_mm: None, monitor_mm: None, platform: None, rollover: None, vr: None, stamp_error_us: None, take_over: false };
             let once = ClientHello::from_body(&ch.fields().into_body()).unwrap();
             let twice = ClientHello::from_body(&once.fields().into_body()).unwrap();
             prop_assert_eq!(twice, once);
@@ -1237,6 +1235,26 @@ mod tests {
         assert_eq!(back.profile.as_deref(), Some("9a3f1c2b7e40"));
     }
 
+    /// An app that asks no takeover sends no tag 43 and no `FEATURE_TAKEN_OVER` of its own, so
+    /// its hello is byte for byte the one a build without them sends, and reads as no ask.
+    #[test]
+    fn a_hello_without_a_takeover_is_the_old_apps_hello() {
+        let mut ch = ClientHello::from_body(&Fields::new().into_body()).unwrap();
+        ch.profile = Some("9a3f1c2b7e40".into());
+        let old = ch.fields().into_body();
+        let back = ClientHello::from_body(&old).unwrap();
+        assert!(!back.take_over);
+        assert!(!back.features.has(reg::FEATURE_TAKEN_OVER));
+
+        ch.take_over = true;
+        let asking = ch.fields().into_body();
+        assert_eq!(
+            asking.strip_prefix(old.as_slice()),
+            Some(&Fields::new().u8(43, 1).into_body()[..])
+        );
+        assert!(ClientHello::from_body(&asking).unwrap().take_over);
+    }
+
     /// The screen echo rides `ServerHello` tag 28, after the profile: `0x00` for the session's
     /// own screen, else the connector. A host that says nothing, or an empty, oversized or
     /// control-character value, reads as no echo.
@@ -1390,6 +1408,22 @@ mod tests {
         assert_eq!(ServerHello::from_body(&sh).unwrap().session_id, [0; 16]);
     }
 
+    /// A pad hello carries a `ClientHello`'s fields under its own type. A reader that takes
+    /// only a `ClientHello` fails it, which is how a host that predates it answers.
+    #[test]
+    fn a_pad_hello_is_not_read_as_a_client_hello() {
+        use super::super::msg::decode;
+        let mut ch = ClientHello::from_body(&Fields::new().into_body()).unwrap();
+        ch.profile = Some("9a3f1c2b7e40".into());
+        ch.features = FeatureSet::default().with(reg::FEATURE_PROFILES);
+        let wire = PadHello(ch.clone()).encode_v2();
+        let (ty, body, _) = split_frame(&wire, reg::max_body).unwrap().unwrap();
+        assert_eq!(ty, reg::MSG_PAD_HELLO);
+        assert_eq!(decode::<PadHello>(ty, body).unwrap().0, ch);
+        assert!(decode::<ClientHello>(ty, body).is_err());
+        assert!(decode::<PadHello>(reg::MSG_CLIENT_HELLO, body).is_err());
+    }
+
     /// A tag sent twice fails either hello, whether this build knows the tag or not.
     #[test]
     fn a_repeated_tag_is_refused_by_both_hellos() {
@@ -1469,6 +1503,9 @@ mod tests {
         assert!(read(26, &[1]).access_only);
         assert!(!read(26, &[0]).access_only);
         assert!(!read(24, &[]).access_only);
+        assert!(read(43, &[1]).take_over);
+        assert!(!read(43, &[0]).take_over);
+        assert!(!read(24, &[]).take_over);
         assert_eq!(
             read(30, &[0x56, 5, 0, 0, 0, 3, 0, 0]).view,
             Some((1366, 768))
@@ -1497,6 +1534,18 @@ mod tests {
         ch.platform = Some("Not An Id".into());
         let back = ClientHello::from_body(&ch.fields().into_body()).unwrap();
         assert_eq!(back.platform, None);
+    }
+
+    #[test]
+    fn pyrowave_only_444_bit_survives_the_hello() {
+        use crate::quic::{CLIENT_CAP_PYROWAVE_ONLY_444, VIDEO_CAP_444};
+        let mut ch = ClientHello::from_body(&Fields::new().into_body()).unwrap();
+        assert_eq!(ch.hello.client_caps & CLIENT_CAP_PYROWAVE_ONLY_444, 0);
+        ch.hello.video_caps = VIDEO_CAP_444;
+        ch.hello.client_caps = CLIENT_CAP_PYROWAVE_ONLY_444;
+        let back = ClientHello::from_body(&ch.fields().into_body()).unwrap();
+        assert_eq!(back.hello.video_caps, VIDEO_CAP_444);
+        assert_eq!(back.hello.client_caps, CLIENT_CAP_PYROWAVE_ONLY_444);
     }
 
     #[test]
@@ -1551,6 +1600,7 @@ mod tests {
             platform: None,
             vr: None,
             stamp_error_us: None,
+            take_over: false,
         };
         // The bytes on the wire are pinned: a change here is a wire change.
         let frame: String = ch.encode_v2().iter().map(|b| format!("{b:02x}")).collect();

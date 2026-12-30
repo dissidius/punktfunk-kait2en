@@ -13,14 +13,17 @@ use pf_console_ui::{
 use punktfunk_core::config::{GamepadPref, Mode};
 
 use super::connect::{self, ConnectOutcome, Launch, Started};
-use super::pads::{resolve_kind, MenuPads};
+use super::cues::{speaker_gain, Cues};
+use super::keys::MenuKeys;
+use super::pads::{pad_id, resolve_kind, MenuPads};
 use super::{testrun, App, UiOutcome, SUSPENDED};
 use crate::core::model::GamepadType;
 use crate::core::perf::{ArtSnapshot, Perf};
 use crate::core::settings::ConsoleSettings;
-use crate::platform::{PadKind, PadSample};
+use crate::platform::{KeyMouse, PadKind, PadSample};
 use crate::service::{Browse, Client, Service};
 use crate::services::discovery::Discovery;
+use crate::services::join::{join_with_timeout, SHUTDOWN_JOIN_TIMEOUT};
 use crate::services::store::console::ConsoleStore;
 use crate::services::store::{self, StateWriter};
 
@@ -59,6 +62,7 @@ pub(super) fn run(
     let store = Arc::new(ConsoleStore::new(state, writer));
     let handles = ConsoleHandles::new();
     let client = Client {
+        device_name: app.title.name.into(),
         build: format!("{} {}", app.title.app, app.title.build),
         notices: app.title.notices,
         // The speed test's dial offers no video caps.
@@ -66,12 +70,14 @@ pub(super) fn run(
         browse: Discovery::start().map(|found| Box::new(found) as Box<dyn Browse>),
     };
     let mut service = Service::new(handles.clone(), store.clone(), app.identity.clone(), client);
+    service.pairings = app.pairings.clone();
     let caps = crate::core::caps::video_caps();
     let opts = ConsoleOptions {
         device: Device {
             platform: app.title.shell,
             name: app.title.name.into(),
-            code: pf_client_core::trust::device_code(&app.identity),
+            // Core reports it once a host holds a request.
+            code: None,
             // A tester names the build by its pins, so About shows them.
             version: app.title.build.clone(),
             system_keyboard: false,
@@ -83,14 +89,15 @@ pub(super) fn run(
             // The console reports no headroom figure; the display's HDR bit gates the row.
             hdr_no_headroom: false,
             screen: None,
-            // Hide for me is a profile's own list, and the profile picker is off here.
+            // `Service` answers no `SetHidden` or `FetchHidden`, so no title offers Hide for me.
             hides: false,
             ..Device::default()
         },
         store: Some(store.clone()),
         gpu_cache_bytes: pf_console_ui::DEFAULT_GPU_CACHE_BYTES,
-        profiles: false,
-        // No profile picker, so a locked profile is dialled as it stands.
+        // The host's profile picker: `Service` answers its list, picture, wake and pick.
+        profiles: true,
+        // `Service` has no password prompt, so a locked profile is dialled as it stands.
         prompts_unlock: false,
         languages: app.device.languages.clone(),
     };
@@ -128,6 +135,8 @@ pub(super) fn run(
         .context("console shell")?
         .with_fallback_fonts(&faces)
         .context("system fonts")?;
+    let (sounds, sounds_thread) = super::sounds::on_main(app.media.audio.clone());
+    console.play_sounds_on(sounds);
     tracing::info!(
         "console: built with {} system faces in {} ms",
         faces.len(),
@@ -155,7 +164,12 @@ pub(super) fn run(
 
     let mut perf = Perf::new();
     let mut menu_pads = MenuPads::new(app.title.face);
+    let mut menu_keys = MenuKeys::default();
+    let mut cues = Cues::new(app.media.audio.clone());
+    let speaker =
+        |pad: Option<&PadSample>| pad.map_or(0.0, |p| store.with(|s| speaker_gain(&s.settings, p)));
     let mut batch: Vec<PadSample> = Vec::new();
+    let mut keys: Vec<KeyMouse> = Vec::new();
     let mut infos: Vec<PadInfo> = Vec::new();
     let mut menu_out: Vec<MenuEvent> = Vec::new();
     let mut connect: Option<Started> = None;
@@ -175,21 +189,41 @@ pub(super) fn run(
         batch.clear();
         if let Some(pads) = app.pads.as_mut() {
             pads.poll(&mut batch);
+            pads.keys(&mut keys);
         }
         if let Some(scripted) = app.test_run.as_ref().and_then(testrun::TestRun::pad_sample) {
             batch.insert(0, scripted);
         }
         menu_out.clear();
-        if let Some(state) =
-            menu_pads.poll(&batch, service.pad_test(), Instant::now(), &mut menu_out)
-        {
+        if let Some(state) = menu_pads.poll(
+            &batch,
+            service.pad_test(),
+            service.tested_pad(),
+            Instant::now(),
+            &mut menu_out,
+        ) {
             handles.console.set_pad_test(state);
         }
         for ev in menu_out.drain(..) {
-            console.menu(ev, InputSource::Pad);
+            let feel = console.menu(ev, InputSource::Pad);
+            if let (Some(feel), Some(pads)) = (feel, app.pads.as_mut()) {
+                let pad = menu_pads.acted(&batch);
+                cues.play(pads.as_mut(), pad, &feel, speaker(pad), Instant::now());
+            }
+        }
+        for ev in keys.drain(..) {
+            menu_keys.step(ev, &mut console);
         }
 
         service.tick();
+
+        if let Some(pads) = app.pads.as_mut() {
+            while let Some(feel) = console.take_feel() {
+                let pad = menu_pads.acted(&batch);
+                cues.play(pads.as_mut(), pad, &feel, speaker(pad), Instant::now());
+            }
+            cues.tick(pads.as_mut(), Instant::now());
+        }
 
         while let Some(action) = console.take_action() {
             match action {
@@ -201,6 +235,7 @@ pub(super) fn run(
                     title,
                     preset,
                     profile,
+                    take_over,
                 } => {
                     if SUSPENDED.load(std::sync::atomic::Ordering::Relaxed) {
                         continue;
@@ -209,12 +244,14 @@ pub(super) fn run(
                         .as_deref()
                         .and_then(|id| service.game_overrides(&fp_hex, id));
                     let want = Launch {
+                        advert_pq: service.advertised_pq(&fp_hex),
                         addr,
                         port,
                         fp_hex,
                         launch,
                         preset,
                         profile,
+                        take_over,
                         overrides,
                     };
                     let what = format!("{title} on {}:{}", want.addr, want.port);
@@ -246,11 +283,7 @@ pub(super) fn run(
                 }
                 OverlayAction::Quit => {
                     tracing::info!("console: quit");
-                    break 'ui UiOutcome::Quit(connect::exit_plan(
-                        &service,
-                        &app.identity,
-                        streamed,
-                    ));
+                    break 'ui UiOutcome::Quit(connect::exit_plan(&service, streamed));
                 }
                 // No clipboard, no launcher files, and the stream shows by leaving this loop.
                 OverlayAction::ShowStream
@@ -261,6 +294,9 @@ pub(super) fn run(
             }
         }
 
+        if let Some(code) = connect.as_ref().and_then(|(h, ..)| h.take_pending()) {
+            console.session_phase(SessionPhase::AwaitingApproval(&code));
+        }
         if connect.as_ref().is_some_and(|(h, ..)| h.is_finished()) {
             let (handle, mut target, settings) = connect.take().expect("just checked");
             let (connected, pin) = handle.join();
@@ -307,6 +343,14 @@ pub(super) fn run(
             break 'ui done;
         }
     };
+    // The session opens the same outputs, so the menu's close first.
+    drop(console);
+    if let Some(pads) = app.pads.as_mut() {
+        cues.stop(pads.as_mut());
+    }
+    if let Some(thread) = sounds_thread {
+        join_with_timeout(thread, SHUTDOWN_JOIN_TIMEOUT, "menu sounds", || ());
+    }
 
     if let Some(report) = perf.finish(art_snapshot()) {
         tracing::info!("{}", report.line());
@@ -349,7 +393,7 @@ fn pad_infos(batch: &[PadSample], stored: GamepadType) -> impl Iterator<Item = P
         name: pad_label(std::slice::from_ref(s))
             .unwrap_or_else(pf_l10n::console::console_pad_fallback_name)
             .into(),
-        key: format!("slot{}", s.slot),
+        key: pad_id(s),
         pref: shown_kind(stored, std::slice::from_ref(s)).to_core(),
         steam_virtual: false,
         battery: None,
@@ -358,7 +402,7 @@ fn pad_infos(batch: &[PadSample], stored: GamepadType) -> impl Iterator<Item = P
         rumble: true,
         // No pad audio lane here.
         audio: false,
-        id: format!("slot{}", s.slot),
+        id: pad_id(s),
         // The system numbers its players by slot.
         number: Some(s.slot + 1),
         ..Default::default()

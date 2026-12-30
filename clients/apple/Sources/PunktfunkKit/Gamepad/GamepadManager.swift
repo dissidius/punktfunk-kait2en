@@ -52,7 +52,8 @@ public final class GamepadManager: ObservableObject {
         public var hasTouchpadAndMotion: Bool {
             kind == .dualSense || kind == .dualSenseEdge || kind == .dualShock4
         }
-        /// 0...1, nil when the controller doesn't report a battery (e.g. wired).
+        /// Above 0 to 1, nil when the controller has no battery or no reading. GameController's
+        /// level defaults to 0, and a DualSense at its emptiest reads 0.05.
         public let batteryLevel: Float?
         public let isCharging: Bool
         public let controller: GCController
@@ -64,7 +65,7 @@ public final class GamepadManager: ObservableObject {
     }
 
     /// Every detected controller, in connect order (Settings lists these).
-    @Published public private(set) var controllers: [DiscoveredController] = []
+    @Published public internal(set) var controllers: [DiscoveredController] = []
 
     /// The single "primary" controller, the most recently connected extended gamepad; nil when
     /// none qualifies. The Settings / launcher / menu UI and the
@@ -89,6 +90,15 @@ public final class GamepadManager: ObservableObject {
     var nextExternal: Int32 = -1
     /// When each numbered controller last reached the rules with a press.
     var pressedAt: [Int32: Date] = [:]
+    /// The rules' handle for the Steam Controller `Sc2MenuPad` reads, from its attach until it
+    /// leaves or a stream's capture claims it (`claimSc2Pad`).
+    var sc2Pad: Int32?
+    /// A person used that controller in this process, so it does not rest when it comes back.
+    var sc2Used = false
+    /// The Steam Controller whose claim is being declared to the host.
+    var sc2Claiming: Int32?
+    /// The card a claim took from each GameController twin, which takes it back afterwards.
+    var sc2Lent: [ObjectIdentifier: Int32] = [:]
     /// Streams running in this process. Numbers hold still while any does.
     var streams: Int { sides.streams.count }
     /// Every window's sides and the side each controller is on (`PadSides.swift`).
@@ -125,8 +135,8 @@ public final class GamepadManager: ObservableObject {
     /// re-render every observing screen for every report).
     @Published public private(set) var sc2MenuAttached = false
 
-    /// The system refuses this app Bluetooth, so the Steam Controller switch reveals nothing.
-    /// Re-read each time a Steam Controller link's radio changes state.
+    /// The system refuses this app Bluetooth, so no Steam Controller shows up on iOS, visionOS or
+    /// tvOS. Re-read each time a Steam Controller link's radio changes state.
     @Published public private(set) var bluetoothRefused = Sc2BleLink.accessRefused
 
     /// A controller the gamepad UI can be driven by: an extended GameController pad, or an SC2
@@ -171,8 +181,8 @@ public final class GamepadManager: ObservableObject {
         })
         opened = true
         #if !os(macOS)
-        // Both switches behind the menu pad live in UserDefaults and only this app writes them,
-        // so one notification covers a Settings toggle of either without a call site to forget.
+        // The switch behind the menu pad lives in UserDefaults and only this app writes it, so
+        // one notification covers it without a call site to forget.
         observers.append(NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -250,8 +260,8 @@ public final class GamepadManager: ObservableObject {
     /// the pad must beat its twin to the wire, or the host builds the twin as an Xbox pad first.
     private var steamController2HoldUntil = Date.distantPast
 
-    /// Hold every SC2 twin back for `seconds` (`Sc2Capture.holdTwins`). A twin the capture never
-    /// claims rejoins the ordinary path when the hold ends.
+    /// Hold every SC2 twin back for `seconds` (`Sc2Capture.holdTwins`). It keeps its card for the
+    /// claim. A twin the capture never claims rejoins the ordinary path when the hold ends.
     func holdSteamController2Twins(for seconds: TimeInterval) {
         steamController2HoldUntil = Date().addingTimeInterval(seconds)
         rebuild()
@@ -260,13 +270,21 @@ public final class GamepadManager: ObservableObject {
         }
     }
 
+    /// The Steam Controllers a capture is about to claim: until it does, or the hold ends, the
+    /// controllers numbered after them wait (`waitsForSc2`).
+    var awaitedSc2: [Int32] {
+        let held = steamController2HoldUntil > Date()
+            ? gestureClaimedTwins.compactMap { handles[$0] } + [sc2Pad].compactMap { $0 } : []
+        return held + [sc2Claiming].compactMap { $0 }
+    }
+
     /// Suppressed twins whose system gestures `reselect` holds; released when they rejoin.
     private var gestureClaimedTwins: Set<ObjectIdentifier> = []
 
     /// Whether a GameController device is the SC2 family's shadow. Keyed on the measured
     /// vendorName; GameController surfaced no Valve device before the SC2 family, so the prefix
     /// only matches hardware `Sc2Capture` captures.
-    private static func isSteamController2(_ c: GCController) -> Bool {
+    static func isSteamController2(_ c: GCController) -> Bool {
         (c.vendorName ?? "").hasPrefix("Steam Controller")
     }
 
@@ -291,11 +309,20 @@ public final class GamepadManager: ObservableObject {
         reselect()
     }
 
-    /// A spatial controller (one PlayStation VR2 Sense hand) has no gamepad profile and is not
-    /// forwarded. Its names and elements go to the log, which "Send logs to host" brings back.
+    /// One hand's controller, as a PlayStation VR2 Sense is on a Vision Pro. A VR stream takes it itself
+    /// (`SpatialSystem`), so it is never a gamepad, whatever profile it has.
+    private static func isSpatial(_ c: GCController) -> Bool {
+        #if os(visionOS)
+        c.productCategory == GCProductCategorySpatialController
+        #else
+        false
+        #endif
+    }
+
+    /// Its names and elements go to the log, which "Send logs to host" brings back.
     private static func noteSpatial(_ c: GCController) {
         #if os(visionOS)
-        guard c.productCategory == GCProductCategorySpatialController else { return }
+        guard isSpatial(c) else { return }
         let elements = c.physicalInputProfile.elements.keys.sorted().joined(separator: ",")
         let vendor = c.vendorName ?? "none", battery = c.battery?.batteryLevel ?? -1
         log.info("""
@@ -308,14 +335,12 @@ public final class GamepadManager: ObservableObject {
     private func reselect() {
         // Suppress at most as many twins as the capture actually holds. They cannot be matched to
         // their captured device from here, so the most recently connected ones are dropped, and a
-        // pad beyond the claim count keeps the ordinary path. A hold drops them all.
-        var remaining = steamController2HoldUntil > Date() ? Int.max : steamController2Claims
-        var suppressed: Set<ObjectIdentifier> = []
-        for entry in controllers.reversed() where remaining > 0 {
-            guard Self.isSteamController2(entry.controller) else { continue }
-            suppressed.insert(ObjectIdentifier(entry.controller))
-            remaining -= 1
-        }
+        // pad beyond the claim count keeps the ordinary path. A hold drops them all, and those
+        // still unclaimed keep their cards.
+        let twins = controllers.reversed().filter { Self.isSteamController2($0.controller) }
+        let unclaimed = steamController2HoldUntil > Date() ? twins.dropFirst(steamController2Claims) : []
+        let suppressed = Set((twins.prefix(steamController2Claims) + unclaimed)
+            .map { ObjectIdentifier($0.controller) })
         // The passthrough forwards a twin's Steam and share presses, so the OS must not act on
         // them too. `GamepadCapture` claims only forwarded pads; a suppressed twin is claimed here.
         for entry in controllers {
@@ -341,19 +366,33 @@ public final class GamepadManager: ObservableObject {
         }
         // The rules hear connects and drops before `forwarded` moves: @Published emits in
         // `willSet`, and the captures read `padIndex(for:)` from the board as it lands.
-        count(candidates)
+        count(candidates + unclaimed.filter(\.isExtended))
         forwarded = candidates
         syncLights()
     }
 
     // MARK: - Steam Controller 2 (menu)
 
-    /// The SC2 reader — see `Sc2MenuPad`. On iOS, visionOS and tvOS it lives as long as the
-    /// switches below say something could use it; on macOS only while the input test is up. Nil
-    /// otherwise, so the radio and its permission prompt cost nothing by default.
+    /// The SC2 reader — see `Sc2MenuPad`. On iOS, visionOS and tvOS it lives as long as
+    /// something could use it, and it is what asks for Bluetooth, at the first launch; on macOS
+    /// only while the input test is up.
     private var sc2Menu: Sc2MenuPad?
-    /// A streaming `Sc2Capture` holds the physical pad (`holdSc2Hardware`).
-    private var sc2HardwareHeld = false
+    /// The streaming `Sc2Capture` that holds the physical pad (`holdSc2Hardware`). Published
+    /// because the console's legend names its pad, and a hold can end with no claim to drop.
+    @Published private var sc2Hold: Sc2Hold?
+
+    struct Sc2Hold {
+        let side: UUID
+        /// The Steam Controller it has. Until the first claim, which can take over a second or
+        /// never come, it is the one the menus had. Nil with none, and in a window that was split
+        /// as the stream started: its sides claim no new controller.
+        var kind: PunktfunkConnection.GamepadType?
+
+        func kind(on side: UUID) -> PunktfunkConnection.GamepadType? {
+            side == self.side ? kind : nil
+        }
+    }
+
     #if os(macOS)
     /// The console's input test is up (`readSc2ForTest`).
     private var sc2TestWanted = false
@@ -363,15 +402,8 @@ public final class GamepadManager: ObservableObject {
     /// pad is delivering. Polled rather than published: see `sc2MenuAttached`.
     var sc2MenuState: Sc2Device.State? { sc2Menu?.snapshot }
 
-    /// Whether the active controller is GameController's twin of an SC2, which carries no grips
-    /// or trackpads. The input test then prefers `sc2MenuState`. Never true on iOS.
-    public var activeIsSteamController2: Bool {
-        active.map { Self.isSteamController2($0.controller) } ?? false
-    }
-
-    /// The console's input test is up (`true`) or gone. On macOS that is the reader's whole life,
-    /// and only with the SC2 passthrough switch on, the opt-in that pays for its prompts. iOS,
-    /// visionOS and tvOS already run theirs for the menus.
+    /// The console's input test is up (`true`) or gone. On macOS that is the reader's whole life.
+    /// iOS, visionOS and tvOS already run theirs for the menus.
     public func readSc2ForTest(_ on: Bool) {
         #if os(macOS)
         sc2TestWanted = on
@@ -386,8 +418,8 @@ public final class GamepadManager: ObservableObject {
     }
 
     /// The menu pad's kind for the console's Controllers card — a 2015 pad or an SC2 — nil on
-    /// macOS, and while no pad delivers. GameController never lists this device, so the card and
-    /// the legend's glyph family come from here alone.
+    /// macOS, and while no pad delivers. GameController never lists this device, so the card and,
+    /// until a stream captures it, the legend's glyph family come from here alone.
     public var sc2MenuKind: PunktfunkConnection.GamepadType? {
         #if !os(macOS)
         guard sc2MenuAttached, let pad = sc2Menu else { return nil }
@@ -397,42 +429,117 @@ public final class GamepadManager: ObservableObject {
         #endif
     }
 
-    /// A streaming `Sc2Capture` is taking the pad (`true`) or handing it back. Two readers of
-    /// one pad would double-feed it, so the reader stands down for the stream and re-acquires
-    /// after it.
-    func holdSc2Hardware(_ held: Bool) {
-        guard held != sc2HardwareHeld else { return }
-        sc2HardwareHeld = held
+    /// The streaming `Sc2Capture` on `side` is taking the pad, or (nil) handing it back. Two
+    /// readers of one pad would double-feed it, so the reader stands down for the stream and
+    /// re-acquires after it.
+    func holdSc2Hardware(for side: UUID?) {
+        guard side != sc2Hold?.side else { return }
+        if side == nil { dropSc2Pad() } // the stream never claimed it
+        let twin = controllers.contains { Self.isSteamController2($0.controller) }
+        let kind = sc2MenuKind ?? (twin ? .steamController2 : nil)
+        sc2Hold = side.map { Sc2Hold(side: $0, kind: sides.newcomersLand(on: $0) ? kind : nil) }
         syncSc2Menu()
     }
 
-    /// Start or stop the reader from what decides whether anything could use it: the SC2
-    /// passthrough opt-in, which is what pays for its prompts, then the gamepad UI switch (iOS,
-    /// visionOS, tvOS) or the input test (macOS), and `holdSc2Hardware`. Runs on every defaults
-    /// write, so it stays an idempotent compare.
+    /// The `Sc2Capture` that holds the hardware has claimed `count` pads and declared them.
+    /// `kind` is the type of one of them, nil with none.
+    func claimSc2(_ count: Int, kind: PunktfunkConnection.GamepadType?) {
+        sc2Hold?.kind = kind
+        steamController2Claims = count
+        guard sc2Claiming != nil else { return }
+        sc2Claiming = nil
+        publishNumbers() // the controllers numbered after it open now
+    }
+
+    /// The menus' Steam Controller joins the rules while it is attached and no stream runs, at
+    /// rest until its first press. A stream that captures it keeps the card for the claim.
+    func countSc2Pad() {
+        guard sc2Hold == nil else { return }
+        guard sc2MenuAttached, streams == 0, let kind = sc2MenuKind else { return dropSc2Pad() }
+        guard sc2Pad == nil else { return }
+        sc2Pad = connectExternal(key: Self.sc2Key(kind), atStart: !sc2Used)
+        publishNumbers()
+    }
+
+    private func dropSc2Pad() {
+        guard let pad = sc2Pad else { return }
+        sc2Pad = nil
+        releaseExternalPad(pad)
+        publishNumbers()
+    }
+
+    /// The remembered order knows a Steam Controller by its kind.
+    static func sc2Key(_ kind: PunktfunkConnection.GamepadType) -> String { "sc2:\(kind.rawValue)" }
+
+    /// A capture claims a Steam Controller of `kind`, which goes on under the card it has: the
+    /// one the menus read or, on a Mac, its GameController twin's. That twin closes its slot
+    /// first. With no card it joins the rules here. Its handle and wire index, nil when every
+    /// number is taken. The capture declares the pad, then calls `claimSc2`; at the end it lowers
+    /// that count before it releases the handle, so that the twin has its card back.
+    func claimSc2Pad(_ kind: PunktfunkConnection.GamepadType) -> (handle: Int32, index: UInt32)? {
+        let twin = controllers.last { Self.isSteamController2($0.controller) && handle(for: $0) != nil }
+        guard let pad = sc2Pad ?? twin.flatMap(handle(for:)) else {
+            return reserveExternalPad(key: Self.sc2Key(kind))
+        }
+        (sc2Claiming, sc2Used) = (pad, true)
+        if sc2Pad != nil {
+            sc2Pad = nil
+        } else if let twin {
+            sc2Lent[ObjectIdentifier(twin.controller)] = handles.removeValue(
+                forKey: ObjectIdentifier(twin.controller))
+            steamController2Claims += 1
+        }
+        // In use, like any claimed pad, though nobody pressed it in the menus.
+        guard let index = feed(["event": "pressed", "pad": pad, "in_game": false]).index(pad) else {
+            releaseExternalPad(pad)
+            return nil
+        }
+        return (pad, index)
+    }
+
+    /// The Steam Controller the stream on `side` captured, which closes the console's launch hold
+    /// over that stream. Until the first claim, the one the menus had.
+    public func capturedSc2Kind(on side: UUID) -> PunktfunkConnection.GamepadType? {
+        sc2Hold?.kind(on: side)
+    }
+
+    /// The card of the Steam Controller the menus read, while the rules count it.
+    public var sc2Card: PlayerBoard.Card? { sc2Pad.flatMap(board.card) }
+
+    /// A Bluetooth scan takes airtime from a stream, so while one runs the reader scans only for
+    /// a controller the menus already had. A controller paired with this device needs no scan.
+    func limitSc2Scan() { sc2Menu?.allowScan(streams == 0 || sc2MenuAttached) }
+
+    /// Start or stop the reader from what decides whether anything could use it: the gamepad UI
+    /// switch (iOS, visionOS, tvOS) or the input test (macOS), and `holdSc2Hardware`. Runs on
+    /// every defaults write, so it stays an idempotent compare.
     private func syncSc2Menu() {
-        let defaults = UserDefaults.standard
         #if os(macOS)
         let user = sc2TestWanted
         #else
         // `gamepadUIEnabled` defaults to ON, which `bool(forKey:)` alone cannot express.
-        let user = (defaults.object(forKey: DefaultsKey.gamepadUIEnabled) as? Bool) ?? true
+        let user = (UserDefaults.standard.object(forKey: DefaultsKey.gamepadUIEnabled) as? Bool) ?? true
         #endif
-        let wanted = defaults.bool(forKey: DefaultsKey.sc2Capture) && user && !sc2HardwareHeld
+        let wanted = user && sc2Hold == nil
         guard wanted != (sc2Menu != nil) else { return }
         guard wanted else {
             sc2Menu?.stop()
             sc2Menu = nil
             sc2MenuAttached = false
+            countSc2Pad()
             return
         }
         let pad = Sc2MenuPad()
         // A test reader is not a menu pad: it drives no menu.
         #if !os(macOS)
-        pad.onAttachChange = { [weak self] attached in self?.sc2MenuAttached = attached }
+        pad.onAttachChange = { [weak self] attached in
+            self?.sc2MenuAttached = attached
+            self?.countSc2Pad()
+        }
         #endif
-        pad.start()
         sc2Menu = pad
+        limitSc2Scan()
+        pad.start()
     }
 
     private static func describe(_ c: GCController, id: String) -> DiscoveredController {
@@ -442,11 +549,12 @@ public final class GamepadManager: ObservableObject {
         if kind == .xbox360, extended != nil, let named = padKind(name: c.vendorName ?? "") {
             kind = named
         }
+        let battery = inventsBattery(name: c.vendorName, kind: kind) ? nil : c.battery
         return DiscoveredController(
             id: id,
             name: c.vendorName ?? c.productCategory,
             productCategory: c.productCategory,
-            isExtended: extended != nil,
+            isExtended: extended != nil && !isSpatial(c),
             kind: kind,
             hasLight: c.light != nil,
             hasHaptics: c.haptics != nil,
@@ -457,9 +565,18 @@ public final class GamepadManager: ObservableObject {
             // GCDualSenseGamepad's triggers are GCDualSenseAdaptiveTrigger by declaration (the
             // Edge included); the DualShock 4 has none.
             hasAdaptiveTriggers: kind == .dualSense || kind == .dualSenseEdge,
-            batteryLevel: c.battery.flatMap { $0.batteryLevel >= 0 ? $0.batteryLevel : nil },
-            isCharging: c.battery?.batteryState == .charging,
+            batteryLevel: battery.flatMap { $0.batteryLevel > 0 ? $0.batteryLevel : nil },
+            isCharging: battery?.batteryState == .charging,
             controller: c)
+    }
+
+    /// A wired GameSir G8 has no battery. It poses as a DualSense and reports 100 %, then 5 % and
+    /// charging, which a real DualSense on a cable can report too, so its name decides. The G8+
+    /// with a battery poses as a DualShock 4.
+    nonisolated static func inventsBattery(
+        name: String?, kind: PunktfunkConnection.GamepadType
+    ) -> Bool {
+        name == "GameSir-G8" && kind == .dualSense
     }
 
     /// Resolve a physical controller's matching virtual-pad type from its GameController

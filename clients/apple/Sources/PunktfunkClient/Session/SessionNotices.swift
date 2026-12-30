@@ -40,6 +40,8 @@ struct SessionNotices {
     static let hintSeconds: UInt64 = 6
     /// How long a launch line stays up: long enough to read a sentence with its cause.
     static let launchSeconds: UInt64 = 10
+    /// How long a notice with buttons stays up: long enough to free the pointer and answer.
+    static let askSeconds: UInt64 = 20
 
     /// A pad whose motion this session cannot carry. The gyro otherwise just does nothing, and
     /// the fix is a settings change, so the hint names it.
@@ -47,8 +49,9 @@ struct SessionNotices {
     /// The "Steam Controller passing through" badge, the SC2 capture's only UI surface. A
     /// release drops it at once: it must never outlive the passthrough it announces.
     var sc2Captured = Flash<Bool>()
-    /// macOS refused the Steam Controller's open: it plays as a plain pad and types beside it.
-    var sc2Refused = Flash<Bool>()
+    /// macOS refused the Steam Controller, by the sentence that names the switch to turn on: it
+    /// plays as a plain pad and types beside it.
+    var sc2Refused = Flash<String>()
     /// How to leave, from stream start, unless the player turned it off.
     var exitHint = Flash<Bool>()
     /// macOS 26 on an adaptive-sync panel. Stays until the player answers it or the session
@@ -66,6 +69,14 @@ struct SessionNotices {
     var launch = Flash<String>()
     /// A shortcut armed a danger action; a second press within the flash fires it.
     var shortcutArm = Flash<ShortcutArm>()
+    /// How far the running file send is, as its line. Up for as long as a send runs.
+    var sending: String?
+    /// How a file send ended, or why none started.
+    var fileSend = Flash<String>()
+    /// The host whose copied files this Mac may not paste until macOS allows it.
+    var filesOff = Flash<String>()
+    /// `filesOff` was shown: once a session is enough.
+    var filesOffSaid = false
     /// The last launch line shown, so one verdict is raised once.
     var launchShown: String?
 
@@ -92,5 +103,7 @@ struct SessionNotices {
         accessWarning.clear()
         launch.clear()
         shortcutArm.clear()
+        fileSend.clear()
+        filesOff.clear()
     }
 }

@@ -1,7 +1,12 @@
 use super::*;
 use pf_client_core::presets::{PresetsFile, StreamPreset};
 use pf_console_ui::model::pinned_key;
+use punktfunk_core::input::gamepad as wire;
 use std::net::TcpListener;
+
+#[cfg(unix)]
+#[path = "../../../../crates/client/pf-client-core/tests/common/mod.rs"]
+mod common;
 
 /// A fingerprint of one repeated digit: readable, and distinct per digit.
 fn fp(c: char) -> String {
@@ -500,6 +505,8 @@ fn service_of(consoles: Vec<ConsoleHandles>) -> ServiceState {
         discovered: discovery::Adverts::default(),
         swept: Arc::default(),
         probe_inflight: Arc::default(),
+        power_asked: Arc::default(),
+        power_inflight: Arc::default(),
         last_probe: Some(Instant::now()),
         resweep: Arc::default(),
         rescan: None,
@@ -525,6 +532,10 @@ fn open_shelf(library: &LibraryShared, req: &RequestKey) {
         developer: None,
         year: None,
         genres: Vec::new(),
+        description: None,
+        players: None,
+        art: Default::default(),
+        age_ratings: Vec::new(),
         stats: None,
         running: false,
         endable: false,
@@ -667,6 +678,148 @@ fn a_library_fetch_a_newer_fetch_outlived_writes_nothing() {
             Vec::new(),
             a.clone(),
         )
+    });
+}
+
+/// A shelf this device is not paired for offers no Retry: the host refuses the same ask again.
+#[test]
+fn an_unpaired_shelf_offers_no_retry() {
+    let library = LibraryShared::default();
+    let svc = service(&library);
+    let req = RequestKey {
+        host: "10.0.0.3:9777".into(),
+        epoch: 1,
+    };
+    library.begin_for_test(&req);
+    // With no pin and no stream port nothing is dialled.
+    let worker = spawn_fetch(
+        library.clone(),
+        LOOPBACK.into(),
+        (0, 9),
+        svc.identity.clone(),
+        (String::new(), None),
+        Vec::new(),
+        req,
+    );
+    worker.expect("the worker starts").join().unwrap();
+    let LibraryPhase::Error { can_retry, .. } = library.shelf_for_test().0 else {
+        panic!("the shelf shows no error");
+    };
+    assert!(!can_retry);
+}
+
+/// A preset catalog this device can't read stays as it is: a save and a delete are refused, and
+/// the console says so.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_catalog_refuses_a_preset_edit() {
+    let test = "console::tests::an_unreadable_catalog_refuses_a_preset_edit";
+    common::in_scratch_home(test, "PF_SESSION_PRESETS_TEST_HOME", |home| {
+        let catalog = home.join("config/client-presets.json");
+        // A link to itself can't be read by any user, root included.
+        std::os::unix::fs::symlink(&catalog, &catalog).unwrap();
+        let mut svc = service(&LibraryShared::default());
+        let save = ConsoleCmd::SavePreset {
+            id: "p1".into(),
+            name: "Couch".into(),
+            overrides: serde_json::json!({}),
+        };
+        for edit in [save, ConsoleCmd::DeletePreset { id: "p1".into() }] {
+            svc.handle(0, edit);
+            assert_eq!(std::fs::read_link(&catalog).ok(), Some(catalog.clone()));
+            let why = PresetsFile::update(|_| ()).unwrap_err();
+            let said = pf_l10n::client::error_save_failed(format!("{why:#}"));
+            assert_eq!(notice(&svc.consoles[0].handles), serde_json::json!(said));
+        }
+    });
+}
+
+/// The notice the console shows next; reading it takes it.
+#[cfg(unix)]
+fn notice(handles: &ConsoleHandles) -> serde_json::Value {
+    slot(handles, "notice")
+}
+
+/// What the console's take-once slot `name` holds; reading it takes it, and every other's.
+#[cfg(unix)]
+fn slot(handles: &ConsoleHandles, name: &str) -> serde_json::Value {
+    let model = pf_console_ui::SnapshotStore::new(Default::default(), Vec::new());
+    let slots = pf_console_ui::bridge::slots_for_test(handles, &model, "", "");
+    serde_json::from_str(&slots[name]).unwrap()
+}
+
+/// Only the host knows which name it lists this device under, so no dial shows a code before the
+/// host reports one: a launch, a launch of a host known by its invite, or a request for access.
+#[cfg(unix)]
+#[test]
+fn no_dial_shows_a_code_the_host_did_not_report() {
+    let test = "console::tests::no_dial_shows_a_code_the_host_did_not_report";
+    common::in_scratch_home(test, "PF_SESSION_CODE_TEST_HOME", |_| {
+        let pq = [0xb1; 32];
+        let joined = trust::KnownHost {
+            invite: Some(Box::new(trust::HostInvite {
+                server: "a.example".into(),
+                code: [7; 20],
+                pq,
+                rejoin: Some([1; 16]),
+                ended: false,
+            })),
+            ..saved("Friend", "127.0.0.1", &format!("pq:{}", trust::hex(&pq)))
+        };
+        let plain = saved("Desk", "127.0.0.1", &fp('a'));
+        let rows = [&joined, &plain].map(|h| h.fp_hex.clone());
+        trust::KnownHosts::update(|known| known.hosts = vec![joined, plain]).unwrap();
+
+        let handles = ConsoleHandles::new();
+        let mut svc = service_of(vec![handles.clone()]);
+        let launcher = Launcher {
+            identity: svc.identity.clone(),
+            all_screens: false,
+            consoles: std::rc::Rc::new(std::cell::RefCell::new(vec![(
+                SideId::FIRST,
+                handles.console.clone(),
+            )])),
+        };
+        let launch = |fp_hex: &str| {
+            let action = OverlayAction::Launch {
+                addr: "127.0.0.1".into(),
+                port: 1,
+                fp_hex: fp_hex.into(),
+                launch: None,
+                title: String::new(),
+                preset: None,
+                profile: None,
+                take_over: false,
+            };
+            let mode = punktfunk_core::config::Mode {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                refresh_mhz: 0,
+            };
+            let (pads, soft) = (GamepadService::pumped(true).0, Arc::default());
+            match launcher.act(SideId::FIRST, action, &pads, mode, None, soft, None) {
+                ActionOutcome::Start(params) => params.join.is_some(),
+                _ => panic!("the launch started nothing"),
+            }
+        };
+        let none = serde_json::Value::Null;
+        assert!(launch(&rows[0]));
+        assert_eq!(slot(&handles, "device_code"), none);
+        assert!(!launch(&rows[1]));
+        assert_eq!(slot(&handles, "device_code"), none);
+        let ask = ConsoleCmd::RequestAccess {
+            addr: "127.0.0.1".into(),
+            port: 1,
+            fp_hex: fp('c'),
+            device_name: "Test".into(),
+            req: RequestKey {
+                host: fp('c'),
+                epoch: 1,
+            },
+        };
+        svc.handle(0, ask);
+        assert_eq!(slot(&handles, "device_code"), none);
     });
 }
 

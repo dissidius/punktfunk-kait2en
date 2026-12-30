@@ -30,14 +30,17 @@ pub fn open_video(resolved: &Resolved, params: OpenParams) -> Result<Box<dyn Enc
 
 /// Tie `inner` to a `pf_gpu` live-session record labelled `backend` — the label of the
 /// branch that opened, not re-derived (Vulkan Video falls back to VAAPI, and a dispatch mirror
-/// would report the wrong one). GPU identity is [`pf_gpu::selected_gpu`]; dropping the returned
-/// encoder ends the record. Public for encoders opened outside [`open_video`] (the Windows
-/// driver proxy).
-pub fn track_session(inner: Box<dyn Encoder>, backend: &'static str) -> Box<dyn Encoder> {
-    track_on(inner, backend, pf_gpu::selected_gpu().map(|s| s.info))
+/// would report the wrong one) on the GPU of `resolved`. Dropping the returned encoder ends the
+/// record. Public for encoders opened outside [`open_video`] (the Windows driver proxy).
+pub fn track_session(
+    resolved: &Resolved,
+    inner: Box<dyn Encoder>,
+    backend: &'static str,
+) -> Box<dyn Encoder> {
+    track_on(inner, backend, resolved.gpu_info())
 }
 
-/// [`track_session`] on `gpu`, the GPU the encoder opened on.
+/// [`track_session`] on `gpu`.
 fn track_on(
     inner: Box<dyn Encoder>,
     backend: &'static str,
@@ -132,6 +135,9 @@ impl Encoder for TrackedEncoder {
     fn can_submit(&self) -> bool {
         self.inner.can_submit()
     }
+    fn complete_at_submit(&self) -> bool {
+        self.inner.complete_at_submit()
+    }
     fn set_au_wake(&mut self, wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
         self.inner.set_au_wake(wake)
     }
@@ -153,6 +159,10 @@ impl Encoder for TrackedEncoder {
     fn poll_completion(&mut self) -> Result<Option<EncodeCompletion>> {
         self.inner.poll_completion()
     }
+
+    fn last_avg_qp(&self) -> Option<u32> {
+        self.inner.last_avg_qp()
+    }
     fn ready_event(&self) -> Option<isize> {
         self.inner.ready_event()
     }
@@ -164,6 +174,9 @@ impl Encoder for TrackedEncoder {
     }
     fn ready_aus(&mut self, deadline: std::time::Instant) -> Option<usize> {
         self.inner.ready_aus(deadline)
+    }
+    fn wire_index(&self) -> Option<u32> {
+        self.inner.wire_index()
     }
     fn telemetry(&self) -> Option<pf_frame::health::EncoderTelemetry> {
         self.inner.telemetry()
@@ -206,7 +219,7 @@ fn floored(params: OpenParams) -> OpenParams {
 }
 
 /// Open the platform encoder. The display label is the branch that opened
-/// (`nvenc`/`vaapi-native`/`vulkan`/`pyrowave`/`software`), including internal
+/// (`nvenc`/`vaapi-native`/`vulkan`/`pyrowave`/`videotoolbox`/`software`), including internal
 /// fallbacks (Vulkan Video → VAAPI). Feeds the mgmt live-session record.
 fn open_video_backend(
     resolved: &Resolved,

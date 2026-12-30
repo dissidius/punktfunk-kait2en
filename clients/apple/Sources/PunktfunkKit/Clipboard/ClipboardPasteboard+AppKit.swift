@@ -11,15 +11,25 @@ import Foundation
 typealias SystemPasteboard = AppKitPasteboard
 
 final class AppKitPasteboard: ClipboardPasteboard {
-    private let pb = NSPasteboard.general
+    private let pb: NSPasteboard
     private var activationObserver: NSObjectProtocol?
     /// The provider backing the offer currently on the pasteboard. AppKit also holds it until the
     /// promise is fulfilled or the pasteboard changes owner (macOS 27).
     private var provider: BlockingOfferProvider?
 
+    init(_ pb: NSPasteboard = .general) { self.pb = pb }
+
     var changeCount: Int { pb.changeCount }
 
     var typeIdentifiers: [String] { (pb.types ?? []).map(\.rawValue) }
+
+    let offersFiles = true
+
+    /// Reading the URL is what opens the sandbox for a file, so its path alone is no use.
+    var fileURLs: [URL] {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        return pb.readObjects(forClasses: [NSURL.self], options: options) as? [URL] ?? []
+    }
 
     /// Read one wire format, converting where macOS stores a different native type: `image/png` is
     /// served from a real `.png` entry when present, else converted from whatever image
@@ -43,11 +53,16 @@ final class AppKitPasteboard: ClipboardPasteboard {
     }
 
     func installLazy(utis: [String], fetch: @escaping ClipboardFetch) -> Int {
+        installFiles([], utis: utis, fetch: fetch)
+    }
+
+    func installFiles(_ urls: [URL], utis: [String], fetch: @escaping ClipboardFetch) -> Int {
         let provider = BlockingOfferProvider(fetch: fetch)
         let item = NSPasteboardItem()
         item.setDataProvider(provider, forTypes: utis.map { NSPasteboard.PasteboardType($0) })
+        if let first = urls.first { item.setString(first.absoluteString, forType: .fileURL) }
         pb.clearContents()
-        pb.writeObjects([item])
+        pb.writeObjects([item] + urls.dropFirst().map { $0 as NSURL })
         self.provider = provider
         return pb.changeCount
     }
@@ -92,8 +107,8 @@ final class AppKitPasteboard: ClipboardPasteboard {
 
 /// The lazy paste hook: AppKit calls `provideDataForType` only when a Mac app actually pastes; the
 /// fetch then blocks the calling thread, main for another app's paste, until the host's bytes
-/// arrive or `ClipboardSync.fetchTimeout` passes. On timeout or a dead session it provides
-/// nothing, so the paste inserts nothing rather than hanging.
+/// arrive or the sync ends the wait, after `ClipboardSync.blockedWait` at most. On timeout or a
+/// dead session it provides nothing, so the paste inserts nothing rather than hanging.
 private final class BlockingOfferProvider: NSObject, NSPasteboardItemDataProvider {
     private let fetch: ClipboardFetch
 
@@ -110,7 +125,7 @@ private final class BlockingOfferProvider: NSObject, NSPasteboardItemDataProvide
         fetch(wire) { box.settle($0) }
         // The fetch enforces its own deadline and always completes; this is only a backstop
         // against a lost completion wedging an AppKit thread forever.
-        guard let data = box.wait(timeout: ClipboardSync.fetchTimeout + 2) else { return }
+        guard let data = box.wait(timeout: ClipboardSync.blockedWait + 0.5) else { return }
         item.setData(data, forType: type)
     }
 }

@@ -35,6 +35,12 @@ listen.rs, pf-seats' model.rs and the host's gamestream/mod.rs, and the console 
 the plugin origin one above it. Each firewalld service, ufw profile and NixOS list opens exactly
 those, and packaging/platforms.json, the docs' table, states no other.
 
+Each git source in Cargo.lock has a hash in the Nix recipe's outputHashes. Without one, evaluating the
+flake clones that repository.
+
+KWin before 6.8 grants a client the interfaces of the first .desktop it finds whose Exec is the
+client's binary. So every .desktop that starts the host lists the ones the host's own grant does.
+
 Windows PowerShell 5.1 reads a script in the box's ANSI codepage, so the scripts an installer runs
 are ASCII. windows-host.yml's gate names them and runs on a push; this holds the same list on a
 pull request.
@@ -56,6 +62,7 @@ MATRIX = "packaging/linux/capabilities.txt"
 GATE = "scripts/ci/assert-cap-matrix.sh"
 SYSUSERS = "packaging/linux/punktfunk.sysusers"
 NIX_MODULE = "packaging/nix/nixos-module.nix"
+KWIN_GRANT = "packaging/linux/io.unom.punktfunk.host.desktop"
 # Recipes that install the sysusers file, by the text they must hold.
 GROUP_RECIPES = ["packaging/debian/build-deb.sh", "packaging/debian/build-client-deb.sh",
                  "packaging/rpm/punktfunk.spec", "packaging/arch/PKGBUILD",
@@ -135,11 +142,13 @@ UFW = "packaging/linux/punktfunk.ufw"
 PORT_HINTS = ["packaging/linux/post-install.sh"]
 # The port table the docs and the website render.
 PLATFORMS = "packaging/platforms.json"
+CARGO_LOCK = "Cargo.lock"
+NIX_PACKAGES = "packaging/nix/packages.nix"
 # Scripts that tell a moved management port from the default, by the default's number.
 MGMT_DEFAULT = ["packaging/linux/omarchy/punktfunk-omarchy", "scripts/steamdeck/lib.sh"]
 LOCALE_GATE = ".gitea/workflows/windows-host.yml"
 # What the checks read outside packaging/ and scripts/: packaging-lint.yml runs on each.
-INPUTS = [HOST_UPDATER, LISTEN, SEAT_MODEL, GAMESTREAM, PLATFORMS]
+INPUTS = [HOST_UPDATER, LISTEN, SEAT_MODEL, GAMESTREAM, PLATFORMS, CARGO_LOCK]
 UNITS = "packaging/linux/*.service"
 # Directories only root writes (punktfunk-seats.tmpfiles; pf-seats' env files are root's with a
 # read ACL). Their subdirectories hold seat accounts' files, so a unit's file sits directly in one.
@@ -617,6 +626,39 @@ def tree_ascii_errors():
     return errors + ascii_errors(files)
 
 
+DESKTOP_EXEC = re.compile(r'^Exec="?([^\s"]+)', re.M)
+KWIN_INTERFACES = re.compile(r"^X-KDE-Wayland-Interfaces=(.+)", re.M)
+
+
+def kwin_grant_errors(texts):
+    """[(path, error)] for each .desktop in `texts` ({path: text}) that starts the host without the
+    interfaces KWIN_GRANT lists."""
+    want = KWIN_INTERFACES.findall(texts[KWIN_GRANT])
+    return [(path, f"starts {HOST} without the X-KDE-Wayland-Interfaces line of {KWIN_GRANT}: KWin "
+                   "may read this file first and refuse every desktop stream")
+            for path, text in texts.items()
+            if path.endswith(".desktop")
+            and HOST in map(posixpath.basename, DESKTOP_EXEC.findall(text))
+            and (not want or KWIN_INTERFACES.findall(text) != want)]
+
+
+LOCK_GIT = re.compile(r'^source = "(git\+[^"]+)"', re.M)
+NIX_HASHED = re.compile(r'"(git\+[^"]+)"\s*=\s*"sha256-')
+
+
+def git_hash_errors(lock, nix):
+    """Cargo.lock's git sources against the recipe's outputHashes keys."""
+    locked, hashed = set(LOCK_GIT.findall(lock)), set(NIX_HASHED.findall(strip_comments(nix)))
+    errors = []
+    for source in sorted(locked - hashed):
+        url, rev = source.removeprefix("git+").split("#")
+        errors.append((NIX_PACKAGES, f"outputHashes has no \"{source}\": take the hash from `nix run "
+                                     f"nixpkgs#nix-prefetch-git -- --fetch-submodules --fetch-lfs --url "
+                                     f"{url.split('?')[0]} --rev {rev}`"))
+    return errors + [(NIX_PACKAGES, f"outputHashes has \"{source}\", which Cargo.lock does not")
+                     for source in sorted(hashed - locked)]
+
+
 def tree_errors():
     matrix = read_matrix(read(MATRIX))
     const = dict(GATE_CONST.findall(read(GATE)))
@@ -656,7 +698,9 @@ def tree_errors():
                              {os.path.relpath(f, ROOT): read(os.path.relpath(f, ROOT))
                               for p in RESTART_CALLERS
                               for f in sorted(glob.glob(os.path.join(ROOT, p)))})
-            + tree_port_errors() + tree_ascii_errors())
+            + tree_port_errors() + tree_ascii_errors()
+            + kwin_grant_errors(tracked("packaging", "scripts"))
+            + git_hash_errors(read(CARGO_LOCK), read(NIX_PACKAGES)))
 
 
 def check():
@@ -993,6 +1037,23 @@ sudo setcap cap_sys_nice=ep ${WORKER}
                        ("umlaut in Windows-1252", b"REM \xfc\r\n"),
                        ("byte order mark", b"\xef\xbb\xbfWrite-Output 'ok'\n")):
         expect(f"ascii: {name}", len(ascii_errors({"a.ps1": data, "b.ps1": b"ok\n"})), 1)
+    lock = 'source = "registry+https://x"\nsource = "git+https://x/a?rev=1#1f"\n' * 2
+    hashed = 'outputHashes = {\n  "git+https://x/a?rev=1#1f" =\n    "sha256-x=";\n};\n'
+    expect("git hashes agree", git_hash_errors(lock, hashed), [])
+    for name, nix_text, want in (("missing", "", 1), ("only in a comment", "# " + hashed.replace("\n", " "), 1),
+                                 ("stale", hashed.replace("1f", "2f"), 2)):
+        expect(f"git hash: {name}", len(git_hash_errors(lock, nix_text)), want)
+    grant = "[Desktop Entry]\nExec=/usr/bin/punktfunk-host\nX-KDE-Wayland-Interfaces=a,b\n"
+    opens = grant.replace("-host\n", "-host ctl x\n")
+    for name, own, other, want in (
+            ("same line", grant, opens, 0),
+            ("another binary", grant, "Exec=/usr/bin/punktfunk-tray --start-host\n", 0),
+            ("no line", grant, "Exec=/usr/bin/punktfunk-host ctl x\n", 1),
+            ("quoted", grant, 'Exec="/usr/bin/punktfunk-host" ctl x\n', 1),
+            ("only in a comment", grant, opens.replace("X-KDE", "# X-KDE"), 1),
+            ("fewer interfaces", grant, opens.replace("a,b", "a"), 1),
+            ("no grant at all", "Exec=/usr/bin/punktfunk-host\n", "", 1)):
+        expect(f"kwin grant: {name}", len(kwin_grant_errors({KWIN_GRANT: own, "a.desktop": other})), want)
     if fails:
         return 1
     print("check-packaging-policy self-test ok")

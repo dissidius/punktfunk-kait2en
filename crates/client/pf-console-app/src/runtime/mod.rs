@@ -7,12 +7,15 @@
 //! seams' capabilities.
 
 mod connect;
-mod hud;
+mod cues;
+mod keys;
 mod menu;
 mod motion;
 pub mod pads;
 mod rich;
 mod rumble;
+mod sounds;
+mod stats;
 mod stream;
 pub mod testrun;
 mod touch;
@@ -23,6 +26,7 @@ use std::time::Instant;
 use crate::platform::{
     Clocks, DeviceInfo, Display, Lifecycle, Pads, Platform, SocketCalls, SystemEvent, Title,
 };
+use crate::service::Pairings;
 use crate::services::power::ExitPlan;
 use crate::services::store;
 use crate::session::{self, Media};
@@ -35,6 +39,8 @@ pub(crate) struct App {
     pub lifecycle: Box<dyn Lifecycle>,
     pub media: Media,
     pub identity: (String, String),
+    /// Handed to every menu's service: a pairing can end during a stream.
+    pub pairings: Pairings,
     /// A scripted run from `test-run.json`, taken at start-up.
     pub test_run: Option<testrun::TestRun>,
     pub device: DeviceInfo,
@@ -243,6 +249,7 @@ pub fn run(platform: Platform) -> ! {
         lifecycle,
         media: Media { video, audio },
         identity: (String::new(), String::new()),
+        pairings: Pairings::default(),
         test_run,
         device,
         title,
@@ -250,8 +257,6 @@ pub fn run(platform: Platform) -> ! {
     let plan = match store::load_or_create_identity() {
         Ok(identity) => {
             app.identity = identity;
-            // Made here, before any worker reads it. A failure is logged; every dial stays on P-256.
-            let _ = store::pq_identity_or_log();
             app.lifecycle.hide_splash();
             alternate(&mut app)
         }

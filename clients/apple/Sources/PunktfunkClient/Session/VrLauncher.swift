@@ -2,16 +2,22 @@
 // which waits for the headset, shows the stream's window and ends it on every way out.
 
 #if os(macOS)
-import Foundation
 import PunktfunkKit
+import SwiftUI
 
 @MainActor
 enum VrLauncher {
     /// Dials with this Mac's identity and the host's pins, on the settings a normal connect with
     /// `preset` resolves; `VrDial.offer` says which of them a VR stream takes. A host a window
-    /// already streams is left alone: the host would end that stream for this one.
-    static func start(_ host: StoredHost, preset: PresetSelection) {
-        guard !SessionModel.isStreaming(host.id) else { return }
+    /// already streams is left alone: the host would end that stream for this one. So is every
+    /// host while this Mac is a controller for one. The first start on this Mac waits in `asking`
+    /// for the player's answer about gaze.
+    static func start(_ host: StoredHost, preset: PresetSelection, asking: Binding<VrGazeAsk?>) {
+        guard !SessionModel.isStreaming(host.id), SessionModel.controllerHost == nil else { return }
+        guard VrGazeConsent.isAsked() else {
+            asking.wrappedValue = VrGazeAsk { start(host, preset: preset, asking: asking) }
+            return
+        }
         let settings = EffectiveSettings.resolve(
             host: host, selection: preset, catalog: PresetStore.shared.catalog)
         let advanced = UserDefaults.standard.bool(forKey: DefaultsKey.advancedStats)
@@ -24,6 +30,7 @@ enum VrLauncher {
             tier: StatsVerbosity(rawValue: settings.statsVerbosity) ?? .normal,
             coreLines: { tier in
                 guard let connection = dialed.connection else { return [] }
+                connection.hudBattery(DeviceBattery.charge())
                 connection.hudDrain()
                 return connection.hudLines(tier: tier, advanced: advanced, facts: facts)
             },
@@ -33,11 +40,11 @@ enum VrLauncher {
                 VrStreamSession(
                     dial: { headset, width, height, rate in
                         // Blocking Keychain work on the first load; the dial runs off the main thread.
-                        let identity = (try? ClientIdentityStore.shared.load())?.identity
+                        let dial = try HostDial(host)
                         let connection = try VrDial.connect(
                             host: host, settings: settings, headset: headset,
-                            width: width, height: height, refreshMilliHz: rate, identity: identity,
-                            pq: ClientIdentityStore.pqTrust(for: host))
+                            width: width, height: height, refreshMilliHz: rate,
+                            identity: dial.identity, pq: dial.pq)
                         dialed.connection = connection
                         return connection
                     },

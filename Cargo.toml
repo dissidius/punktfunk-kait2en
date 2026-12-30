@@ -9,6 +9,9 @@ members = [
     "crates/core/pf-installer-fetch",
     "crates/core/pf-fluent",
     "crates/core/pf-video-codec",
+    "crates/core/pf-invite",
+    "crates/core/pf-filemount",
+    "crates/core/pf-power",
     "crates/codec/pf-bitstream",
     "crates/codec/pf-bitstream/vendor/cros-codecs",
     "crates/codec/pf-vkdecode",
@@ -16,6 +19,7 @@ members = [
     "crates/codec/pf-libva",
     "crates/codec/pf-v4l2",
     "crates/codec/pf-v4l2dec",
+    "crates/codec/pf-amcodec",
     "crates/codec/pf-dxvadec",
     "crates/codec/pyrowave-sys",
     "crates/codec/libvpl-sys",
@@ -25,6 +29,7 @@ members = [
     "crates/client/pf-presenter",
     "crates/client/pf-console-ui",
     "crates/client/pf-console-app",
+    "crates/client/subsecond-stub",
     "crates/client/pf-bluetooth",
     "crates/client/pf-psvr2",
     "crates/host/punktfunk-host",
@@ -67,6 +72,7 @@ members = [
     "crates/install/pf-update",
     "clients/probe",
     "clients/cli",
+    "clients/kodi",
     "clients/linux",
     "clients/session",
     "clients/windows",
@@ -118,6 +124,8 @@ rusty_enet = { path = "crates/host/vendor/rusty_enet" }
 # mdns-sd 0.22.0, patched: a daemon caches only the records it reads, its cache and timers are
 # capped, and every cached record expires. Its README.punktfunk.md lists the patches.
 mdns-sd = { path = "crates/core/vendor/mdns-sd" }
+# A stand-in for the hot-patcher `dioxus-core` depends on: no `dlopen`, `mmap` or `wasm-bindgen`.
+subsecond = { path = "crates/client/subsecond-stub" }
 
 [workspace.package]
 version = "0.49.0"
@@ -186,7 +194,7 @@ ash = "0.38"
 cros-codecs = { path = "crates/codec/pf-bitstream/vendor/cros-codecs" }
 # Managed emulators, for the host and the seat supervisor's box-wide installs. Pinned to a commit
 # until it is on crates.io.
-hermir = { git = "https://github.com/unom-io/hermir", rev = "3b32c2d82dd34ea511989252c69aa9ee93d6f1d8" }
+hermir = { git = "https://github.com/unom-io/hermir", rev = "eb27825ec4afd57be8738c6215ac7f8e61231ead" }
 
 # The `unsafe` discipline the `packaging/windows/drivers/*` crates also run, extended to the
 # workspace. `unsafe fn` marks a CONTRACT the caller must uphold; it is not a licence for the whole

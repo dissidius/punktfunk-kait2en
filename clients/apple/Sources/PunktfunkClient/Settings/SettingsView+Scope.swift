@@ -45,6 +45,9 @@ enum SettingsFields {
         .init(name: "render_scale", key: DefaultsKey.renderScale,
               overlay: \.renderScale, effective: \.renderScale)
     }
+    static var upscale: SettingsField<Bool> {
+        .init(name: "upscale", key: DefaultsKey.upscale, overlay: \.upscale, effective: \.upscale)
+    }
     static var videoFit: SettingsField<String> {
         .init(name: "video_fit", key: DefaultsKey.videoFit,
               overlay: \.videoFit, effective: \.videoFit)
@@ -144,6 +147,10 @@ enum SettingsFields {
         .init(name: "stats_verbosity", key: DefaultsKey.statsVerbosity,
               overlay: \.statsVerbosity, effective: \.statsVerbosity)
     }
+    static var statsScalePct: SettingsField<Int> {
+        .init(name: "stats_scale_pct", key: DefaultsKey.statsScalePct,
+              overlay: \.statsScalePct, effective: \.statsScalePct)
+    }
     static var fullscreenWhileStreaming: SettingsField<Bool> {
         .init(name: "fullscreen_on_stream", key: DefaultsKey.fullscreenWhileStreaming,
               overlay: \.fullscreenWhileStreaming, effective: \.fullscreenWhileStreaming)
@@ -198,6 +205,7 @@ extension SettingsView {
         base.bitrateKbps = bitrateKbps
         base.pyrowaveBpp = pyrowaveBpp
         base.renderScale = renderScale
+        base.upscale = upscale
         base.videoFit = videoFit
         base.screens = screens
         base.codec = codec
@@ -215,6 +223,7 @@ extension SettingsView {
         base.systemButtons = systemButtons
         base.guideGesture = guideGesture
         base.statsVerbosity = statsVerbosityRaw
+        base.statsScalePct = statsScalePct
         base.fullscreenWhileStreaming = fullscreenWhileStreaming
         base.presentPriority = presentPriority
         base.smoothBuffer = smoothBuffer
@@ -262,14 +271,12 @@ extension SettingsView {
     /// The layer the screen shows: Default settings once the edited preset left the catalog.
     var shownScope: SettingsScope { inPresetScope ? scope : .defaults }
 
-    /// The resolution row's tri-state, written as one act: a single control drives width, height
-    /// and (where it exists) match-window, so all of them move together and one reset clears all
-    /// three.
-    func setResolution(width newWidth: Int? = nil, height newHeight: Int? = nil,
-                       matchWindow newMatch: Bool? = nil) {
-        if let newWidth { scoped(SettingsFields.width).wrappedValue = newWidth }
-        if let newHeight { scoped(SettingsFields.height).wrappedValue = newHeight }
-        if let newMatch { scoped(SettingsFields.matchWindow).wrappedValue = newMatch }
+    /// Write a picked size, with Match window off beside it: a preset's size then streams
+    /// whatever the defaults say. One reset clears all three.
+    func setResolution(width: Int, height: Int) {
+        scoped(SettingsFields.width).wrappedValue = width
+        scoped(SettingsFields.height).wrappedValue = height
+        scoped(SettingsFields.matchWindow).wrappedValue = false
     }
 
     // MARK: - Override markers + per-row reset
@@ -536,9 +543,8 @@ extension SettingsView {
             .sheet(item: $presetDraft) { draft in
                 PresetEditorSheet(draft: draft) { scope = $0 }
             }
-            // Deleting warns with what it changes (§6): bound hosts fall back to Default settings
-            // and pinned cards disappear. Neither is an error, but neither should be a surprise —
-            // so the counts are in the question, not discovered afterwards.
+            // Deleting warns with what it changes (§6): bound hosts fall back to Default settings,
+            // pinned cards disappear and games fall back to their host's settings.
             .alert(
                 L10n.presetDeleteNamedTitle(name: presetPendingDelete?.name ?? ""),
                 isPresented: presetDeletePresented,
@@ -561,13 +567,15 @@ extension SettingsView {
             set: { if !$0 { presetPendingDelete = nil } })
     }
 
+    /// The hosts, cards and games a delete changes, one sentence each.
     private func deleteWarning(for preset: StreamPreset) -> String {
-        let (bound, pinned) = presets.usage(of: preset.id)
+        let (bound, pinned, games) = presets.usage(of: preset.id)
         var parts: [String] = []
         if bound > 0 { parts.append(L10n.presetDeleteHosts(count: bound)) }
         if pinned > 0 { parts.append(L10n.presetDeleteCards(count: pinned)) }
-        guard !parts.isEmpty else { return String(localized: L10n.presetDeleteUnused) }
-        return parts.joined(separator: " ")
+        if games > 0 { parts.append(L10n.presetDeleteGames(count: games)) }
+        return parts.isEmpty
+            ? String(localized: L10n.presetDeleteUnused) : parts.joined(separator: " ")
     }
 
     /// Switching scope is a plain state change: the rows read the other layer, so there is
@@ -627,7 +635,7 @@ struct HostScreenPicker: View {
             #endif
         }
         .onAppear {
-            hosts = PresetStore.savedHosts().filter { $0.pinnedSHA256 != nil }
+            hosts = PresetStore.savedHosts().filter(\.hasLibrary)
             hosts.forEach { screens.refresh($0) }
         }
     }

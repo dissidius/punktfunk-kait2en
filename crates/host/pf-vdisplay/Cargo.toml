@@ -47,6 +47,10 @@ hex = "0.4"
 # dependency closure through this crate is unchanged.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# A bus-less connection pair with a stand-in for Mutter's DisplayConfig (`linux/mutter/dark.rs`).
+zbus = { version = "5", default-features = false, features = ["tokio", "p2p"] }
+
 # Runs its own AppKit loop on the main thread, so it brings its own `main`.
 [[test]]
 name = "macos_displays"
@@ -63,7 +67,7 @@ pf-gpu = { path = "../pf-gpu" }
 # The Mutter backend drives D-Bus RemoteDesktop + ScreenCast.RecordVirtual via ashpd on a tokio
 # runtime; the gamescope restore worker + portal handshakes use tokio too.
 ashpd = { version = "0.13", features = ["screencast", "remote_desktop"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time"] }
 futures-util = "0.3"
 # KWin virtual-output creation via the privileged `zkde_screencast_unstable_v1` protocol (vendored in
 # `protocols/`); the generated interface tables reference `wayland-backend`.
@@ -79,8 +83,9 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # `ext-idle-notify-v1`, for the wake watch.
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 # The memfd behind the copy `render_request` sends, and the account behind an X socket
-# (`session::x11_live_at`). Already in the host's closure, `net` included, through pf-seats.
-rustix = { version = "1", features = ["fs", "net"] }
+# (`session::x11_live_at`), and the kill of a Steam the host started on a kept gamescope.
+# Already in the host's closure, `net` and `process` included, through pf-seats.
+rustix = { version = "1", features = ["fs", "net", "process"] }
 # The gamescope bare-spawn splash client (gamescope/splash.rs): pure-Rust X11 core protocol (the
 # same no-libxcb-link stance as pf-capture's XFixes cursor source), no extension features needed.
 x11rb = { version = "0.14", default-features = false }

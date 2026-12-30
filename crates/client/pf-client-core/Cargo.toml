@@ -27,6 +27,8 @@ repository.workspace = true
 # refusals and power actions a host names by id, and the console's held line for the player
 # table. No dependencies of its own.
 pf-l10n = { path = "../../../l10n", features = ["client", "console", "host"] }
+# The code in an invite link. The bare crate has no dependencies.
+pf-invite = { path = "../../core/pf-invite" }
 # Every client words core's mute notices; the target tables below pick the other features.
 punktfunk-core = { path = "../../core/punktfunk-core", features = ["l10n"] }
 
@@ -38,6 +40,8 @@ anyhow = "1"
 tracing = "0.1"
 # `presets` mints preset ids and host-record uuids.
 rand = "0.10"
+# The `menu-sounds` feature's decoder. Core's `quic` already builds this libopus.
+opus = { version = "0.4", optional = true }
 # The `fetch` feature, as the Linux/Windows table below declares it.
 ureq = { workspace = true, optional = true, features = ["gzip"] }
 rustls = { workspace = true, optional = true, features = ["logging", "tls12"] }
@@ -112,6 +116,10 @@ sdl3 = { version = "0.23", features = ["hidapi"], optional = true }
 zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"], optional = true }
 # `fence`: the pump waits a decode's sync_file before it hands the picture on.
 pf-dmabuf = { path = "../../core/pf-dmabuf", optional = true }
+# `clipboard`: the folder the host's copied files show in, and the runtime its reads run on.
+# Core's `quic` already resolves tokio for this crate.
+pf-filemount = { path = "../../core/pf-filemount", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "time"], optional = true }
 # The gamescope overlay watcher (`overlay_focus`): read two CARDINAL properties off a
 # gamescope root window and block on PropertyNotify. `default-features = false` keeps the
 # pure-Rust `RustConnection` — no libxcb link, so no new C dependency on any client package
@@ -121,6 +129,8 @@ x11rb = { version = "0.14", default-features = false, optional = true }
 # `overlay_focus` dials gamescope's abstract X socket with a deadline: std's connect has none,
 # and a listener that never accepts (a desktop's idle Xwayland socket) would park the watcher.
 socket2 = { version = "0.6", optional = true }
+# Echo off and the wait for a key in the Linux profile-unlock prompt.
+rustix = { version = "1", features = ["event", "process", "termios"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # The client's own update: download, hash and Authenticode check of its installer
@@ -163,6 +173,11 @@ tracing-subscriber = { version = "0.3" }
 # `tests/wake_wait.rs` stands a QUIC endpoint up on loopback, which needs a runtime to live in.
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Real PTY tests for `unlock_prompt`: echo off, Ctrl-C restore, non-TTY fallback.
+rustix = { version = "1", features = ["fs", "pty", "termios"] }
+tempfile = "3"
+
 # The mDNS browse (`discovery`), which Android and the PS5 take without `desktop`.
 [target.'cfg(any(target_os = "linux", windows, target_os = "android", all(target_os = "freebsd", target_vendor = "sie"), target_os = "horizon"))'.dependencies]
 mdns-sd = { version = "0.22", optional = true }
@@ -183,13 +198,16 @@ async-channel = { version = "2.3", optional = true }
 # `features = ["desktop"]` (clients/cli, clients/linux, clients/session, clients/windows,
 # crates/client/pf-presenter). One that wants the portable half does not name `desktop`.
 default = ["desktop", "pyrowave"]
+# `menu_sound::player`: the reader and the mixer of the console's sound fonts. The fonts are in
+# the binary only where it calls `embedded` (6 MB).
+menu-sounds = ["dep:opus"]
 desktop = [
-    "fetch", "pf-update-check/verify",
+    "menu-sounds", "fetch", "pf-update-check/verify",
     "dep:pf-client-video", "pf-client-video/desktop", "dep:async-channel",
     "dep:libc", "dep:opus", "discovery",
     "dep:tracing-subscriber", "dep:tracing-log",
-    "dep:pipewire", "dep:sdl3", "dep:zbus", "dep:x11rb", "dep:socket2",
-    "dep:pf-dmabuf",
+    "dep:pipewire", "dep:sdl3", "dep:zbus", "dep:x11rb", "dep:socket2", "dep:rustix",
+    "dep:pf-dmabuf", "dep:pf-filemount", "dep:tokio",
     "dep:wasapi", "dep:winreg", "dep:windows", "d3d11va", "dep:pf-installer-fetch",
 ]
 # `fetch` is the host's management API over pinned HTTPS (library, profiles, host actions,

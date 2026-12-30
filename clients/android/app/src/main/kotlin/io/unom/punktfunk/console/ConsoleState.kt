@@ -2,6 +2,8 @@ package io.unom.punktfunk.console
 
 import io.unom.punktfunk.HostServices
 import io.unom.punktfunk.Settings
+import io.unom.punktfunk.kit.Feel
+import io.unom.punktfunk.kit.security.HostPins
 import io.unom.punktfunk.models.ActiveSession
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CoroutineScope
@@ -41,7 +43,7 @@ internal class ConsoleState {
     var onSettingsChange: ((Settings) -> Unit)? = null
     var onQuit: (() -> Unit)? = null
     var onPadAction: ((org.json.JSONObject) -> Unit)? = null
-    var onPulse: ((String) -> Unit)? = null
+    var onFeel: ((Feel) -> Unit)? = null
 
     /** The console's focus, in words, whenever it changes — the shell speaks it to TalkBack. */
     var onAnnounce: ((String) -> Unit)? = null
@@ -63,7 +65,10 @@ internal class ConsoleState {
      */
     var pendingSession: ActiveSession? = null
 
-    /** The driving pad's reading while the console's input test is on (`ConsoleCmd::PadTest`). */
+    /** The pad session the console asked for last, until its job ends. */
+    var padSession: ConsolePad? = null
+
+    /** The input test's reading while it is on (`ConsoleCmd::PadTest`). */
     var padTest: PadTestReading? = null
 
     /** The link [SkiaConsole.ensure] routed: [SkiaConsole.handleDeepLink] skips it once. */
@@ -75,6 +80,12 @@ internal class ConsoleState {
     /** Command batches the console raised before the first identity load ended; null once it has. */
     var heldCmds: MutableList<JSONArray>? = mutableListOf()
 
-    /** This device's code has reached the console. */
-    var codeSent = false
+    /** The access request in flight: its command's `req` and what a `CancelPair` under it trips. */
+    var accessRequest: Pair<String, HostServices.Ticket>? = null
+
+    /**
+     * The pins of the last link that opened Pair for a host with no saved record. That screen's
+     * `RequestAccess` carries the P-256 one alone.
+     */
+    var linkPins: HostPins? = null
 }

@@ -15,8 +15,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 tracing-appender = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-punktfunk-core = { path = "../../core/punktfunk-core", features = ["quic", "ureq-tls"] }
-pf-client-core = { path = "../pf-client-core", default-features = false, features = ["fetch"] }
+punktfunk-core = { path = "../../core/punktfunk-core", features = ["quic", "ureq-tls", "l10n"] }
+pf-client-core = { path = "../pf-client-core", default-features = false, features = ["fetch", "menu-sounds"] }
 pf-console-ui = { path = "../pf-console-ui", default-features = false }
 pf-l10n = { path = "../../../l10n", features = ["client", "console", "host"] }
 # A cover on a public address, and the log upload. Every other request to a host is
@@ -37,6 +37,8 @@ skia-safe = { version = "0.158", features = ["textlayout"] }
 pf-l10n = { path = "../../../l10n", features = ["pseudo"] }
 # The tests' host answers over TLS.
 rustls = { workspace = true }
+# The tests' host answers a QUIC handshake.
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

@@ -150,6 +150,16 @@ public extension StoredHost {
         }
         return (first, rest)
     }
+
+    /// Where a host is asked beside a dial of its address: there first, as a dial whose address
+    /// answers is not left for another one, then at every other of `probeOrder`. Empty for one
+    /// asked nowhere else.
+    func asksBesideDial(advert: HostEndpoint?) -> [HostEndpoint] {
+        let here = HostEndpoint(address: address, port: port)
+        let order = probeOrder(advert: advert)
+        let others = (order.first + order.rest).filter { $0 != here }
+        return others.isEmpty ? [] : [here] + others
+    }
 }
 
 public extension Array where Element == StoredHost {
@@ -163,9 +173,9 @@ public extension Array where Element == StoredHost {
     @discardableResult
     mutating func foldUnpinned(into pin: Data, address: String, port: UInt16) -> Bool {
         guard holder(of: pin) != nil else { return false }
-        let retired = filter { $0.pinnedSHA256 == nil && $0.address == address && $0.port == port }
+        let retired = filter { $0.pinnedSHA256 == nil && $0.isAt(address, port) }
         guard !retired.isEmpty else { return false }
-        removeAll { $0.pinnedSHA256 == nil && $0.address == address && $0.port == port }
+        removeAll { $0.pinnedSHA256 == nil && $0.isAt(address, port) }
         if let kept = holder(of: pin) {
             for old in retired { self[kept].absorb(old) }
         }
@@ -194,19 +204,21 @@ public extension Array where Element == StoredHost {
     /// A pairing or a trust decision at the record `id` ended with `fingerprint`. Another
     /// record that already holds that pin is the same host: it moves to where the pairing ran,
     /// unless it keeps its address, and the record `id` folds into it. Else the record `id`
-    /// takes the pin. The id of the record that now holds it; nil when `id` names no record.
+    /// takes the pin. `pqPin` nil: the connect ran on the ML-DSA-87 pin the host's record has,
+    /// which stays. The id of the record that now holds it; nil when `id` names no record.
     mutating func pin(_ id: UUID, fingerprint: Data, pqPin: PQPin?) -> UUID? {
         guard let paired = firstIndex(where: { $0.id == id }) else { return nil }
         guard firstIndex(where: { $0.pinnedSHA256 == fingerprint && $0.id != id }) != nil else {
+            let same = self[paired].pinnedSHA256 == fingerprint
             self[paired].pinnedSHA256 = fingerprint
-            self[paired].pqPin = pqPin
+            self[paired].pqPin = pqPin ?? (same ? self[paired].pqPin : nil)
             return id
         }
         let old = remove(at: paired)
         guard let kept = holder(of: fingerprint) else { return nil }
         if self[kept].keepAddress != true { self[kept].move(to: old.address, port: old.port) }
         self[kept].absorb(old)
-        self[kept].pqPin = pqPin
+        if let pqPin { self[kept].pqPin = pqPin }
         return self[kept].id
     }
 

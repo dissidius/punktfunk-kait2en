@@ -22,6 +22,8 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         var connectDiscovered: (DiscoveredHost) -> Void
         var launchTitle: (LibraryTarget, String, ConnectFlow.ProfileChoice) -> Void
         var connectShelf: (LibraryTarget) -> Void
+        /// Makes this device a controller for the host: a pad session, as this profile.
+        var useAsController: (StoredHost, ConnectFlow.ProfileChoice) -> Void
         var wakeOnly: (StoredHost) -> Void
         var cancelConnect: () -> Void
         var showStream: () -> Void
@@ -43,6 +45,8 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
     let screens = HostScreenStore.shared
     let nowPlaying: NowPlayingStore
     let waker: HostWaker
+    /// The side this console draws.
+    let side: UUID
     let actions: Actions
     /// The pairing ceremony the console's PIN screen drives.
     let ceremony = PairCeremony()
@@ -51,9 +55,6 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
     var accessRequest = UUID()
     private let pads = GamepadMenuInput(manager: .shared)
     private let haptics = MenuHaptics(manager: .shared)
-    /// When the pad last drove the console. A pulse from a remote, keyboard or finger is
-    /// felt by nobody holding the pad, so it stays silent.
-    private var padInputAt: TimeInterval = 0
     /// A console field the system keyboard is typing into (Apple TV). The pad rests meanwhile:
     /// on a TV it drives the keyboard through the focus engine.
     @Published var systemEntry: SystemEntry? {
@@ -90,6 +91,11 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
     var fetchReq: (fp: String, req: Any) = ("", ConsoleJSON.unasked)
     /// The console's `Wake` in flight: the row it woke and its `req`.
     var wakeReq: (key: String, req: Any)?
+    /// What the Pair screen the app last raised (`pair`) says of its host: the console hands back
+    /// only the name.
+    private(set) var pairPins: HostPins?
+    /// The pad session the console asked for. It outlives a failed dial until `failed` said why.
+    var pad: ConsolePadSession?
     /// The posters of the last list fetch; a new fetch cancels it.
     var artTask: Task<Void, Never>?
     /// Titles the current list fetch already has a poster for.
@@ -100,7 +106,7 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
 
     init?(entry: StoredHost?, stream: Bool, pin: StreamPreset?, store: HostStore,
           discovery: HostDiscovery, presets: PresetStore, power: HostPowerStore,
-          nowPlaying: NowPlayingStore, waker: HostWaker, actions: Actions) {
+          nowPlaying: NowPlayingStore, waker: HostWaker, side: UUID, actions: Actions) {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
             let bridge = ConsoleBridge(
                 options: Self.options(
@@ -117,6 +123,7 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         self.power = power
         self.nowPlaying = nowPlaying
         self.waker = waker
+        self.side = side
         self.actions = actions
         self.shelf = entry
         wirePads()
@@ -150,6 +157,12 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
                 self?.pushPresets()
             })
         pushPads()
+        #if canImport(UIKit)
+        watching.append(
+            NotificationCenter.default
+                .publisher(for: UIApplication.didEnterBackgroundNotification)
+                .sink { [weak self] _ in self?.haptics.stop() })
+        #endif
         watching.append(
             GamepadManager.shared.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in
                 self?.pushPads()
@@ -188,11 +201,11 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
     }
 
     /// Open the console's Pair screen for `host`: a pairing the app was asked for elsewhere.
-    /// `fingerprint` is the certificate a request for access must be answered as.
-    func pair(_ host: StoredHost, fingerprint: Data? = nil) {
+    /// `pins` are what a request for access must be answered as; without them it offers the PIN.
+    func pair(_ host: StoredHost, pins: HostPins? = nil) {
+        pairPins = pins
         bridge.push(
-            .navigate,
-            ConsoleJSON.pairEntry(host, fingerprint: fingerprint, presets: presets.presets))
+            .navigate, ConsoleJSON.pairEntry(host, pins: pins, presets: presets.presets))
     }
 
     /// Ask in the console instead of a system alert a pad cannot answer. `answer` gets the
@@ -214,6 +227,48 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         bridge.phase(phase, message: message)
     }
 
+    func firstPicture() { bridge.push(.firstPicture, "true") }
+
+    /// The code the host's operator sees this device as. The console shows the last one pushed on
+    /// every approval wait, so it goes out before the wait does.
+    func show(deviceCode: String) {
+        bridge.push(.deviceCode, ConsoleJSON.string(deviceCode))
+    }
+
+    /// The host holds the dial for its operator, who sees this device as `code`.
+    func awaitingApproval(code: String) {
+        show(deviceCode: code)
+        guard let pad else { return session(.awaitingApproval) }
+        bridge.push(.padSession, pad.push(.connecting, approval: true))
+    }
+
+    /// Why the dial failed. A launch says it on its card. A pad session's card goes, and the
+    /// console says it as a notice. `pairs`: the host to pair again with, whose Pair screen opens
+    /// under the message.
+    func failed(_ message: String, pairs host: StoredHost? = nil) {
+        if let pad {
+            bridge.push(.padSession, pad.push(.idle))
+            self.pad = nil
+            notice(message)
+        } else if host != nil {
+            bridge.push(.dialEnd, ConsoleJSON.dialRefused("pair-again", said: message))
+        } else {
+            session(.failed, message: message)
+        }
+        // The console opens it only for a dial it raised itself; a link's or a shelf's lands here.
+        if let host { pair(host) }
+    }
+
+    /// Tells the console how its pad session goes. `app`'s phase is heard here and not by a view:
+    /// the update that puts the live session on screen takes the console off it.
+    func follow(_ app: SessionModel) {
+        watching.append(
+            app.phases.sink { [weak self, weak app] phase in
+                guard let self, let pad else { return }
+                bridge.push(.padSession, pad.push(phase, leave: app?.padLeaveHint))
+            })
+    }
+
     // MARK: - ConsoleViewDelegate
 
     func consoleDidDrawFrame() {
@@ -223,9 +278,9 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         followMap()
     }
 
-    /// This console draws `side` of a window with `sides`: it reads only that side's
-    /// controllers, and ☰ opens the map.
-    func join(_ sides: WindowSides, side: UUID) {
+    /// This console's window has `sides`: it reads only its own side's controllers, and ☰ opens
+    /// the map.
+    func join(_ sides: WindowSides) {
         guard sides.bridge != nil else { return }
         self.sides = sides
         pads.side = side
@@ -285,6 +340,7 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
     ) -> String {
         var options: [String: Any] = [
             "device_name": DeviceName.current,
+            "version": ClientLogRing.appVersion,
             // The console speaks the first of these it ships.
             "languages": Locale.preferredLanguages,
             "gpu_cache_bytes": gpuCacheBytes,
@@ -307,10 +363,6 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
             "settings": settings(hosts),
             "presets": presets.map { ["id": $0.id, "name": $0.name, "overrides": [:] as [String: Any]] },
         ]
-        // Shown while a request waits; the host's web console shows the same code.
-        if let code = (try? ClientIdentityStore.shared.load())?.identity.deviceCode {
-            options["device_code"] = code
-        }
         if let screen = screenSize {
             options["screen"] = [screen.0, screen.1]
             options["safe_area"] = [screen.0, screen.1]
@@ -405,15 +457,13 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
             pads.append(held)
         }
         // A Bluetooth Steam Controller on iOS or tvOS never reaches GameController: `Sc2MenuPad`
-        // reads it, so its card and, with no other pad, the legend's glyphs come from here. The
-        // rules do not count it, so it takes the lowest free number.
+        // reads it, so its card and, with no other pad, the legend's glyphs come from here.
         if let kind = m.sc2MenuKind {
             var sc2 = ConsoleJSON.Pad(
                 name: kind.padName, key: "sc2-ble", pref: kind.rawValue, detail: "Bluetooth",
                 forwarded: true, rumble: false, battery: nil, charging: false)
-            let taken = Set(pads.compactMap(\.number))
-            sc2.id = "sc2-ble"
-            sc2.number = (1...UInt8(GamepadWire.maxPads)).first { !taken.contains($0) }
+            sc2.id = ConsoleJSON.sc2BlePad
+            if let card = m.sc2Card { Self.number(&sc2, card) }
             pads.append(sc2)
             if active == nil { active = sc2 }
         }
@@ -429,8 +479,8 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         bridge.push(
             .pads,
             ConsoleJSON.pads(
-                pads, active: active, others: others, waitsOn: m.board.waitsOn,
-                bluetoothOff: m.bluetoothRefused))
+                pads, active: active, captured: m.capturedSc2Kind(on: side), others: others,
+                waitsOn: m.board.waitsOn, bluetoothOff: m.bluetoothRefused))
     }
 
     private static func number(_ pad: inout ConsoleJSON.Pad, _ card: PlayerBoard.Card) {
@@ -442,10 +492,12 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         pad.leftOut = card.leftOut == true
     }
 
-    /// The console's input test is up (`true`) or gone. While up, the pad's every button and
-    /// axis goes to the console at 30 Hz, and the pad moves no menu. A Mac reads an SC2 for as
-    /// long, which GameController shows without grips and trackpads.
-    func padTest(_ on: Bool) {
+    /// The console's input test is up (`true`) or gone. While up, every button and axis of the
+    /// controller with card `pad`, or of the active one, goes to the console at 30 Hz, and no pad
+    /// moves a menu. A Mac reads an SC2 for as long, which GameController shows without grips and
+    /// trackpads.
+    func padTest(_ on: Bool, pad card: String? = nil) {
+        let pad = card.flatMap { $0.isEmpty ? nil : $0 } // a pad with no card
         padTestTimer?.invalidate()
         padTestTimer = nil
         GamepadManager.shared.readSc2ForTest(on)
@@ -455,38 +507,14 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         }
         pads.stop()
         let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.pushPadTest() }
+            Task { @MainActor in
+                guard let self else { return }
+                self.bridge.push(
+                    .padTest, ConsoleJSON.padTest(pad: pad, leave: self.pads.backHeld, .shared))
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         padTestTimer = timer
-    }
-
-    private func pushPadTest() {
-        let m = GamepadManager.shared
-        let sc2 = m.active == nil || m.activeIsSteamController2 ? ConsoleJSON.padTest(sc2: m) : nil
-        if let sc2 {
-            bridge.push(.padTest, sc2)
-            return
-        }
-        guard let g = m.active?.controller.extendedGamepad else { return }
-        let buttons: [(String, GCControllerButtonInput?)] = [
-            ("A", g.button(at: .a)), ("B", g.button(at: .b)), ("X", g.button(at: .x)),
-            ("Y", g.button(at: .y)),
-            ("LB", g.leftShoulder), ("RB", g.rightShoulder),
-            ("LT", g.leftTrigger), ("RT", g.rightTrigger),
-            ("Back", g.buttonOptions), ("Start", g.buttonMenu), ("Guide", g.buttonHome),
-            ("LS", g.leftThumbstickButton), ("RS", g.rightThumbstickButton),
-            ("Up", g.dpad.up), ("Down", g.dpad.down), ("Left", g.dpad.left),
-            ("Right", g.dpad.right),
-        ]
-        // GameController's +y is up; the console's is down.
-        let axes: [[Any]] = [
-            ["LX", g.leftThumbstick.xAxis.value], ["LY", -g.leftThumbstick.yAxis.value],
-            ["RX", g.rightThumbstick.xAxis.value], ["RY", -g.rightThumbstick.yAxis.value],
-            ["LT", g.leftTrigger.value], ["RT", g.rightTrigger.value],
-        ]
-        let held = buttons.filter { $0.1?.isPressed == true }.map(\.0)
-        bridge.push(.padTest, ConsoleJSON.string(["held": held, "axes": axes]))
     }
 
     private func pushKnownHosts() {
@@ -521,8 +549,7 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         pads.onShoulder = { [weak self] forward in
             self?.fromPad(forward ? .jumpForward : .jumpBack)
         }
-        // ☰ moves nothing, so it does not claim the next haptic cue for the pad. In a window
-        // with sides it opens their map for that controller.
+        // In a window with sides ☰ opens their map for that controller.
         pads.onMenu = { [weak self] pad in
             guard let self else { return }
             if let shared = sides?.bridge {
@@ -533,31 +560,20 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         }
     }
 
-    /// A press on a Steam Controller the covered stream has captured, which `pads` cannot read.
-    /// The launch hold answers A and B alone.
-    func nav(_ press: RingNav) {
-        switch press {
-        case .confirm: fromPad(.confirm)
-        case .back: fromPad(.back)
-        default: break
-        }
+    /// A press on a controller the covered stream holds, on wire pad `pad`, which `pads` does not
+    /// read. The launch hold answers A and B alone. A map open over it takes the D-pad, A, B and X
+    /// of the controller it is open for, and another's only once that one left (`MapWho.ignores`).
+    func nav(_ press: RingNav, pad: UInt32) {
+        let who = bridge.mapWho
+        guard !who.ignores(press: pad, on: GamepadManager.shared.board), let event = press.mapEvent,
+            who != .none || event == .confirm || event == .back
+        else { return }
+        fromPad(event)
     }
 
     @discardableResult
     private func fromPad(_ event: ConsoleBridge.Menu) -> Bool {
-        padInputAt = ProcessInfo.processInfo.systemUptime
-        return bridge.menu(event, from: .pad)
-    }
-
-    /// The shell's haptic cue, on the pad, when the pad caused it.
-    private func pulse(_ kind: String) {
-        guard ProcessInfo.processInfo.systemUptime - padInputAt < 0.5 else { return }
-        switch kind {
-        case "move": haptics.move()
-        case "confirm": haptics.confirm()
-        case "boundary": haptics.boundary()
-        default: break
-        }
+        bridge.menu(event, from: .pad)
     }
 
     // MARK: - what the console raises
@@ -575,8 +591,8 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
             announce(text)
         } else if let action = event["action"] {
             handle(action: action)
-        } else if let kind = event["pulse"] as? String {
-            pulse(kind)
+        } else if let feel = event["feel"] as? [String: Any] {
+            if let feel = MenuFeel(feel) { haptics.play(feel, pad: pads.acted) }
         } else if let field = event["edit_text"] as? [String: Any] {
             // A password types on the console's own tray, never the system keyboard.
             guard field["secure"] as? Bool != true else {
@@ -637,10 +653,11 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         }
     }
 
-    /// The console's `Launch`, with the password its prompt typed: only a dial to a saved host
-    /// carries it, and a launch that dials without it drops it, wiped. A `ProfileLocked` close
-    /// and the unlock's wait go back to the console.
+    /// The console's `Launch`, with its `take_over` answer and the password its prompt typed: only
+    /// a dial to a saved host carries the password, and a launch that dials without it drops it,
+    /// wiped. A `ProfileLocked` close and the unlock's wait go back to the console.
     private func launch(_ a: [String: Any]) {
+        pad = nil
         let unlock = bridge.takeUnlock()
         let fp = a["fp_hex"] as? String ?? ""
         let addr = a["addr"] as? String ?? ""
@@ -648,9 +665,10 @@ final class ConsoleModel: ObservableObject, ConsoleViewDelegate {
         let preset: PresetSelection = (a["preset"] as? String).map { .preset($0) } ?? .inherit
         let profile = ConnectFlow.ProfileChoice.send(
             a["profile"] as? String, unlock: unlock,
+            takeOver: a["take_over"] as? Bool ?? false,
             console: ConnectFlow.ConsoleDial(
                 locked: { [weak bridge = self.bridge] said in
-                    bridge?.push(.dialEnd, ConsoleJSON.profileLocked(said))
+                    bridge?.push(.dialEnd, ConsoleJSON.dialRefused("profile-locked", said: said))
                 },
                 starting: { [weak bridge = self.bridge] in bridge?.phase(.awaitingApproval) }))
         guard let host = host(fp: fp, addr: addr, port: port) else {
