@@ -1,0 +1,77 @@
+name: KaiT2en Build 26 merge audit
+on:
+  push:
+    branches: [staging/build26-merge-audit]
+    paths: [.github/workflows/kait2en-build26-merge-audit.yml]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: f1218b8c269270958376bf24d16d728b6d844e97
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Inspect three-way merge without executing project code
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_AUTHOR_NAME=Audit GIT_AUTHOR_EMAIL=audit@example.invalid GIT_COMMITTER_NAME=Audit GIT_COMMITTER_EMAIL=audit@example.invalid
+          local_sha=f1218b8c269270958376bf24d16d728b6d844e97
+          upstream_sha=422854fb0839fa74def28f61741535ccdc6a7b2b
+          common_sha=ff6cf4158d32a31897299322b5360177f2934ed3
+          git fetch --no-tags origin staging/upstream-20261230
+          test "$(git rev-parse HEAD)" = "$local_sha"
+          test "$(git rev-parse FETCH_HEAD)" = "$upstream_sha"
+          test "$(git merge-base HEAD FETCH_HEAD)" = "$common_sha"
+          out="$RUNNER_TEMP/merge-audit"
+          mkdir -p "$out"
+          git rev-parse "$upstream_sha^{tree}" > "$out/upstream-tree.txt"
+          git diff --name-status "$common_sha" "$local_sha" > "$out/fork-delta.txt"
+          git diff --name-status "$common_sha" "$upstream_sha" > "$out/upstream-delta.txt"
+          set +e
+          git merge --no-commit --no-ff "$upstream_sha" > "$out/merge.log" 2>&1
+          rc=$?
+          set -e
+          cat "$out/merge.log"
+          echo "$rc" > "$out/merge-exit.txt"
+          git status --porcelain=v1 > "$out/status.txt"
+          git ls-files -u > "$out/unmerged.txt"
+          cat "$out/unmerged.txt"
+          # Record all fork-changed files plus conflicting paths. No uploads of Git config, history, environment or credentials.
+          export out common_sha local_sha upstream_sha
+          python3 - <<'PY'
+          import os, pathlib, subprocess as s
+          out=pathlib.Path(os.environ['out'])
+          def git(*args):
+              return s.check_output(['git', *args])
+          paths=set(git('diff','--name-only','-z',os.environ['common_sha'],os.environ['local_sha']).decode().split('\0'))
+          paths.update(git('diff','--name-only','--diff-filter=U','-z').decode().split('\0'))
+          paths.discard('')
+          for name in sorted(paths):
+              p=pathlib.PurePosixPath(name)
+              if p.is_absolute() or '..' in p.parts:
+                  raise RuntimeError(name)
+              for kind,ref in [('base','common_sha'),('local','local_sha'),('upstream','upstream_sha')]:
+                  result=s.run(['git','show',os.environ[ref]+':'+name],capture_output=True)
+                  if result.returncode == 0:
+                      dst=out/kind/name
+                      dst.parent.mkdir(parents=True,exist_ok=True)
+                      dst.write_bytes(result.stdout)
+              src=pathlib.Path(name)
+              if src.is_file() and not src.is_symlink():
+                  dst=out/'merged'/name
+                  dst.parent.mkdir(parents=True,exist_ok=True)
+                  dst.write_bytes(src.read_bytes())
+          PY
+          git diff --cached --name-status "$upstream_sha" > "$out/staged-delta.txt"
+          git diff --check > "$out/diff-check.txt" || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kait2en-build26-merge-audit
+          path: ${{ runner.temp }}/merge-audit
+          if-no-files-found: error
+          retention-days: 7
