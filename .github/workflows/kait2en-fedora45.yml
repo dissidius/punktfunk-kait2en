@@ -4,6 +4,7 @@ on:
     branches:
       - kait2en
       - 'fix/mutter-*'
+      - staging/kait2en-build26
     paths:
       - 'crates/**'
       - 'Cargo.toml'
@@ -99,6 +100,7 @@ jobs:
             cargo test --locked -p pf-gpu --lib kait2en_render_node
             cc -std=c11 -Wall -Wextra -Werror tools/kait2en/pf06-b25-completion-test.c -o /tmp/pf06-b25-completion-test
             /tmp/pf06-b25-completion-test
+            cargo test --locked -p pf-encode-core --lib
             cargo test --locked -p pf-encode --lib kait2en_selftest
             cargo test --locked -p pf-encode --lib tracked_encoder_forwards_every_trait_method
             cargo test --locked -p punktfunk-host kait2en_selftest_firmware_skip
