@@ -1704,3 +1704,56 @@ limit. Keep the existing guarded Sidecar configuration for the sync.
 Perform a matched 1080p60, fixed 20 Mbps comparison with decoded
 quality, raw AU bytes, peak packet sizes, cadence, latency and skips.
 Report unavailable QP or quality measurements explicitly.
+
+
+## Build 29 live baseline (2026-12-30)
+
+Build 29 (73368a7, kernel 7.3.11-300.fc45) is installed and accepted
+as the working baseline. Keep the staging branch and Build 25
+rollback. Six 1080p60 SDR8 sessions used Intel VAAPI, HEVC and
+H.264, both Android clients, including overlapping sessions.
+Intel health passed, AMD was not probed; the host did not restart.
+Internal-panel power, 3072x1920/200% scale restoration and EIS/audio
+cleanup were observed. The user reported no regression. Network
+loss occurred on the shared Honor Magic 6 Pro mobile hotspot;
+the user attributes the drops to that topology. Do not treat
+these losses as evidence of encoder failure or a clean network pass.
+Docked restoration, PyroWave and HDR/Main10 are deferred at the
+user's request, not newly verified. Other untested modes are
+provisionally accepted, not claimed as hardware passes.
+
+The longer Honor HEVC record contains 5869 sent frames (1037
+repeats), 16.47 Mbps video UDP payload including parity/headers,
+median/p95 encoder age 5.03/6.12 ms over 119.74 s from record start.
+The longer H.264 record contains 8026 sent frames (110 repeats),
+12.40 Mbps video wire rate and median/p95 encoder age 5.28/6.64 ms
+over 140.39 s. Workloads differ; these are not matched quality
+or raw encoder bitrate measurements.
+
+## PF-06 Build 29 HEVC comparison
+
+Earlier Build 25 HEVC accounted for 8354/8354 pictures at QP34,
+no empty replies. H.264 had six empty firmware replies and hit the
+existing skip safety latch; do not repeat that H.264 arm or loosen
+the guard. Compare one Intel control against one explicitly opted-in
+Sidecar HEVC session, same Honor, same 1080p60/20 Mbps SDR8 normal
+display mode, same detailed moving scene. Hide the bitrate overlay
+when judging image quality. Keep network conditions unchanged;
+if possible wait for a stable network, but retain loss telemetry.
+
+Run `pf06-sidecar-b29-hevc-ab.sh --temporary-module` at script
+commit 39e7ff29bd83963e3c9e0b974aba436657aa4521. It checks the Intel
+control before switching anything, pins the existing B24 R2 module
+and B25 guard, changes only the temporary Sidecar opt-in, then
+restores stock/trace/host. No new RPM, no permanent policy change,
+no H.264, no new display-mode tests. It collects phase-separated
+PFAR records and journals in a tar.gz, including partial records
+on failure. Frame records expose wire bytes and measured timing,
+not raw AU bytes or objective source/decoded quality; collect
+comparable screenshots for subjective review. Raw AU instrumentation
+and a controlled source comparison remain separate work if needed.
+
+Shell syntax and nine log/record verifier fixtures passed locally,
+including Intel render-node mismatch, Sidecar fallback rejection,
+capability-probe exclusion, and missing/multiple PFAR sessions.
+The live matched comparison remains pending.
