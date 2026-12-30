@@ -613,7 +613,7 @@ fn session_thread(
         // the lock drops. Cheap when already quiet: one read + 150 ms.
         settle_topology(tracked.as_ref().map(|(dc, _, _)| dc), None).await;
         if let Some((dc, _, vconn)) = &tracked {
-            if headless_opt_in() && !dark && (inherited_headless || (want_config && exclusive)) {
+            if headless_opt_in() && !asleep_now && (inherited_headless || (want_config && exclusive)) {
                 if let Ok(state) = get_state(dc).await {
                     let mut expected = headless_group().members.clone();
                     expected.push(vconn.clone());
@@ -2060,7 +2060,12 @@ fn virtual_scale(want: f64, width: u32, height: u32, supported: &[f64]) -> f64 {
 fn nearest_scale(listed: &[f64], want: f64) -> Option<f64> {
     (listed.iter().copied())
         .filter(|scale| scale.is_finite() && *scale > 0.0)
-        .min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs()).then(a.total_cmp(b)))
+        .min_by(|a, b| {
+            (a - want)
+                .abs()
+                .total_cmp(&(b - want).abs())
+                .then(a.total_cmp(b))
+        })
 }
 
 /// The scale nearest `want` that gives the mode an integral logical size, for a mode whose
