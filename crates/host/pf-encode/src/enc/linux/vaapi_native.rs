@@ -497,7 +497,9 @@ pub fn kait2en_vaapi_selftest(node: &str, profile: &str) -> Result<()> {
         ChromaFormat::Yuv420,
         false,
         true,
+        false,
         1,
+        false,
         &knobs,
     )?;
     eprintln!(
@@ -604,7 +606,9 @@ pub fn kait2en_vaapi_quality_probe(
         ChromaFormat::Yuv420,
         false,
         full_range,
+        false,
         1,
+        false,
         &knobs,
     )?;
     println!(
