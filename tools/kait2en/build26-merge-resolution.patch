@@ -1,0 +1,696 @@
+--- a/crates/host/pf-encode-core/src/codec.rs
++++ b/crates/host/pf-encode-core/src/codec.rs
+@@ -343,18 +343,17 @@
+     /// Kept across rebuilds; `None` clears it. Default: ignored, the AU waits for the next tick.
+     fn set_au_wake(&mut self, _wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {}
+     fn poll(&mut self) -> Result<Option<EncodedFrame>>;
+-<<<<<<< HEAD
+     /// Ordered whole-frame completion for callers that account for explicit
+     /// firmware skips. Other backends maintain their original poll contract.
+     fn poll_completion(&mut self) -> Result<Option<EncodeCompletion>> {
+         Ok(self.poll()?.map(EncodeCompletion::Picture))
+-=======
++    }
++
+     /// Average quantizer of the access unit last handed out by [`poll`](Self::poll) or by the
+     /// final chunk of [`poll_chunk`](Self::poll_chunk), in the codec's own scale. `None` when
+     /// the backend does not report one.
+     fn last_avg_qp(&self) -> Option<u32> {
+         None
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+     }
+     /// Raw OS handle, signalled while [`poll`](Self::poll) / [`poll_chunk`](Self::poll_chunk)
+     /// would return without blocking, so a caller can park on it instead of sampling. Auto-reset:
+--- a/crates/host/pf-encode/src/env_knobs.rs
++++ b/crates/host/pf-encode/src/env_knobs.rs
+@@ -76,16 +76,16 @@
+         }
+     }
+ 
+-<<<<<<< HEAD
+     /// Experimental Sidecar routing; only an explicit opt-in changes Auto.
+     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+     pub(crate) fn sidecar_requested() -> bool {
+         std::env::var("PUNKTFUNK_KAIT2EN_SIDECAR").as_deref() == Ok("1")
+-=======
++    }
++
++
+     /// [`Self::vulkan_rgb_direct`] alone, for a capability answer that comes before any open.
+     pub(crate) fn rgb_direct() -> Option<bool> {
+         parse_rgb_request(std::env::var("PUNKTFUNK_VULKAN_RGB_DIRECT").ok().as_deref())
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+     }
+ 
+     /// `ANV_DEBUG`, Mesa's Intel driver flags, which the host extends at startup. Read alone:
+--- a/crates/host/pf-encode/src/open.rs
++++ b/crates/host/pf-encode/src/open.rs
+@@ -156,13 +156,12 @@
+     fn poll(&mut self) -> Result<Option<EncodedFrame>> {
+         self.inner.poll()
+     }
+-<<<<<<< HEAD
+     fn poll_completion(&mut self) -> Result<Option<EncodeCompletion>> {
+         self.inner.poll_completion()
+-=======
++    }
++
+     fn last_avg_qp(&self) -> Option<u32> {
+         self.inner.last_avg_qp()
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+     }
+     fn ready_event(&self) -> Option<isize> {
+         self.inner.ready_event()
+--- a/crates/host/pf-encode/src/resolve.rs
++++ b/crates/host/pf-encode/src/resolve.rs
+@@ -404,14 +404,6 @@
+         })
+     }
+ 
+-<<<<<<< HEAD
+-    /// Sidecar uses hardware encode with CPU-staged frames, unlike the normal GPU lanes.
+-    pub fn is_sidecar(&self) -> bool {
+-        cfg!(all(target_os = "linux", target_arch = "x86_64")) && self.inputs.pref == "t2-sidecar"
+-    }
+-
+-    /// GPU-resident frames. Single source for the capture output's `gpu` bit.
+-=======
+     /// Whether the backend can answer a lost frame of `codec` with one that references an older
+     /// picture, so a client that confirms no frame needs no keyframe. Asked before the encoder
+     /// opens; `EncoderCaps::supports_rfi` also covers a backend that needs the confirmations.
+@@ -421,9 +413,12 @@
+         codec != Codec::PyroWave && imp::anchors_a_loss(self, codec)
+     }
+ 
+-    /// GPU-resident frames (software is the only CPU path). Single source for
+-    /// [`pf_frame::OutputFormat`]'s `gpu` bit — capture must not re-derive it.
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
++    /// Sidecar uses hardware encode with CPU-staged frames, unlike the normal GPU lanes.
++    pub fn is_sidecar(&self) -> bool {
++        cfg!(all(target_os = "linux", target_arch = "x86_64")) && self.inputs.pref == "t2-sidecar"
++    }
++
++    /// GPU-resident frames. Single source for the capture output's `gpu` bit.
+     pub fn is_gpu(&self) -> bool {
+         imp::is_gpu(self)
+     }
+--- a/crates/host/pf-encode/src/resolve/linux.rs
++++ b/crates/host/pf-encode/src/resolve/linux.rs
+@@ -76,14 +76,10 @@
+ /// two cannot drift. PyroWave ORs onto the H.26x set where a GPU backend's Vulkan device has what
+ /// its open requires; `resolve_codec` ignores the bit unless the client prefers it.
+ pub(crate) fn wire_caps(r: &Resolved) -> u8 {
+-<<<<<<< HEAD
+-    let pyro = if r.inputs.features.pyrowave && !matches!(r.backend(), LinuxBackend::Software | LinuxBackend::Sidecar) {
+-=======
+     let pyro = if r.inputs.features.pyrowave
+-        && r.backend() != LinuxBackend::Software
++        && !matches!(r.backend(), LinuxBackend::Software | LinuxBackend::Sidecar)
+         && r.opens_pyrowave()
+     {
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+         punktfunk_core::quic::CODEC_PYROWAVE
+     } else {
+         0
+@@ -99,11 +95,7 @@
+ /// HEVC 4:4:4 on the resolved backend: the direct SDK's `YUV444_ENCODE` cap. The native VAAPI
+ /// session is 4:2:0 only. `None` while the probe has not been answered.
+ pub(crate) fn hevc_444(r: &Resolved) -> Option<bool> {
+-<<<<<<< HEAD
+-    if r.is_sidecar() || !r.inputs.features.nvenc || r.zero_copy_is_vaapi() {
+-=======
+     if !r.hdr_cuda_ok() {
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+         return Some(false);
+     }
+     r.nvenc().map(|f| f.hevc_444)
+@@ -498,12 +490,7 @@
+     /// the AMD/Intel plane. pf-zerocopy keeps the box's answer, and holds off asking again
+     /// while a worker has not answered, so this keeps no cell of its own.
+     pub fn nvenc_raw_dmabuf_ok(&self) -> bool {
+-<<<<<<< HEAD
+-        !self.is_sidecar() && self.inputs.features.nvenc
+-            && !self.zero_copy_is_vaapi()
+-=======
+         self.hdr_cuda_ok()
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+             && pf_zerocopy::nvenc_raw_enabled()
+             && pf_zerocopy::fused_convert_available()
+     }
+@@ -512,11 +499,7 @@
+     /// direct-SDK NVENC can: it registers `ARGB10`/`ABGR10` and CSCs in the encoder. Without it
+     /// the capturer must not build the HDR importer.
+     pub fn hdr_cuda_ok(&self) -> bool {
+-<<<<<<< HEAD
+-        !self.is_sidecar() && self.inputs.features.nvenc && !self.zero_copy_is_vaapi()
+-=======
+         self.inputs.features.nvenc && self.backend() == LinuxBackend::Nvenc
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+     }
+ 
+     /// Whether the resolved backend composites [`CapturedFrame::cursor`]. Answered
+@@ -647,20 +630,10 @@
+     /// read the probes of the backend that opens. A `vulkan` pin opens Vulkan Video on NVIDIA
+     /// too; software takes CPU frames. Mirrors [`crate::open_video`].
+     pub fn zero_copy_is_vaapi(&self) -> bool {
+-<<<<<<< HEAD
+-        match self.backend() {
+-            LinuxBackend::Nvenc | LinuxBackend::Sidecar => false,
+-            LinuxBackend::AmdIntel => true,
+-            // Follows `auto`, not endorsed. Vulkan-on-NVIDIA is a known mismatch
+-            // (EGL→CUDA for a dmabuf importer); software is latent (H.264).
+-            LinuxBackend::Vulkan | LinuxBackend::Software => self.auto_is_vaapi(),
+-        }
+-=======
+         matches!(
+             self.backend(),
+             LinuxBackend::AmdIntel | LinuxBackend::Vulkan
+         )
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+     }
+ 
+     /// The backend every capability answer reads, resolved once.
+--- a/crates/host/pf-inject/src/inject/linux/libei.rs
++++ b/crates/host/pf-inject/src/inject/linux/libei.rs
+@@ -98,11 +98,9 @@
+ pub struct LibeiInjector {
+     tx: UnboundedSender<Queued>,
+     typed: TypedKeys,
+-<<<<<<< HEAD
+     direct_mutter: bool,
+-=======
++
+     startup: Startup,
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+ }
+ 
+ /// [`InputInjector::typed_keys`] of the keymap in force, which the worker writes when the
+@@ -118,25 +116,17 @@
+         let (tx, rx) = unbounded_channel::<Queued>();
+         let typed = TypedKeys::default();
+         let publish = typed.clone();
+-<<<<<<< HEAD
+         let direct_mutter = matches!(source, EiSource::MutterEis);
+-=======
++
+         let startup = Startup::new();
+         let coming_up = startup.clone();
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+         std::thread::Builder::new()
+             .name("punktfunk-libei".into())
+             .spawn(move || worker(rx, source, publish, coming_up))
+             .map_err(|e| anyhow!("spawn libei worker thread: {e}"))?;
+         // Handshake stays off the caller's thread (the injector service's): a slow or denied
+-<<<<<<< HEAD
+-        // portal would hold up every input event. Events enqueue until a device resumes; a few
+-        // early ones drop.
+-        Ok(Self { tx, typed, direct_mutter })
+-=======
+         // portal would hold up every input event. Events enqueue until a device resumes.
+-        Ok(Self { tx, typed, startup })
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
++        Ok(Self { tx, typed, direct_mutter, startup })
+     }
+ }
+ 
+@@ -237,20 +227,16 @@
+     } else {
+         ScrollBackend::Libei
+     });
+-<<<<<<< HEAD
++    if let Some(session) = &mutter {
++        if mutter_text::supported() {
++            state.spare = Some(SpareKeys::new(session.clone()));
++        }
++    }
+     let mutter_axis_task = mutter.map(|session| {
+         let (tx, task) = mutter_axis_sender(session);
+         state.mutter_axis = Some(tx);
+         task
+     });
+-=======
+-    if let Some(session) = &mutter {
+-        if mutter_text::supported() {
+-            state.spare = Some(SpareKeys::new(session.clone()));
+-        }
+-    }
+-    state.mutter_axis = mutter.map(mutter_axis_sender);
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+     // 5s: a live EIS resumes a device right after handshake. Past that the socket
+     // was stale — exit so InjectorService reopens instead of swallowing every event.
+     let resume_deadline = tokio::time::sleep(Duration::from_secs(5));
+@@ -318,7 +304,6 @@
+     // Mutter keeps the implicit grab of a destroyed device's held button until the
+     // focused app restarts. Release before the EIS connection (and its devices) go.
+     state.release_all(&context);
+-<<<<<<< HEAD
+     // Drain ordered axis calls (including the final stop) before stopping their session.
+     drop(state.mutter_axis.take());
+     if let Some(mut task) = mutter_axis_task
+@@ -328,11 +313,11 @@
+     {
+         task.abort();
+         let _ = task.await;
+-=======
++    }
++
+     if let Some(keys) = state.spare.filter(|keys| !keys.bound.is_empty()) {
+         // Mutter keeps the keymap of a session that is gone.
+         let _ = tokio::time::timeout(KEYMAP_BUDGET, mutter_text::reset(&keys.session)).await;
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+     }
+     keepalive.close().await;
+ }
+--- a/crates/host/pf-vdisplay/src/vdisplay/linux/mutter.rs
++++ b/crates/host/pf-vdisplay/src/vdisplay/linux/mutter.rs
+@@ -1798,17 +1798,8 @@
+     apply_virtual(dc, mode, state, vconn, remembered_scale, what, build).await
+ }
+ 
+-<<<<<<< HEAD
+ /// Choose the scale against the selected mode, which can differ from the request.
+ /// Keep a usable fallback for a compositor that rejects the first configuration.
+-=======
+-/// Apply `build`'s config, given the new virtual monitor `vconn`'s mode id, its size and its
+-/// scale. The scale is the one Mutter lists for that mode nearest `remembered_scale`, else
+-/// nearest the one Mutter derived from RecordVirtual's preferred scale: ApplyMonitorsConfig
+-/// refuses a scale the mode does not list, and Mutter derives the preferred one unchecked.
+-/// A mode that lists none takes [`snap_integral_scale`]. A scale Mutter still refuses is
+-/// retried at the derived one.
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+ async fn apply_virtual(
+     dc: &zbus::Proxy<'_>,
+     mode: Mode,
+@@ -1821,7 +1812,6 @@
+     let Some((vmode, w, h)) = virtual_mode(state, vconn, mode) else {
+         bail!("virtual monitor {vconn} has no usable mode yet");
+     };
+-<<<<<<< HEAD
+     if w <= 0 || h <= 0 {
+         bail!("virtual monitor {vconn} has invalid dimensions {w}x{h}");
+     }
+@@ -1848,19 +1838,6 @@
+         scale,
+         "mutter: selected virtual display scale"
+     );
+-=======
+-    let derived = logical_scale(state, vconn)
+-        .filter(|s| s.is_finite() && *s > 0.0)
+-        .unwrap_or(1.0);
+-    let want = remembered_scale.unwrap_or(derived);
+-    let listed = (state.1.iter().find(|m| m.0 .0 == vconn))
+-        .and_then(|m| m.1.iter().find(|md| md.0 == vmode))
+-        .and_then(|md| nearest_scale(&md.5, want));
+-    let mut scale = listed.unwrap_or_else(|| snap_integral_scale(want, mode.width, mode.height));
+-    if (scale - want).abs() > 1e-3 {
+-        tracing::info!(asked = want, scale, "mutter: nearest scale the mode takes");
+-    }
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+     loop {
+         let config = build(&vmode, (w, h), scale);
+         let res: zbus::Result<()> = dc
+@@ -2047,26 +2024,10 @@
+     })
+ }
+ 
+-<<<<<<< HEAD
+ /// Prefer the selected mode's advertised scales. Without a list, keep a
+ /// valid exact scale or step down by quarters until both axes divide evenly.
+ fn virtual_scale(want: f64, width: u32, height: u32, supported: &[f64]) -> f64 {
+     if width == 0 || height == 0 || !want.is_finite() || want <= 0.0 {
+-=======
+-/// The scale of `listed` nearest `want`, the smaller of two equally near: more room on the
+-/// desktop. `listed` is a mode's supported scales as Mutter reports them, ascending.
+-fn nearest_scale(listed: &[f64], want: f64) -> Option<f64> {
+-    (listed.iter().copied())
+-        .filter(|scale| scale.is_finite() && *scale > 0.0)
+-        .min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs()))
+-}
+-
+-/// The scale nearest `want` that gives the mode an integral logical size, for a mode whose
+-/// scales Mutter does not list. Searches nearby logical widths that keep the aspect; `want`
+-/// itself when none is near.
+-pub(crate) fn snap_integral_scale(want: f64, width: u32, height: u32) -> f64 {
+-    if !want.is_finite() || want <= 0.0 {
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+         return 1.0;
+     }
+     let integral = |scale: f64| {
+@@ -2075,17 +2036,12 @@
+             logical >= 1.0 && (logical - logical.round()).abs() < 1e-3
+         })
+     };
+-    if let Some(scale) = supported
++    let listed: Vec<_> = supported
+         .iter()
+         .copied()
+         .filter(|s| s.is_finite() && *s > 0.0 && integral(*s))
+-        .min_by(|a, b| {
+-            (a - want)
+-                .abs()
+-                .total_cmp(&(b - want).abs())
+-                .then(a.total_cmp(b))
+-        })
+-    {
++        .collect();
++    if let Some(scale) = nearest_scale(&listed, want) {
+         return scale;
+     }
+     let exact = snap_integral_scale(want, width, height);
+@@ -2099,7 +2055,17 @@
+         .unwrap_or(1.0)
+ }
+ 
+-/// Recover an exact ratio from a rounded desktop scale.
++/// The scale of `listed` nearest `want`, the smaller of two equally near: more room on the
++/// desktop. `listed` is a mode's supported scales as Mutter reports them, ascending.
++fn nearest_scale(listed: &[f64], want: f64) -> Option<f64> {
++    (listed.iter().copied())
++        .filter(|scale| scale.is_finite() && *scale > 0.0)
++        .min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs()).then(a.total_cmp(b)))
++}
++
++/// The scale nearest `want` that gives the mode an integral logical size, for a mode whose
++/// scales Mutter does not list. Searches nearby logical widths that keep the aspect; `want`
++/// itself when none is near.
+ pub(crate) fn snap_integral_scale(want: f64, width: u32, height: u32) -> f64 {
+     if width == 0 || height == 0 || !want.is_finite() || want < 0.5 {
+         return 1.0;
+--- a/crates/host/punktfunk-host/src/main.rs
++++ b/crates/host/punktfunk-host/src/main.rs
+@@ -657,6 +657,7 @@
+     }
+     // Before `startup`: it skips the display and GPU work for the door.
+     if args.first().map(String::as_str) == Some("serve") {
++        bringup::host_start_step("launched");
+         let door_flag = args.iter().any(|a| a == "--door");
+         pf_paths::seat::resolve(door_flag);
+         for (setting, reason) in pf_paths::seat::ignored(door_flag) {
+@@ -688,18 +689,6 @@
+         return Ok(());
+     }
+ 
+-<<<<<<< HEAD
+-=======
+-    // Before `startup`: it skips the display and GPU work for the door.
+-    if args.first().map(String::as_str) == Some("serve") {
+-        bringup::host_start_step("launched");
+-        let door_flag = args.iter().any(|a| a == "--door");
+-        pf_paths::seat::resolve(door_flag);
+-        for (setting, reason) in pf_paths::seat::ignored(door_flag) {
+-            tracing::warn!(setting, reason, "seat-contract setting ignored");
+-        }
+-    }
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+     startup(&args);
+ 
+     match args.first().map(String::as_str) {
+--- a/crates/host/punktfunk-host/src/native/stream/encode.rs
++++ b/crates/host/punktfunk-host/src/native/stream/encode.rs
+@@ -952,13 +952,12 @@
+         Polled::Au
+     }
+ 
+-<<<<<<< HEAD
+     /// A skip consumes the oldest capture, not a wire index or an AU sample.
+     fn retire_firmware_skip(&mut self) -> Polled {
+         if self.vr.is_some() || self.clock.wire_frame_open {
+             return Polled::Failed(anyhow::anyhow!("firmware skip outside flat whole-frame stream"));
+         }
+-        let Some((capture_ns, _)) = self.clock.inflight.pop_front() else {
++        let Some((capture_ns, _, _)) = self.clock.inflight.pop_front() else {
+             return Polled::Failed(anyhow::anyhow!("firmware skip without an owed frame"));
+         };
+         self.clock.watchdog.on_au();
+@@ -968,18 +967,11 @@
+         Polled::Skipped
+     }
+ 
+-    /// One access unit's service time to the headroom: the input copy and `encoding`, the
+-    /// encoder's time on that frame alone. Together they are what the frame takes of the loop
+-    /// in sync retrieve. Not the driver's access units, whose stages are its own. Not a repeat
+-    /// of the last picture, which costs less than any frame. Not a pipelined retrieve that
+-    /// rings no wake: its access units reach the loop a tick late.
+-=======
+     /// One access unit's service time to the headroom, and back for the host's rule: the input
+     /// copy and `encoding`, the encoder's time on that frame alone. Together they are what the
+     /// frame takes of the loop in sync retrieve. Not the driver's access units, whose stages are
+     /// its own. Not a repeat of the last picture, which costs less than any frame. Not a
+     /// pipelined retrieve that rings no wake: its access units reach the loop a tick late.
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+     fn note_service(
+         &mut self,
+         st: &Stamps,
+@@ -1503,13 +1495,8 @@
+         // A stopped session still ships what it encoded; only a sender that stopped taking
+         // ends the drain early.
+         let give_up_at = std::time::Instant::now() + super::send::SEND_JOIN_GRACE;
+-<<<<<<< HEAD
+-        while let Some(&(cap_ns, sub_ns)) = self.clock.inflight.front() {
++        while let Some(&(cap_ns, sub_ns, repeat)) = self.clock.inflight.front() {
+             if std::time::Instant::now() >= give_up_at {
+-=======
+-        while let Some((cap_ns, sub_ns, repeat)) = self.clock.inflight.pop_front() {
+-            let Ok(Some(au)) = self.live.enc.poll() else {
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+                 break;
+             }
+             let au = match self.live.enc.poll_completion() {
+@@ -1522,14 +1509,7 @@
+                 }
+                 _ => break,
+             };
+-<<<<<<< HEAD
+             self.clock.inflight.pop_front();
+-            let flags = if au.keyframe {
+-                (FLAG_PIC | FLAG_SOF) as u32
+-            } else {
+-                FLAG_PIC as u32
+-            };
+-=======
+             self.record_qp(repeat);
+             self.follow_wire_index();
+             let flags = unit_flags(
+@@ -1539,7 +1519,6 @@
+                 au.recovery_anchor,
+                 au.chunk_aligned,
+             );
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+             let encode_us = (now_ns().saturating_sub(sub_ns) / 1000) as u32;
+             let msg = FrameMsg {
+                 data: self.au_tail(au.data, au.pts_ns),
+@@ -1633,14 +1612,13 @@
+ }
+ 
+ #[cfg(test)]
+-<<<<<<< HEAD
+-mod tests {
++pub(super) mod tests {
+     #[test]
+     fn kait2en_selftest_firmware_skip_keeps_wire_indexes_contiguous() {
+         let mut f = super::super::swap::tests::fake();
+         f.st.clock.inflight.clear();
+-        f.st.clock.inflight.push_back((101, 201));
+-        f.st.clock.inflight.push_back((102, 202));
++        f.st.clock.inflight.push_back((101, 201, false));
++        f.st.clock.inflight.push_back((102, 202, false));
+         let seq = f.st.clock.au_seq;
+         let sent = f.st.sent;
+         struct Skip;
+@@ -1661,7 +1639,7 @@
+             repeat: false, measure: false, owed: false,
+         };
+         assert!(matches!(f.st.poll_whole(&stamps), super::Polled::Skipped));
+-        assert_eq!(f.st.clock.inflight.front(), Some(&(102, 202)));
++        assert_eq!(f.st.clock.inflight.front(), Some(&(102, 202, false)));
+         assert_eq!(f.st.clock.au_seq, seq);
+         assert_eq!(f.st.sent, sent);
+         f.st.clock.wire_frame_open = true;
+@@ -1673,9 +1651,6 @@
+         assert_eq!(f.st.clock.au_seq, seq);
+     }
+ 
+-=======
+-pub(super) mod tests {
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+     /// An in-place reset closes a frame the wire had open and stamps the keyframe cooldown,
+     /// as a swap does.
+     #[test]
+--- a/docs-site/content/docs/(guide)/(host)/virtual-displays.md
++++ b/docs-site/content/docs/(guide)/(host)/virtual-displays.md
+@@ -158,46 +158,48 @@
+ resolution**, or **Shared** by all devices. The **Hot-desk** preset uses **Per device and
+ resolution**.
+ 
+-<<<<<<< HEAD
+-### Up to this many screens at once
+-
+-Under **Advanced**: 1 to 16 (default 4). With several devices connected, each device's screen
+-becomes another monitor of the same desktop, side by side. Drag a streamed screen on the map to
+-place it; the host then keeps each device where you put it. On Windows and Linux the screen moves
+-at once, except on mango, which places its own outputs. A Mac host places streamed screens itself
+-and doesn't follow the map. Once you have placed screens by hand, **Arrange automatically** under
+-**Advanced** places them again: devices side by side, and each device's screens arranged like its
+-monitors.
+-
+-A device that streams several screens gets them side by side, arranged like its own monitors. On
+-KDE Plasma, screens you rearrange in System Settings stay where you put them until the device's
+-monitors move or it streams a different number of screens. Gamescope shows only one screen, so
+-there a device's other screens wait until it streams a desktop.
++On Hyprland, niri, Umbriel and mango it also decides the screen's name in your config: `PF-1`, `PF-2`
++and so on, one for each device, or `PF-0` for all of them under **Shared**.
++
++## Dedicated game sessions
++
++**Linux hosts with gamescope installed.** gamescope is the program that Steam's Game Mode runs in.
++This is the last question in **Customize**:
++
++- **Dedicated** (the default): each game you start from the library runs in a gamescope of its own,
++  at the device's resolution and refresh rate, with nothing else on the screen. On KDE and GNOME,
++  this is how a game streams in HDR. By default the game keeps running when you disconnect
++  ([When a game ends](/docs/when-a-game-ends)).
++- **Auto**: a game opens in whatever the host shows at that moment: your desktop, Steam's Game Mode
++  or another gamescope.
++
++Steam can run only once for each account. So a Steam game with **Dedicated** affects the Steam that
++runs already:
++
++| On the host | What happens |
++|---|---|
++| Steam is open on your desktop | The host closes it, and any game it runs. When the streamed screen goes, the host starts Steam again if Steam normally starts with your desktop. |
++| The PC shows Steam's Game Mode | Game Mode closes for the stream. It comes back when the stream ends, or once the game you left running is over. |
++| The host still runs the Game Mode it started for an earlier stream | Steam stays open. The game starts inside that Game Mode, which changes to the device's resolution. |
++
++Games launched from Moonlight follow the same rules.
+ 
+ ## Per-device settings
+ 
+-Open **Display settings…** from a device's row in **Devices**. Each question offers **Follow
+-host** or an answer for this device only:
+-
+-- **This device is**: **Only screen**, **Main screen**, **Second screen**, or one of your
+-  monitors. The three roles are **Turn off**, **Stay on, stream is main** and **Stay on** from
+-  [Your monitors while streaming](#topology), for this device only, and each gives the device its
+-  own screen even while the host streams a monitor. If the device's access includes **Choose its
+-  screen** ([Access levels](/docs/access-levels#individual-grants)), it can also pick its role in
+-  its own app ([Screen](/docs/client-settings#screen)), and the sheet then says **Chosen on the
+-  device.** The latest pick wins, whichever side made it. Without that access, the sheet says
+-  **You decide this for** the device, and a pick made on the device doesn't count.
+-- The keep-alive, second-device and remember questions above, where your host acts on them.
+-- **Largest screen this device gets**, such as `2560x1440@60`. When the device asks for more, it
+-  gets a smaller mode in its own screen's shape: a 2560×1600 device capped at `1920x1080@60` gets
+-  1728×1080. A Moonlight app scales the smaller picture up itself.
+-- **Scale its screen at** (GNOME and niri hosts): the scale the device's first screen starts at.
+-  On GNOME it applies until you change the scale in Settings; from then on the host keeps your
+-  scale. On niri it applies on every connection and overrides a scale from niri's config. On KDE,
+-  set the scale in System Settings while the device streams instead; KDE remembers it for that
+-  device.
+-
+-**Follow the host in everything** removes all of the device's own answers.
++Open **Display settings…** on a device's row in **Devices**. Each question offers **Follow host** or
++an answer for this device only. **Follow the host in everything** removes all of its own answers.
++
++| Question | What you can set |
++|---|---|
++| **This device is** | **Only screen** (your monitors turn off), **Main screen** (they stay on, and apps open on the device), **Second screen** (one more screen beside them), or one of your monitors. |
++| **After a device disconnects**, **A second device connects**, **Remember display settings** | The same answers as [above](#customize), for this device. |
++| **Largest screen this device gets** | A limit such as `1920x1080@60`. A device that asks for more gets a smaller picture in its own shape: a 2560×1600 device gets 1728×1080. |
++| **Scale its screen at** (GNOME and niri) | The scale its screen starts at. On GNOME, a scale you set in Settings replaces it. On niri, it replaces the scale in niri's config. |
++
++You can also pick **This device is** in the device's own app, as its
++[Screen](/docs/client-settings#screen), if its access includes **Choose its screen**
++([Access levels](/docs/access-levels#individual-grants)). The latest pick counts, whichever side made
++it, and the console then says **Chosen on the device.** Without that access, only you decide.
+ 
+ ### Experimental KaiT2en headless power cycle
+ 
+@@ -221,66 +223,6 @@
+ changes, so this remains experimental, not a privacy guarantee. A repair may reflow
+ remaining virtual heads. Automatic pre-blank hardware validation is pending.
+ 
+-## Two devices at once
+-
+-The first device to stream decides what your monitors do. A device that connects while another
+-device holds a screen, live or [kept](#keep-alive), never turns them off:
+-
+-- A later **Only screen** acts as **Main screen**, or as **Second screen** on Sway, Hyprland, niri,
+-  Umbriel and mango. **Main screen** and **Second screen** keep their role.
+-- A device set to a monitor that is off, or that another device is streaming, gets its own screen.
+-
+-Monitors the first device turned off come back as each desktop restores them: see the notes
+-under [Your monitors while streaming](#topology).
+-
+-## Stream a real monitor instead
+-
+-To show every device one of your real monitors instead of a virtual screen, see
+-[Stream a real monitor](/docs/stream-a-monitor).
+-=======
+-On Hyprland, niri, Umbriel and mango it also decides the screen's name in your config: `PF-1`, `PF-2`
+-and so on, one for each device, or `PF-0` for all of them under **Shared**.
+->>>>>>> 422854fb0839fa74def28f61741535ccdc6a7b2b
+-
+-## Dedicated game sessions
+-
+-**Linux hosts with gamescope installed.** gamescope is the program that Steam's Game Mode runs in.
+-This is the last question in **Customize**:
+-
+-- **Dedicated** (the default): each game you start from the library runs in a gamescope of its own,
+-  at the device's resolution and refresh rate, with nothing else on the screen. On KDE and GNOME,
+-  this is how a game streams in HDR. By default the game keeps running when you disconnect
+-  ([When a game ends](/docs/when-a-game-ends)).
+-- **Auto**: a game opens in whatever the host shows at that moment: your desktop, Steam's Game Mode
+-  or another gamescope.
+-
+-Steam can run only once for each account. So a Steam game with **Dedicated** affects the Steam that
+-runs already:
+-
+-| On the host | What happens |
+-|---|---|
+-| Steam is open on your desktop | The host closes it, and any game it runs. When the streamed screen goes, the host starts Steam again if Steam normally starts with your desktop. |
+-| The PC shows Steam's Game Mode | Game Mode closes for the stream. It comes back when the stream ends, or once the game you left running is over. |
+-| The host still runs the Game Mode it started for an earlier stream | Steam stays open. The game starts inside that Game Mode, which changes to the device's resolution. |
+-
+-Games launched from Moonlight follow the same rules.
+-
+-## Per-device settings
+-
+-Open **Display settings…** on a device's row in **Devices**. Each question offers **Follow host** or
+-an answer for this device only. **Follow the host in everything** removes all of its own answers.
+-
+-| Question | What you can set |
+-|---|---|
+-| **This device is** | **Only screen** (your monitors turn off), **Main screen** (they stay on, and apps open on the device), **Second screen** (one more screen beside them), or one of your monitors. |
+-| **After a device disconnects**, **A second device connects**, **Remember display settings** | The same answers as [above](#customize), for this device. |
+-| **Largest screen this device gets** | A limit such as `1920x1080@60`. A device that asks for more gets a smaller picture in its own shape: a 2560×1600 device gets 1728×1080. |
+-| **Scale its screen at** (GNOME and niri) | The scale its screen starts at. On GNOME, a scale you set in Settings replaces it. On niri, it replaces the scale in niri's config. |
+-
+-You can also pick **This device is** in the device's own app, as its
+-[Screen](/docs/client-settings#screen), if its access includes **Choose its screen**
+-([Access levels](/docs/access-levels#individual-grants)). The latest pick counts, whichever side made
+-it, and the console then says **Chosen on the device.** Without that access, only you decide.
+ 
+ ## Two devices at once
+ 
+--- a/tools/kait2en/ROADMAP.md
++++ b/tools/kait2en/ROADMAP.md
+@@ -1687,3 +1687,20 @@
+ Target kernel compilation, firmware support and results remain
+ pending. No new RPM build is needed. Do not set the B17 live flag
+ with this module.
++
++## Build 26 staging (2026-12-30)
++
++Preserve Build 25 (7a9e015) on its development branch. Merge the
++upstream snapshot 422854fb0839 on a separate staging branch. The
++PSR V5 internal-panel regression passed on kernel 7.3.11; repeat
++the docked and undocked tests after the merge. Keep Intel as the
++primary encoder, AMD as automatic fallback, and T2 Sidecar opt-in.
++
++Build 25 Sidecar HEVC live telemetry showed low network egress, but
++the tester clarified that the reported quality difference may have
++been influenced by the Android bitrate overlay. Do not classify this
++as proven visual degradation or assume a hard encoder throughput
++limit. Keep the existing guarded Sidecar configuration for the sync.
++Perform a matched 1080p60, fixed 20 Mbps comparison with decoded
++quality, raw AU bytes, peak packet sizes, cadence, latency and skips.
++Report unavailable QP or quality measurements explicitly.
