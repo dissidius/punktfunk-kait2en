@@ -232,7 +232,7 @@ pub(crate) fn open(
                 "PF06 Sidecar open declined; using selected VAAPI encoder"),
         }
         return vaapi_native::NativeVaapiEncoder::open(
-            &resolved.inputs.node, codec, width, height, fps, bitrate_bps, bit_depth, chroma, hdr, full_range, p.slices, knobs,
+            &resolved.inputs.node, codec, width, height, fps, bitrate_bps, bit_depth, chroma, hdr, full_range, false, p.slices, p.single_reference, knobs,
         ).map(|e| (Box::new(e) as Box<dyn Encoder>, "vaapi-native"));
     }
     // Negotiated PyroWave bypasses `PUNKTFUNK_ENCODER` (that pref is a lab override).
