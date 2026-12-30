@@ -224,7 +224,7 @@ impl InjectorSlot {
                     self.clear_ended_locks();
                     self.injector = None;
                     self.open_backend = None;
-                    self.last_failed = None;
+                    self.last_open = None;
                     idle.reset();
                 }
             }
