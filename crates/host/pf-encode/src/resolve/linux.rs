@@ -1189,7 +1189,7 @@ mod tests {
         assert_eq!(r.wire_caps(), punktfunk_core::quic::CODEC_H264 | punktfunk_core::quic::CODEC_HEVC);
         assert!(!r.can_encode_10bit(Codec::H265) && !r.can_encode_444(Codec::H265));
         assert!(!r.carries_sdr10(Codec::H265) && !r.rgb_full_range(Codec::H265).sdr);
-        assert!(!r.native_nv12_ok(Codec::H265, 8, false, false, false));
+        assert!(!r.native_nv12_ok(Codec::H265, 8, false, false, false, false));
         assert!(!r.cursor_blend_capable(Codec::H265, false, false, false));
         assert!(!r.hdr_cuda_ok() && !r.nvenc_raw_dmabuf_ok());
         assert!(!resolved("auto").is_sidecar());
