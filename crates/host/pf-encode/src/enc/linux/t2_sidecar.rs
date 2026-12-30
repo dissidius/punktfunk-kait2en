@@ -485,7 +485,7 @@ fn live_eligible_for(p: &OpenParams, qp38_test: bool, module_matches: bool) -> b
     };
     matches!(p.codec, Codec::H264 | Codec::H265)
         && p.bit_depth == 8 && !p.hdr && !p.chroma.is_444() && !p.full_range
-        && !p.cuda && !p.cursor_blend && p.bitrate_bps >= floor
+        && !p.cuda && !p.cursor_blend && !p.single_reference && p.bitrate_bps >= floor
         && p.bitrate_bps <= 100_000_000 && rgb_layout(p.format).is_some()
 }
 
@@ -1017,7 +1017,7 @@ mod live_tests {
         let p = OpenParams { codec: Codec::H265, format: PixelFormat::Bgrx,
             width: 1920,height:1080,fps:60,bitrate_bps:20_000_000,cuda:false,
             bit_depth:8,hdr:false,chroma:ChromaFormat::Yuv420,cursor_blend:false,
-            slices:1,full_range:false };
+            slices:1,single_reference:false,full_range:false };
         assert!(live_eligible_for(&p, false, false));
         assert!(live_eligible_for(&OpenParams { codec: Codec::H264, width:1280,height:720,bitrate_bps:10_000_000,..p }, false, false));
         for unsupported in [
@@ -1026,7 +1026,7 @@ mod live_tests {
             OpenParams { full_range:true,..p },OpenParams { fps:120,..p },
             OpenParams { width:2560,height:1440,..p },
             OpenParams { bitrate_bps:19_999_999,..p },OpenParams { codec:Codec::Av1,..p },
-            OpenParams { cuda:true,..p },OpenParams { cursor_blend:true,..p },
+            OpenParams { cuda:true,..p },OpenParams { cursor_blend:true,..p }, OpenParams { single_reference:true,..p },
         ] { assert!(!live_eligible_for(&unsupported, false, false)); }
         let p = OpenParams { bitrate_bps:16_946_000,..p };
         assert!(!live_eligible_for(&p, false, true));
